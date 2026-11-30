@@ -572,7 +572,8 @@ class Scheduler:
     COMPENSATION_WINDOW_SECONDS = 30 * 60
     MAX_RETRIES = 3
     RETRY_DELAYS = (30, 120, 300)
-    MANUAL_HTTP_500_RETRY_DELAYS = (30, 120)
+    HTTP_500_MAX_RETRIES = 2
+    MANUAL_HTTP_500_RETRY_DELAYS = RETRY_DELAYS[:HTTP_500_MAX_RETRIES]
 
     def __init__(
         self,
@@ -672,8 +673,8 @@ class Scheduler:
 
     def _resolve_retry_slot(self, idem_key: str, cur_dt: Optional[datetime] = None) -> Optional[int]:
         """幂等与退避门控：
-        - 已 sent/missed/skipped、500 或超 MAX_RETRIES -> 返回 None
-        - 仅有 failed -> 计算下次 retry (1..3)，并校验距最近一次 attempted_at 是否已满 RETRY_DELAYS[retry_no-1] 秒
+        - 已 sent/missed/skipped/pending、历史 NO_SESSION_500 或超重试上限 -> 返回 None
+        - 通用 HTTP_500 至多补发两次；其他失败沿用 MAX_RETRIES 和 RETRY_DELAYS。
 
         2026-11-16 方案B：去掉冗余的 has_sent_reminder 预查（sent ⊂ 循环判定集，一次
         list_reminder_attempts 全覆盖）——MySQL 下 2665 人批量投递少 2665 次往返。
@@ -681,15 +682,19 @@ class Scheduler:
         attempts = self.state.list_reminder_attempts(idem_key)
         if not attempts:
             return 0
+        max_retries = self.MAX_RETRIES
         for row in attempts:
             if row["result"] in ("sent", "missed", "skipped", "pending"):
                 return None
-            if str(row.get("error") or "").startswith(("NO_SESSION_500:", "HTTP_500:")):
+            error = str(row.get("error") or "")
+            if error.startswith("NO_SESSION_500:"):
                 return None
+            if row["result"] == "failed" and error.startswith("HTTP_500:"):
+                max_retries = min(max_retries, self.HTTP_500_MAX_RETRIES)
 
         latest_row = max(attempts, key=lambda r: (int(r["retry"]), int(r["id"])))
         next_retry = int(latest_row["retry"]) + 1
-        if next_retry > self.MAX_RETRIES:
+        if next_retry > max_retries:
             return None
 
         last_ts_str = latest_row.get("attempted_at") or latest_row.get("sent_at") or latest_row.get("planned_at")

@@ -1,10 +1,11 @@
+from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from app.channels.zdxlz import SendResult, ZdxlzChannel
-from test_20261117_manual_mark_submitted import ctx  # noqa: F401
+from test_20261117_manual_mark_submitted import NOW, PHONE, ctx  # noqa: F401
 from test_20261119_manual_repush_batches import add_member, make_periodic_form
 
 
@@ -93,3 +94,61 @@ def test_manual_batch_retries_only_undelivered_http500_with_same_payload(ctx, mo
     for target, results in (("recovers", ["failed", "sent"]), ("persistent", ["failed", "failed", "failed"])):
         attempts = store.list_reminder_attempts(calls[target][0][1])
         assert [(row["retry"], row["result"]) for row in attempts] == list(enumerate(results))
+
+
+@pytest.mark.parametrize("kind", ["form", "notice"])
+@pytest.mark.parametrize("recovers", [False, True], ids=["retry-limit", "recovers"])
+def test_scheduled_http500_respects_backoff_and_keeps_binding(ctx, monkeypatch, kind, recovers):
+    store, scheduler, notifier, _, _, _, base, _ = ctx
+    start = NOW
+    template_id = base["template_id"]
+    if kind == "notice":
+        start = NOW.replace(hour=9)
+        template = store.create_template({
+            "name": "定时通知测试", "kind": "notice", "period": "day", "role_ids": base["role_ids"],
+            "text_tpl": "测试通知", "notice_times": ["09:00"],
+        }, owner_id=base["owner_id"])
+        template_id = template["template_id"]
+
+    keys = []
+
+    def send(_receive_id, _text, idem_key, *, receive_type):
+        keys.append(idem_key)
+        if recovers and len(keys) == 2:
+            return SendResult(True, "sent", 200)
+        return SendResult(False, "failed", 500, retryable=True, error="HTTP_500: fixture")
+
+    monkeypatch.setattr(notifier, "send_text", send)
+    now = start
+    monkeypatch.setattr(scheduler, "_now_fn", lambda: now)
+    expected = {0: 1, 29: 1, 30: 2, 149: 2, 150: 2 if recovers else 3}
+    expected.update({offset: expected[150] for offset in (450, 480, 510)})
+    for offset, count in expected.items():
+        now = start + timedelta(seconds=offset)
+        scheduler.run_once(now)
+        assert len(keys) == count, f"offset={offset}"
+        assert store.get_delivery_target(PHONE)["usable"] == 1
+
+    assert len(set(keys)) == 1
+    attempts = store.list_reminder_attempts(keys[0])
+    assert {row["template_id"] for row in attempts} == {template_id}
+    assert [(row["retry"], row["result"]) for row in attempts] == (
+        [(0, "failed"), (1, "sent")] if recovers else [(0, "failed"), (1, "failed"), (2, "failed")]
+    )
+    assert scheduler._resolve_retry_slot(keys[0], now) is None
+
+
+@pytest.mark.parametrize("errors", [
+    ("NO_SESSION_500: legacy",),
+    ("HTTP_500: first failure", "NETWORK_ERROR: transient", "NETWORK_ERROR: transient"),
+])
+def test_scheduled_retry_respects_historical_http500_classification(ctx, errors):
+    store, scheduler, _, _, _, _, base, instance = ctx
+    stamp = NOW.strftime("%Y-%m-%d %H:%M:%S")
+    for retry, error in enumerate(errors):
+        store.record_reminder_log(
+            template_id=base["template_id"], instance_id=instance["id"], phone=PHONE, kind="remind",
+            planned_at=stamp, attempted_at=stamp, sent_at=None, result="failed",
+            error=error, retry=retry, idem_key="historical-scheduled-failure",
+        )
+    assert scheduler._resolve_retry_slot("historical-scheduled-failure", NOW + timedelta(minutes=10)) is None
