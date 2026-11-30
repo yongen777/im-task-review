@@ -80,3 +80,40 @@ def test_period_export_includes_rows_beyond_list_page_limit(ctx):
     assert exported.status_code == 200, exported.text
     rows = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
     assert len(rows) == len({row["实例ID"] for row in rows}) == listing.json()["total"]
+
+
+def test_instance_list_shows_latest_actual_push_failure_for_undelivered_instance(ctx):
+    store, _, _, _, owner, _, tpl, instance = ctx
+    template_id = tpl["template_id"]
+    other_batch = store.ensure_instance(template_id, PHONE, "测试成员", None,
+                                        "2026-11-17#20261117153000", instance["deadline_at"])
+
+    def log(hour_minute, key, *, target=instance, kind="manual_push", result="failed", error="HTTP_500:", retry=0):
+        stamp = f"2026-11-17 {hour_minute}:00"
+        store.record_reminder_log(
+            template_id=template_id, instance_id=target["id"], phone=PHONE, kind=kind,
+            planned_at="2026-11-17 08:30:00", attempted_at=stamp, sent_at=stamp if result == "sent" else None,
+            result=result, error=error, retry=retry, idem_key=key,
+        )
+
+    log("15:02", "fixture-push", retry=1)
+    log("15:01", "fixture-push")
+    log("15:03", "skipped", result="skipped")
+    log("15:04", "circuit-open", error="CIRCUIT_OPEN")
+    log("15:05", "submit-ack", kind="submit_ack")
+    log("15:06", "other-batch", target=other_batch)
+
+    def rows():
+        response = owner.get("/api/admin/instances", params={"template_id": template_id})
+        assert response.status_code == 200, response.text
+        return {row["id"]: row for row in response.json()["items"]}
+
+    listed = rows()
+    assert listed[instance["id"]]["last_push_failed_at"] == "2026-11-17 15:02:00"
+    assert listed[instance["id"]]["published_at"] is None
+    assert listed[other_batch["id"]]["last_push_failed_at"] == "2026-11-17 15:06:00"
+
+    log("15:07", "fixture-push", result="sent", error=None, retry=2)
+    delivered = rows()[instance["id"]]
+    assert delivered["published_at"] == "2026-11-17 15:07:00"
+    assert delivered["last_push_failed_at"] is None

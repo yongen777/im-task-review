@@ -797,9 +797,26 @@ def _query_instances(
             tuple(params + page_params),
         ).fetchall()
 
+        # 只查询当前列表页仍未送达的实例，按实例 ID 区分原推和补发批次。
+        unsent_ids = [r["id"] for r in rows if r["published_at"] is None] if page is not None else []
+        last_push_failures = {}
+        if unsent_ids:
+            ids_sql = ",".join("?" for _ in unsent_ids)
+            kinds = tuple(sorted(state._FIRST_SENT_KINDS))
+            kinds_sql = ",".join("?" for _ in kinds)
+            failed_rows = state.conn.execute(
+                f"SELECT instance_id, MAX(attempted_at) AS failed_at FROM reminder_log "
+                f"WHERE instance_id IN ({ids_sql}) AND kind IN ({kinds_sql}) AND result='failed' "
+                "AND (error IS NULL OR error <> 'CIRCUIT_OPEN') GROUP BY instance_id",
+                (*unsent_ids, *kinds),
+            ).fetchall()
+            last_push_failures = {r["instance_id"]: r["failed_at"] for r in failed_rows}
+
         items: List[Dict[str, Any]] = []
         for r in rows:
             d = dict(r)
+            if page is not None:
+                d["last_push_failed_at"] = last_push_failures.get(d["id"])
             d["late_submit"] = bool(d.get("late_submit", 0))
             d["need_review"] = bool(d.get("need_review", 0))
             # 2026-10-29：notice_times 在库里是 JSON 字符串，前端要按数组渲染执行时间，这里先解析

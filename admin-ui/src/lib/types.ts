@@ -257,6 +257,7 @@ export interface TaskInstanceItem {
   /* 2026-11-20：「立即推送」模板的实例没有计划执行时刻，执行时间改用 published_at */
   is_manual?: boolean;
   published_at?: string | null;
+  last_push_failed_at?: string | null;
   role_id: string;
   role_ids?: string[];
   /* 2026-11-19 需求二：实例创建时刻的角色名快照（模板改绑角色后历史实例不漂移） */

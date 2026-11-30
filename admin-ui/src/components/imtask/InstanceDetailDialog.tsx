@@ -224,6 +224,13 @@ function slotReached(inst: TaskInstanceItem, hhmm: string): boolean {
 export const InstancePlanTime: React.FC<{ inst: TaskInstanceItem; className?: string }> = ({ inst, className = '' }) => {
   if (inst.kind !== 'notice' && inst.submitted_at) return <span title="完成时间">{inst.submitted_at}</span>;
   if (inst.is_adhoc) return <span className="text-slate-400">—</span>;
+  if (!inst.published_at && inst.last_push_failed_at) {
+    return (
+      <span className="text-rose-700" title="最近一次推送失败时间">
+        <span className="mr-1.5 font-sans">推送失败</span>{inst.last_push_failed_at}
+      </span>
+    );
+  }
   /* 2026-11-20：「立即推送」的实例没有计划时刻，执行时间改用 published_at
      （真实手动触发 / 送达时间）。批次键带 `#YYYYMMDDHHMMSS` 后缀的也是手动重推。 */
   const manual = !!inst.is_manual || /#\d{14}(?:-\d+)?$/.test(inst.period_key || '');
