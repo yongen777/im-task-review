@@ -232,7 +232,12 @@ export const InstancePlanTime: React.FC<{ inst: TaskInstanceItem; className?: st
       ? <span title="立即推送 · 实际送达时间">{inst.published_at}</span>
       : <span className="text-slate-400" title="尚未推送">待推送</span>;
   }
-  if (inst.kind !== 'notice' && inst.published_at) return <span title="执行时间">{inst.published_at}</span>;
+  if (inst.kind !== 'notice') {
+    if (inst.published_at) return <span title="实际送达时间">{inst.published_at}</span>;
+    return inst.template_remind_at
+      ? <span className="text-slate-500" title="模板计划时刻">计划 {inst.template_remind_at}</span>
+      : <span className="text-slate-400">—</span>;
+  }
   const slots = instancePlanSlots(inst);
   if (slots.length === 0) {
     return inst.published_at
