@@ -352,9 +352,9 @@ class ZdxlzChannel:
                     ok=False,
                     result="failed",
                     status_code=500,
-                    need_activate=True,
-                    retryable=False,
-                    error=f"NO_SESSION_500: {resp.text}",
+                    need_activate=False,
+                    retryable=True,
+                    error=f"HTTP_500: {resp.text}",
                 )
 
             if 400 <= resp.status_code < 500:
@@ -656,7 +656,8 @@ class ZdxlzChannel:
                 return SendResult(False, "failed", 200, False, False, error=resp.text or "HTTP_200_WITHOUT_SUCCESS_FLAG")
 
             if resp.status_code == 500:
-                return SendResult(False, "failed", 500, True, False, error=f"NO_SESSION_500: {resp.text}")
+                # 媒体沿用现有失败兜底，不把通用 500 解释为绑定失效。
+                return SendResult(False, "failed", 500, error=f"HTTP_500: {resp.text}")
 
             if 400 <= resp.status_code < 500:
                 return SendResult(False, "failed", resp.status_code, False, False, error=resp.text)

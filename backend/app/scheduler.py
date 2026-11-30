@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
 
 from .channels.zdxlz import SendResult
@@ -572,6 +572,7 @@ class Scheduler:
     COMPENSATION_WINDOW_SECONDS = 30 * 60
     MAX_RETRIES = 3
     RETRY_DELAYS = (30, 120, 300)
+    MANUAL_HTTP_500_RETRY_DELAYS = (30, 120)
 
     def __init__(
         self,
@@ -671,7 +672,7 @@ class Scheduler:
 
     def _resolve_retry_slot(self, idem_key: str, cur_dt: Optional[datetime] = None) -> Optional[int]:
         """幂等与退避门控：
-        - 已 sent/missed/skipped 或 NO_SESSION_500 或超 MAX_RETRIES -> 返回 None
+        - 已 sent/missed/skipped、500 或超 MAX_RETRIES -> 返回 None
         - 仅有 failed -> 计算下次 retry (1..3)，并校验距最近一次 attempted_at 是否已满 RETRY_DELAYS[retry_no-1] 秒
 
         2026-11-16 方案B：去掉冗余的 has_sent_reminder 预查（sent ⊂ 循环判定集，一次
@@ -683,7 +684,7 @@ class Scheduler:
         for row in attempts:
             if row["result"] in ("sent", "missed", "skipped", "pending"):
                 return None
-            if row.get("error") and "NO_SESSION_500" in str(row.get("error")):
+            if str(row.get("error") or "").startswith(("NO_SESSION_500:", "HTTP_500:")):
                 return None
 
         latest_row = max(attempts, key=lambda r: (int(r["retry"]), int(r["id"])))
@@ -932,7 +933,11 @@ class Scheduler:
                 self.state.mark_delivery_target_unusable(task["phone"])
         return ok
 
-    def _deliver_batch_concurrent(self, tasks: List[Dict[str, Any]], stats: Dict[str, int]) -> List[bool]:
+    def _deliver_batch_concurrent(
+        self, tasks: List[Dict[str, Any]], stats: Dict[str, int], *,
+        http500_failures: Optional[List[Dict[str, Any]]] = None,
+        retry_breaker: Optional[CircuitBreaker] = None,
+    ) -> List[bool]:
         """2026-11-13 冲刺模块二：**受控并发投递引擎**（定时链与一键推送共用）。
 
         · 8 工作线程（IMT_DELIVERY_THREADS，规范 8~10）：worker 只做网络发送，规避 sqlite 跨线程；
@@ -950,6 +955,7 @@ class Scheduler:
             bucket = TokenBucket(rate_per_sec=delivery_qps())
             breaker = CircuitBreaker(fail_threshold=breaker_threshold())
             self._delivery_bucket, self._delivery_breaker = bucket, breaker
+        breaker = retry_breaker or breaker
 
         def _send_worker(task: Dict[str, Any]) -> Optional[SendResult]:
             # 熔断开启 → 剩余任务快速短路（不占桶、不睡网络），主线程按 CIRCUIT_OPEN 记账
@@ -957,7 +963,10 @@ class Scheduler:
                 return None
             # 令牌桶挡在**真实网络发送前**（worker 侧全局限流；主线程只负责喂任务不阻塞）
             bucket.acquire()
-            if (task.get("instance_id") is not None
+            if task.get("retry_no", 0) and task.get("manual_retry_target"):
+                if not self._manual_500_retry_eligible(task):
+                    return SendResult(ok=False, result="skipped", error="MANUAL_RETRY_NO_LONGER_ELIGIBLE")
+            elif (task.get("instance_id") is not None
                     and task["kind"] in ("notice", "notice_receipt", "remind", "manual_push")
                     and not self._instance_still_deliverable(int(task["instance_id"]), task["kind"])):
                 return SendResult(ok=False, result="skipped", error="TASK_CLOSED")
@@ -998,12 +1007,71 @@ class Scheduler:
         with self.state.conn:
             for t, res in results:
                 ok_flags.append(self._record_delivery(t, res, stats))
+                if (http500_failures is not None and t.get("manual_retry_target") and res is not None
+                        and not res.ok and res.status_code == 500 and res.retryable and not res.need_activate):
+                    http500_failures.append(t)
                 n_in_tx += 1
                 if n_in_tx >= 500:
                     self.state.conn.commit()  # 分片落盘（控崩溃窗口）
                     n_in_tx = 0
         # `with` 退出时最后一片自动 commit
         return ok_flags
+
+    def _manual_500_retry_eligible(self, task: Dict[str, Any]) -> bool:
+        instance = self.state.get_instance(task["instance_id"])
+        if (not instance or instance["first_sent_at"] is not None or instance["status"] != "pending"
+                or effective_instance_deadline(instance) <= format_dt(self.now())):
+            return False
+        template = self.state.get_template(task["template_id"])
+        if (not template or self.state.instance_close_reason(instance, template)
+                or not self.state._template_owner_enabled(template["owner_id"])
+                or not self.state._template_platform_allowed(template)):
+            return False
+        platform, receive_type = task["manual_retry_target"]
+        target = self.state.get_delivery_target(task["phone"], platform=platform)
+        if (not target or target["external_id"] != task["external_id"]
+                or (target.get("external_type") or "user") != receive_type):
+            return False
+        period_where, period_params = self.state._completion_period_where(
+            task["template_id"], instance["period_key"], template=template,
+        )
+        return self.state.conn.execute(
+            f"SELECT 1 FROM task_instance WHERE template_id=? AND phone=? AND {period_where} "
+            "AND first_sent_at IS NOT NULL LIMIT 1",
+            (task["template_id"], task["phone"], *period_params),
+        ).fetchone() is None
+
+    def _schedule_manual_500_retry(self, failed: List[Dict[str, Any]], retry: int = 1) -> None:
+        if not failed or retry > len(self.MANUAL_HTTP_500_RETRY_DELAYS):
+            return
+        timer = Timer(self.MANUAL_HTTP_500_RETRY_DELAYS[retry - 1], self._run_manual_500_retry, (failed, retry))
+        timer.daemon = True
+        timer.start()
+
+    def _run_manual_500_retry(self, failed: List[Dict[str, Any]], retry: int) -> None:
+        try:
+            now_s = format_dt(self.now())
+            batch = []
+            with self.state.conn:
+                for task in failed:
+                    if not self._manual_500_retry_eligible(task):
+                        continue
+                    # 原正文、H5 链接和通道幂等键保持原样。数据库按 (idem_key, retry) 防止重复占位。
+                    claim = self.state.record_reminder_log(
+                        template_id=task["template_id"], instance_id=task["instance_id"], phone=task["phone"],
+                        kind=task["kind"], planned_at=task["planned_str"], attempted_at=now_s, sent_at=None,
+                        result="pending", error=None, retry=retry, idem_key=task["idem_key"],
+                    )
+                    if claim is not None:
+                        batch.append({**task, "claim_id": claim, "retry_no": retry, "now_s": now_s})
+            still_failed = []
+            self._deliver_batch_concurrent(
+                batch, {"sent": 0, "skipped": 0, "failed": 0}, http500_failures=still_failed,
+                retry_breaker=CircuitBreaker(fail_threshold=breaker_threshold()),
+            )
+            self._schedule_manual_500_retry(still_failed, retry + 1)
+        except Exception:
+            logger.exception("手动推送 HTTP 500 补发失败 retry=%s", retry)
 
     def _deliver_with_log(
         self,
@@ -1379,7 +1447,7 @@ class Scheduler:
             with self.state.conn:
                 for platform, ext_id, ext_type, nt in self._targets_for(phone, only_platform=target_platform):
                     # 幂等键带推送时刻 + 同号序号：同一次推送内不同实例不撞键；
-                    # 同一秒内的重复调用彼此命中同一键 → 被 _resolve_retry_slot 拦下（快速双击防抖）。
+                    # 同一批次的重复调用仍抢占 retry=0，补发单独占位。
                     base_idem = make_idem_key(tpl["template_id"], phone, p_key, "manual_push", seq,
                                               "" if manual else f"{now_s}|push|{seq}")
                     idem = self._idem_for(base_idem, platform)
@@ -1387,13 +1455,17 @@ class Scheduler:
                         template_id=tpl["template_id"], instance_id=int(inst["id"]), phone=inst["phone"],
                         external_id=ext_id, kind="manual_push", planned_str=now_s, delay_sec=0,
                         idem_key=idem, msg_text_fn=_make_push_msg, cur_dt=cur_dt, now_s=now_s, stats=stats,
-                        claim=True, once=manual,
+                        claim=True, once=True,
                     )
                     if task is None:
                         continue
                     task["send_fn"] = functools.partial(nt.send_text, receive_type=ext_type)
+                    if (platform or self.state.platform) == "zdxlz" and inst["first_sent_at"] is None:
+                        task["manual_retry_target"] = (platform or self.state.platform, ext_type)
                     batch.append(task)
-        results = self._deliver_batch_concurrent(batch, stats)
+        http500_failures = []
+        results = self._deliver_batch_concurrent(batch, stats, http500_failures=http500_failures)
+        self._schedule_manual_500_retry(http500_failures)
         stats["pushed_instances"] = len({task["instance_id"] for task, ok in zip(batch, results) if ok})
         return stats
 
