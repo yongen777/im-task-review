@@ -665,6 +665,11 @@ def _instance_filter_sql(
                          "OR (i.submitted_at IS NULL AND EXISTS (SELECT 1 FROM submission s "
                          "WHERE s.instance_id=i.id AND s.created_at>=? AND s.created_at<?)))))")
             params.extend((key, key + "#%", *bounds, *bounds, *bounds, *bounds))
+        elif (template_id or "").strip() and re.fullmatch(r"[1-9]\d{3}-(?:W(?:0[1-9]|[1-4]\d|5[0-3])|0[1-9]|1[0-2])", key):
+            # 单任务周期查询纳入旧日键及其批次，与统计采用同一匹配范围，实例仍逐条返回。
+            clause, cycle_params = state._stats_period_where(key)
+            where.append(clause)
+            params.extend(cycle_params)
         else:
             # 2026-11-20 切期改造：周/月/once 等归属周期键同时覆盖其重推批次
             # （`{key}#YYYYMMDDHHMMSS`），与统计面板的「整个归属周期」口径一致。
@@ -747,7 +752,7 @@ def _query_instances(
     q: Optional[str] = None,
     platform: Optional[str] = None,
     owner_id: Optional[int] = None,
-    page: int = 1,
+    page: Optional[int] = 1,
     size: int = 20,
 ) -> Dict[str, Any]:
     p, s = _clamp_page_size(page, size)
@@ -765,14 +770,15 @@ def _query_instances(
         platform=platform,
         owner_id=owner_id,
     )
+    page_sql = "LIMIT ? OFFSET ?" if page is not None else ""
+    page_params = [s, offset] if page is not None else []
     with state.lock:
-        total = int(
-            state.conn.execute(
+        total = None
+        if page is not None:
+            total = state.conn.execute(
                 f"SELECT COUNT(1) AS cnt {from_sql} {where_sql}",
                 tuple(params),
             ).fetchone()["cnt"]
-            or 0
-        )
         rows = state.conn.execute(
             f"SELECT i.*, t.name AS template_name, t.kind AS template_kind, t.need_review, "
             f"t.role_ids AS template_role_ids, t.remind_at AS template_remind_at, "
@@ -787,8 +793,8 @@ def _query_instances(
             # 通知类 remind_at 可能为空，用 COALESCE 兜底到末尾，最后再用 id 保证稳定顺序。
             f"{from_sql} {where_sql} "
             "ORDER BY i.period_key DESC, COALESCE(NULLIF(t.remind_at, ''), '99:99') ASC, i.id ASC "
-            "LIMIT ? OFFSET ?",
-            tuple(params + [s, offset]),
+            f"{page_sql}",
+            tuple(params + page_params),
         ).fetchall()
 
         items: List[Dict[str, Any]] = []
@@ -841,7 +847,7 @@ def _query_instances(
             )
             items.append(d)
 
-        return {"total": total, "items": items}
+        return {"total": len(items) if total is None else int(total), "items": items}
 
 
 def _probe_channel(channel: str, payload: Dict[str, str], *, notifier: Any = None) -> tuple[bool, str]:
@@ -2670,29 +2676,39 @@ def create_admin_router(
     # §9.4 任务实例、审核与附件查看接口
     # ==================================================================
     @router.get("/instances/export")
-    async def export_instances_csv(
+    def export_instances_csv(
         request: Request,
         template_id: Optional[str] = None,
+        template_name: Optional[str] = None,
         period_key: Optional[str] = None,
+        date: Optional[str] = None,
         status: Optional[str] = None,
+        kind: Optional[str] = None,
+        role_id: Optional[str] = None,
+        phone: Optional[str] = None,
         q: Optional[str] = None,
         platform: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ):
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:
             return err
         assert sess is not None
 
+        _admin = _admin_profile(state, sess)
         res = _query_instances(
             state,
             template_id=template_id,
-            period_key=period_key,
+            template_name=template_name,
+            period_key=date or period_key,
             status=status,
+            kind=kind,
+            role_id=role_id,
+            phone=phone,
             q=q,
             platform=platform,
             owner_id=_owner_filter(_admin, owner_id),
-            page=1,
-            size=200,
+            page=None,
         )
         buf = io.StringIO()
         buf.write("\ufeff")
@@ -2730,7 +2746,7 @@ def create_admin_router(
             action="instance.export_csv",
             target_type="task_instance",
             target_id=template_id or "all",
-            detail={"period_key": period_key, "status": status, "count": len(res["items"])},
+            detail={"period_key": date or period_key, "status": status, "count": res["total"]},
         )
         return Response(
             content=buf.getvalue().encode("utf-8"),

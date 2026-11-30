@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -15,6 +15,7 @@ import {
   Calendar,
   Search,
   ListFilter,
+  Download,
 } from 'lucide-react';
 import {
   getInstanceStatusMeta,
@@ -27,6 +28,7 @@ import {
 } from './InstanceDetailDialog';
 import PendingReviewPanel from './PendingReviewPanel';
 import { AdminScopeHeader } from './AdminScopeHeader';
+import { isoWeekKey, weekOptions } from './periodOptions';
 import { api, plainError } from '../../lib/api';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
@@ -37,6 +39,7 @@ import {
 } from '../../lib/types';
 
 const PAGE_SIZE = 20;
+type PeriodMode = 'day' | 'week' | 'month';
 
 /* 2026-11-23 执行状态细分：全部类型下的三组（通用 / 通知提醒 / 上传任务） */
 const COMMON_STATUS_OPTIONS = NOTICE_STATUS_OPTIONS.filter(
@@ -134,7 +137,13 @@ export const InstancesView: React.FC = () => {
     }
   };
   const [phoneFilter, setPhoneFilter] = useState<string>('');
-  const [periodKeyFilter, setPeriodKeyFilter] = useState<string>(() => getTodayDateString());
+  const [searchQuery, setSearchQuery] = useState('');
+  const [periodMode, setPeriodMode] = useState<PeriodMode>('day');
+  const [dayFilter, setDayFilter] = useState(getTodayDateString);
+  const [cycleFilter, setCycleFilter] = useState('');
+  const today = getTodayDateString();
+  const currentWeek = isoWeekKey(today);
+  const periodKeyFilter = periodMode === 'day' ? dayFilter : cycleFilter;
 
   /* 2026-10-28 新增：任务名称筛选（下拉 + 内置搜索）
      —— 模板多了以后纯下拉翻不动，所以做成「可搜索的 combobox」，选中即筛选 template_id。 */
@@ -150,88 +159,58 @@ export const InstancesView: React.FC = () => {
   const [items, setItems] = useState<TaskInstanceItem[]>([]);
   const [localStats, setLocalStats] = useState<InstanceStats | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [exporting, setExporting] = useState(false);
+  const requestId = useRef(0);
   const [detailId, setDetailId] = useState<number | null>(null);
   const roleLabel = useInstanceRoleLabel();
+  const filterQuery = new URLSearchParams({ platform });
+  if (statusFilter) filterQuery.set('status', statusFilter);
+  if (kindFilter) filterQuery.set('kind', kindFilter);
+  if (roleFilter) filterQuery.set('role_id', roleFilter);
+  if (searchQuery) filterQuery.set('q', searchQuery);
+  if (periodKeyFilter) filterQuery.set('period_key', periodKeyFilter);
+  if (templateFilter) filterQuery.set('template_id', templateFilter);
+  if (ownerFilter) filterQuery.set('owner_id', ownerFilter);
+  const filterQueryText = filterQuery.toString();
 
   const loadData = useCallback(
-    async (
-      targetPage = page,
-      overrides?: {
-        status?: string;
-        kind?: string;
-        role?: string;
-        phone?: string;
-        periodKey?: string;
-        templateId?: string;
-      },
-    ) => {
+    async (targetPage: number) => {
+      const id = ++requestId.current;
       setLoading(true);
       try {
-        const st = overrides?.status !== undefined ? overrides.status : statusFilter;
-        const kd = overrides?.kind !== undefined ? overrides.kind : kindFilter;
-        const rl = overrides?.role !== undefined ? overrides.role : roleFilter;
-        const ph = (overrides?.phone !== undefined ? overrides.phone : phoneFilter).trim();
-        const pk = (overrides?.periodKey !== undefined ? overrides.periodKey : periodKeyFilter).trim();
-        const tid = overrides?.templateId !== undefined ? overrides.templateId : templateFilter;
-
-        const qs = new URLSearchParams();
+        const qs = new URLSearchParams(filterQueryText);
         qs.set('page', String(targetPage));
         qs.set('size', String(PAGE_SIZE));
-        // 2026-11-12 任务E3：'resubmit_pending' 虚拟筛选项已随「申请补交」下线，仅按 status 过滤
-        const applyStatus = (target: URLSearchParams) => {
-          if (!st) return;
-          target.set('status', st);
-        };
-        applyStatus(qs);
-        if (kd) qs.set('kind', kd);
-        if (rl) qs.set('role_id', rl);
-        if (ph) qs.set('q', ph);
-        if (pk) qs.set('period_key', pk);
-        if (tid) qs.set('template_id', tid);
-        if (ownerFilter) qs.set('owner_id', ownerFilter);
-        qs.set('platform', platform);
-
-        const statsQs = new URLSearchParams();
-        applyStatus(statsQs);
-        if (kd) statsQs.set('kind', kd);
-        if (rl) statsQs.set('role_id', rl);
-        if (ph) statsQs.set('q', ph);
-        if (pk) statsQs.set('period_key', pk);
-        if (tid) statsQs.set('template_id', tid);
-        if (ownerFilter) statsQs.set('owner_id', ownerFilter);
-        statsQs.set('platform', platform);
 
         const [listRes, statRes] = await Promise.all([
           api.get<{ ok: boolean; total: number; page: number; size: number; items: TaskInstanceItem[] }>(
             `/api/admin/instances?${qs.toString()}`,
           ),
-          api.get<InstanceStats>(`/api/admin/instances/stats?${statsQs.toString()}`),
+          api.get<InstanceStats>(`/api/admin/instances/stats?${filterQueryText}`),
         ]);
+        if (id !== requestId.current) return;
         setItems(listRes.items || []);
         setTotal(listRes.total || 0);
         setPage(listRes.page || targetPage);
         setLocalStats(statRes);
       } catch (err) {
-        toast.error(err instanceof Error ? plainError(err.message) : '加载任务实例列表失败');
+        if (id === requestId.current) toast.error(err instanceof Error ? plainError(err.message) : '加载任务实例列表失败');
       } finally {
-        setLoading(false);
+        if (id === requestId.current) setLoading(false);
       }
     },
-    [page, statusFilter, kindFilter, roleFilter, phoneFilter, periodKeyFilter, templateFilter, ownerFilter, platform],
+    [filterQueryText, toast],
   );
 
   useEffect(() => {
-    loadData(1);
-  }, [statusFilter, kindFilter, roleFilter, periodKeyFilter, templateFilter, ownerFilter, platform]);
+    void loadData(1);
+    return () => { requestId.current += 1; };
+  }, [loadData]);
 
   /* 2026-10-28：关键字搜索改为实时（防抖 400ms），取消「查询」按钮 */
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setPage(1);
-      loadData(1);
-    }, 400);
+    const timer = window.setTimeout(() => setSearchQuery(phoneFilter.trim()), 400);
     return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phoneFilter]);
 
   /* 任务名称候选：进页面拉一次模板列表（含已停用的历史模板，才能查到旧实例） */
@@ -272,14 +251,19 @@ export const InstancesView: React.FC = () => {
     setTemplateLabel(opt ? opt.name : '');
     setTplPickerOpen(false);
     setTplKeyword('');
-    setPage(1);
-    loadData(1, { templateId: id });
+    if (!opt) setPeriodMode('day');
+  };
+
+  const handlePeriodMode = (mode: PeriodMode) => {
+    setPeriodMode(mode);
+    if (mode !== 'day') setCycleFilter(mode === 'week' ? currentWeek : today.slice(0, 7));
   };
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    setPage(1);
-    loadData(1);
+    const query = phoneFilter.trim();
+    if (query === searchQuery) void loadData(1);
+    else setSearchQuery(query);
   };
 
   const handleResetFilters = () => {
@@ -288,22 +272,38 @@ export const InstancesView: React.FC = () => {
     setKindFilter('');
     setRoleFilter('');
     setPhoneFilter('');
-    setPeriodKeyFilter(todayStr);
+    setSearchQuery('');
+    setPeriodMode('day');
+    setDayFilter(todayStr);
     setTemplateFilter('');
     setTemplateLabel('');
     setTplKeyword('');
     setTplPickerOpen(false);
-    setPage(1);
-    loadData(1, {
-      status: '',
-      kind: '',
-      role: '',
-      phone: '',
-      periodKey: todayStr,
-      templateId: '',
-    });
     toast.info('已重置所有筛选条件（日期已恢复为今天）。', '筛选已重置');
   };
+
+  async function exportCsv() {
+    setExporting(true);
+    try {
+      const response = await fetch(`/api/admin/instances/export?${filterQueryText}`, { credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null);
+        throw new Error(error?.error?.message || `导出失败（HTTP ${response.status}）`);
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = '任务实例.csv';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      toast.error(err instanceof Error ? plainError(err.message) : '导出任务实例失败');
+    } finally {
+      setExporting(false);
+    }
+  }
 
   const [pendingRefresh, setPendingRefresh] = useState(0);
   const handlePendingChanged = useCallback(() => {
@@ -384,17 +384,29 @@ export const InstancesView: React.FC = () => {
           onSubmit={handleSearch}
           className="p-4 border-b border-slate-100 flex flex-wrap items-center gap-2.5 text-xs"
         >
-          {/* 0. 按日期选择（默认今天） */}
-          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5">
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5"
+            title={templateFilter ? undefined : '选择任务名称后可按归属周或月查看'}>
             <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-            <span className="text-slate-500 font-medium shrink-0">日期</span>
-            <input
-              type="date"
-              aria-label="选择任务日期"
-              value={periodKeyFilter}
-              onChange={(e) => setPeriodKeyFilter(e.target.value)}
-              className="bg-transparent font-mono text-slate-800 font-semibold outline-none cursor-pointer"
-            />
+            <select aria-label="日期筛选方式" value={periodMode}
+              onChange={(e) => handlePeriodMode(e.target.value as PeriodMode)}
+              className="bg-transparent text-slate-700 font-medium outline-none cursor-pointer">
+              <option value="day">按日查看</option>
+              <option value="week" disabled={!templateFilter}>按归属周</option>
+              <option value="month" disabled={!templateFilter}>按归属月</option>
+            </select>
+            {periodMode === 'week' ? (
+              <select aria-label="选择归属周" value={cycleFilter} onChange={(e) => setCycleFilter(e.target.value)}
+                className="bg-transparent font-mono text-slate-800 font-semibold outline-none cursor-pointer">
+                {weekOptions(currentWeek).map((week) => <option key={week.key} value={week.key}>{week.label}</option>)}
+              </select>
+            ) : periodMode === 'month' ? (
+              <input type="month" aria-label="选择归属月" value={cycleFilter}
+                onChange={(e) => { if (e.target.value) setCycleFilter(e.target.value); }}
+                className="bg-transparent font-mono text-slate-800 font-semibold outline-none cursor-pointer" />
+            ) : (
+              <input type="date" aria-label="选择任务日期" value={dayFilter} onChange={(e) => setDayFilter(e.target.value)}
+                className="bg-transparent font-mono text-slate-800 font-semibold outline-none cursor-pointer" />
+            )}
           </div>
 
           {/* 0.5 按任务名称查询（下拉 + 内置搜索，2026-10-28 新增） */}
@@ -533,6 +545,15 @@ export const InstancesView: React.FC = () => {
 
           <button
             type="button"
+            onClick={exportCsv}
+            disabled={exporting || loading || !total || phoneFilter.trim() !== searchQuery}
+            className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium rounded-xl inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{exporting ? '正在导出…' : '导出 CSV'}</span>
+          </button>
+          <button
+            type="button"
             onClick={handleResetFilters}
             className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium rounded-xl inline-flex items-center gap-1 cursor-pointer"
           >
@@ -565,7 +586,7 @@ export const InstancesView: React.FC = () => {
               ) : items.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-12 text-center text-slate-400">
-                    {kindFilter === 'notice' ? (
+                    {kindFilter === 'notice' && periodMode === 'day' ? (
                       <div className="space-y-1">
                         <div className="font-semibold text-slate-500">该日期暂无通知提醒实例</div>
                         <div className="text-[11px]">
@@ -590,6 +611,11 @@ export const InstancesView: React.FC = () => {
                       <td className="py-4 px-4 whitespace-nowrap">
                         <div>
                           <span className="font-bold text-slate-900 text-xs">{inst.template_name}</span>
+                          {periodMode !== 'day' && (
+                            <div className="mt-1 font-mono text-[10px] text-slate-500" title="归属周期与补发批次">
+                              {inst.period_key}
+                            </div>
+                          )}
                           {isSuperAdmin && (inst.owner_display_name || inst.owner_username) && (
                             <div className="mt-1">
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200/60 text-[10px] font-medium">

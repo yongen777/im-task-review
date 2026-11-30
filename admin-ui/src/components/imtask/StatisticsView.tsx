@@ -12,6 +12,7 @@ import type { TaskInstanceItem } from '../../lib/types';
 import { AdminScopeHeader } from './AdminScopeHeader';
 import { DepartmentTree, type DeptTreeNode } from './DepartmentTree';
 import { getInstanceStatusMeta, InstanceDetailDialog } from './InstanceDetailDialog';
+import { weekOptions } from './periodOptions';
 import { downloadStatisticsChart } from './statisticsChart';
 
 const PAGE_SIZE = 50;
@@ -111,30 +112,6 @@ function execCycleText(task: PanelTask): string {
     return '每周' + task.exec_weekdays.map((day) => weekdays[day - 1]).join('、');
   }
   return '每天';
-}
-
-function fmtDate(date: Date): string {
-  return date.toISOString().slice(5, 10).replace('-', '/');
-}
-
-export function weekOptions(currentKey: string) {
-  const [year, week] = currentKey.split('-W').map(Number);
-  const jan4 = new Date(Date.UTC(year, 0, 4));
-  const monday = new Date(Date.UTC(year, 0, 4 - ((jan4.getUTCDay() + 6) % 7) + (week - 1) * 7));
-  return Array.from({ length: 53 }, (_, index) => {
-    const mon = new Date(monday);
-    mon.setUTCDate(mon.getUTCDate() - index * 7);
-    const sun = new Date(mon);
-    sun.setUTCDate(sun.getUTCDate() + 6);
-    const thursday = new Date(mon);
-    thursday.setUTCDate(thursday.getUTCDate() + 3);
-    const isoYear = thursday.getUTCFullYear();
-    const isoWeek = Math.ceil(((thursday.getTime() - Date.UTC(isoYear, 0, 1)) / 86400000 + 1) / 7);
-    return {
-      key: isoYear + '-W' + String(isoWeek).padStart(2, '0'),
-      label: isoYear + '年第' + isoWeek + '周 (' + fmtDate(mon) + ' - ' + fmtDate(sun) + ')',
-    };
-  });
 }
 
 export function parentPath(path: string): string {
