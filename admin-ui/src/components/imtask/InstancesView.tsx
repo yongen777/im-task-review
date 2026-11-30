@@ -152,6 +152,8 @@ export const InstancesView: React.FC = () => {
   const [tplPickerOpen, setTplPickerOpen] = useState<boolean>(false);
   const [tplKeyword, setTplKeyword] = useState<string>('');
   const [templateOptions, setTemplateOptions] = useState<Array<{ id: string; name: string; kind: string }>>([]);
+  const templateInput = useRef<HTMLInputElement>(null);
+  const needsTemplate = periodMode !== 'day' && !templateFilter;
 
   // 分页状态 (P1-4: page & size=20)
   const [page, setPage] = useState<number>(1);
@@ -176,6 +178,14 @@ export const InstancesView: React.FC = () => {
   const loadData = useCallback(
     async (targetPage: number) => {
       const id = ++requestId.current;
+      if (needsTemplate) {
+        setItems([]);
+        setTotal(0);
+        setPage(1);
+        setLocalStats(null);
+        setLoading(false);
+        return;
+      }
       setLoading(true);
       try {
         const qs = new URLSearchParams(filterQueryText);
@@ -199,7 +209,7 @@ export const InstancesView: React.FC = () => {
         if (id === requestId.current) setLoading(false);
       }
     },
-    [filterQueryText, toast],
+    [filterQueryText, needsTemplate, toast],
   );
 
   useEffect(() => {
@@ -251,7 +261,6 @@ export const InstancesView: React.FC = () => {
     setTemplateLabel(opt ? opt.name : '');
     setTplPickerOpen(false);
     setTplKeyword('');
-    if (!opt) setPeriodMode('day');
   };
 
   const handlePeriodMode = (mode: PeriodMode) => {
@@ -323,7 +332,7 @@ export const InstancesView: React.FC = () => {
       />
 
       {/* 统计指标卡片（2026-11-23：随任务类型联动，点击卡片组合筛选；计数与下拉同源） */}
-      {localStats && (() => {
+      {!needsTemplate && localStats && (() => {
         const refined = localStats.refined ?? {};
         const r = (k: RefinedInstanceStatus) => refined[k] || 0;
         const cards: Array<{ label: string; count: number; status: string; tone: keyof typeof KPI_TONES }> =
@@ -379,20 +388,19 @@ export const InstancesView: React.FC = () => {
       />
 
       {/* 筛选工具栏 + 表格 + 分页 */}
-      <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs">
         <form
           onSubmit={handleSearch}
           className="p-4 border-b border-slate-100 flex flex-wrap items-center gap-2.5 text-xs"
         >
-          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5"
-            title={templateFilter ? undefined : '选择任务名称后可按归属周或月查看'}>
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5">
             <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
             <select aria-label="日期筛选方式" value={periodMode}
               onChange={(e) => handlePeriodMode(e.target.value as PeriodMode)}
               className="bg-transparent text-slate-700 font-medium outline-none cursor-pointer">
               <option value="day">按日查看</option>
-              <option value="week" disabled={!templateFilter}>按归属周</option>
-              <option value="month" disabled={!templateFilter}>按归属月</option>
+              <option value="week">按归属周</option>
+              <option value="month">按归属月</option>
             </select>
             {periodMode === 'week' ? (
               <select aria-label="选择归属周" value={cycleFilter} onChange={(e) => setCycleFilter(e.target.value)}
@@ -414,9 +422,11 @@ export const InstancesView: React.FC = () => {
             <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5">
               <ListFilter className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <input
+                ref={templateInput}
                 aria-label="按任务名称筛选"
+                aria-required={periodMode !== 'day'}
                 value={tplPickerOpen ? tplKeyword : templateLabel}
-                placeholder="全部任务名称"
+                placeholder={needsTemplate ? '请选择任务名称' : '全部任务名称'}
                 onChange={(e) => {
                   setTplKeyword(e.target.value);
                   if (!tplPickerOpen) setTplPickerOpen(true);
@@ -546,7 +556,7 @@ export const InstancesView: React.FC = () => {
           <button
             type="button"
             onClick={exportCsv}
-            disabled={exporting || loading || !total || phoneFilter.trim() !== searchQuery}
+            disabled={needsTemplate || exporting || loading || !total || phoneFilter.trim() !== searchQuery}
             className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium rounded-xl inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Download className="w-3.5 h-3.5" />
@@ -577,7 +587,17 @@ export const InstancesView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
-              {loading ? (
+              {needsTemplate ? (
+                <tr>
+                  <td colSpan={7} className="py-12 text-center text-slate-500">
+                    <p role="status">选择任务后，即可查看所选{periodMode === 'week' ? '周' : '月'}的实例和补发批次。</p>
+                    <button type="button" onClick={() => templateInput.current?.focus()}
+                      className="mt-2 rounded-lg bg-blue-50 px-3 py-1.5 font-medium text-blue-700 hover:bg-blue-100">
+                      选择任务名称
+                    </button>
+                  </td>
+                </tr>
+              ) : loading ? (
                 <tr>
                   <td colSpan={7} className="py-12 text-center text-slate-400">
                     正在加载任务实例数据…
@@ -703,7 +723,7 @@ export const InstancesView: React.FC = () => {
         </div>
 
         {/* P1-4: 分页控件（上一页 / 下一页 + 当前页/总页，size=20） */}
-        <div className="px-4 py-3 bg-slate-50/70 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className={`${needsTemplate ? 'hidden' : 'flex'} px-4 py-3 bg-slate-50/70 border-t border-slate-100 flex-wrap items-center justify-between gap-3 rounded-b-2xl text-xs`}>
           <div className="text-slate-500">
             共 <strong className="text-slate-800">{total}</strong> 条任务实例 · 每页{' '}
             <strong className="text-slate-800">{PAGE_SIZE}</strong> 条
