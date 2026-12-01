@@ -315,7 +315,7 @@ export function DataInboxFields({ value, onChange, record, media, loading, loadF
         </label>}
       </div>
       {dynamic ? <p id={`${helpId}-max-age`} className="text-slate-600">
-        上传只暂存媒体包。到点或点击「一键推送」时，按最新有效包的清单向所选角色发送导语和附件。
+        上传只暂存媒体包。到点或点击「推送」时，按最新有效包的清单向所选角色发送导语和附件。
       </p> : <><div className="space-y-1 text-slate-500 leading-relaxed">
         <p id={`${helpId}-max-age`}>
           <span className="font-medium text-slate-600">文件有效时长</span>

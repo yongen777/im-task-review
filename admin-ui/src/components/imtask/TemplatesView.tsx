@@ -1733,7 +1733,7 @@ export const TemplatesView: React.FC = () => {
                                 className="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <Send className="w-3.5 h-3.5 shrink-0" />
-                                <span>{pushingId === tpl.id ? '推送中…' : hasDynamicMedia(tpl) ? '一键推送' : '推送'}</span>
+                                <span>{pushingId === tpl.id ? '推送中…' : '推送'}</span>
                               </button>
                             )}
                             <button
