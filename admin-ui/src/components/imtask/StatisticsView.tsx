@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   BarChart3, Building2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download,
   Eye, Paperclip, RefreshCw, Search, X,
@@ -280,6 +280,7 @@ function StatisticsCatalog({ platform, focusId, focusVersion, storageKey, variab
 }) {
   const [rememberedId] = useState(() => sessionStorage.getItem(storageKey));
   const [revision, setRevision] = useState(0);
+  const taskPickerTrigger = useRef<HTMLButtonElement>(null);
   const catalog = usePanelQuery<{ items: PanelTask[] }>(
     '/api/admin/stats-panel/tasks?platform=' + encodeURIComponent(platform) + (variableOnly ? '&variable_only=1' : ''), revision,
   );
@@ -303,12 +304,107 @@ function StatisticsCatalog({ platform, focusId, focusVersion, storageKey, variab
     );
   }
   return <StatisticsTask key={task.template_id + '/' + task.statistics_period + '/' + focusVersion}
-    task={task} tasks={tasks} onTaskChange={onTaskChange}
+    task={task} tasks={tasks} onTaskChange={onTaskChange} taskPickerTrigger={taskPickerTrigger}
     onRefreshTasks={() => setRevision((n) => n + 1)} />;
 }
 
-function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks }: {
+function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
+  task: PanelTask; tasks: PanelTask[]; onChange: (id: string) => void; triggerRef: React.RefObject<HTMLButtonElement | null>;
+}) {
+  const id = useId();
+  const labelId = `${id}-label`;
+  const listId = `${id}-options`;
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const options = useMemo(() => {
+    const names = tasks.map((item) => ({ id: item.template_id, name: item.name, searchName: item.name.trim().toLowerCase() }));
+    const counts = new Map<string, number>();
+    for (const item of names) counts.set(item.searchName, (counts.get(item.searchName) ?? 0) + 1);
+    return names.map((item) => ({ ...item, hasDuplicateName: (counts.get(item.searchName) ?? 0) > 1 }));
+  }, [tasks]);
+  const selectedOption = options.find((item) => item.id === task.template_id);
+  const keyword = query.trim().toLowerCase();
+  const matches = options.filter((item) => item.searchName.includes(keyword)
+    || (item.hasDuplicateName && item.id.toLowerCase().includes(keyword)));
+  const activeId = matches[activeIndex] ? `${listId}-${matches[activeIndex].id}` : undefined;
+
+  useEffect(() => {
+    if (open) searchInput.current?.focus();
+  }, [open]);
+  useEffect(() => {
+    if (open && activeId) document.getElementById(activeId)?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeId]);
+
+  function pick(templateId: string) {
+    setOpen(false);
+    if (templateId !== task.template_id) onChange(templateId);
+    requestAnimationFrame(() => triggerRef.current?.focus());
+  }
+
+  return (
+    <div className="relative grid min-w-0 gap-1.5 text-xs font-medium text-slate-600" onBlur={(event) => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+    }}>
+      <span id={labelId}>任务</span>
+      <button type="button" ref={triggerRef} aria-labelledby={`${labelId} ${id}-value`}
+        aria-expanded={open} aria-controls={open ? listId : undefined} aria-haspopup="listbox"
+        className={fieldClass + ' flex min-w-0 items-center gap-2 text-left'} title={task.name}
+        onClick={() => {
+          setQuery('');
+          setActiveIndex(-1);
+          setOpen(!open);
+        }}>
+        <span id={`${id}-value`} className="min-w-0 flex-1 truncate">
+          {task.name}{selectedOption?.hasDuplicateName && <span className="ml-2 font-normal text-slate-500">{task.template_id}</span>}
+        </span>
+        <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+      </button>
+      {open && <div className="absolute inset-x-0 top-[3.5rem] z-30 rounded-xl border border-slate-200 bg-white p-2 shadow-lg">
+        <div className="relative">
+          <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+          <input ref={searchInput} role="combobox" aria-label="搜索任务名称" aria-autocomplete="list"
+            aria-expanded aria-controls={listId} aria-activedescendant={activeId}
+            className={fieldClass + ' pl-8'} value={query} placeholder="输入任务名称搜索"
+            onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setOpen(false);
+                triggerRef.current?.focus();
+              } else if (matches.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                event.preventDefault();
+                setActiveIndex((current) => event.key === 'ArrowDown' ? Math.min(current + 1, matches.length - 1)
+                  : current < 0 ? matches.length - 1 : Math.max(0, current - 1));
+              } else if (event.key === 'Enter' && matches[activeIndex]) {
+                event.preventDefault();
+                pick(matches[activeIndex].id);
+              }
+            }} />
+        </div>
+        <div id={listId} role="listbox" aria-labelledby={labelId} className="mt-1 max-h-64 overflow-y-auto">
+          {matches.map((item, index) => {
+            const selected = item.id === task.template_id;
+            return <div key={item.id} id={`${listId}-${item.id}`} role="option" aria-selected={selected}
+              onMouseDown={(event) => event.preventDefault()} onClick={() => pick(item.id)}
+              className={`cursor-pointer break-words rounded-lg px-3 py-2 hover:bg-slate-100 ${selected ? 'font-semibold text-blue-700' : 'text-slate-700'} ${index === activeIndex ? 'bg-blue-50' : ''}`}>
+              {item.name}
+              {item.hasDuplicateName && <span className="mt-0.5 block font-normal text-slate-500">{item.id}</span>}
+            </div>;
+          })}
+        </div>
+        {matches.length === 0 && <p role="status" className="px-3 py-2 text-slate-500">没有匹配的任务</p>}
+      </div>}
+      <span className="font-normal text-slate-500">{task.is_manual ? '立即推送' : <>执行周期 {execCycleText(task)}{task.remind_at && !task.is_adhoc ? ' · 执行时间 ' + task.remind_at : ''}</>}</span>
+    </div>
+  );
+}
+
+function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerTrigger }: {
   task: PanelTask; tasks: PanelTask[]; onTaskChange: (id: string) => void; onRefreshTasks: () => void;
+  taskPickerTrigger: React.RefObject<HTMLButtonElement | null>;
 }) {
   const isReceipt = task.is_receipt;
   const tabs = isReceipt ? receiptLabels : statusLabels;
@@ -507,13 +603,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks }: {
         </>} />
 
       <div className={panelClass + ' grid items-start gap-3 p-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1.35fr)]'}>
-        <label className="grid min-w-0 gap-1.5 text-xs font-medium text-slate-600">
-          任务
-          <select className={fieldClass} value={task.template_id} onChange={(e) => onTaskChange(e.target.value)}>
-            {tasks.map((item) => <option key={item.template_id} value={item.template_id}>{item.name}</option>)}
-          </select>
-          <span className="font-normal text-slate-500">{task.is_manual ? '立即推送' : <>执行周期 {execCycleText(task)}{task.remind_at && !task.is_adhoc ? ' · 执行时间 ' + task.remind_at : ''}</>}</span>
-        </label>
+        <StatisticsTaskPicker task={task} tasks={tasks} onChange={onTaskChange} triggerRef={taskPickerTrigger} />
         <label className="grid min-w-0 gap-1.5 text-xs font-medium text-slate-600">
           {task.is_manual ? '推送批次' : periodLabel[task.statistics_period]}
           {/* 2026-11-20 切期改造：一次性任务整族统计（once + 全部重推批次按人去重），不再切批次 */}

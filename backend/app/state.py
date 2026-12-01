@@ -3612,10 +3612,22 @@ class StateStore:
             "spec_json": json.dumps(_spec_payload, ensure_ascii=False) if _spec_payload not in (None, "") else None,
         }
 
+    def _lock_template_owner_unlocked(self, owner_id: int) -> None:
+        # 同一属主的新建和改名先锁账号行，再查名称，避免并发写入同名模板。
+        self.conn.execute("SELECT id FROM admin_user WHERE id = ? FOR UPDATE", (owner_id,)).fetchone()
+
+    def _check_template_name_unlocked(self, owner_id: int, name: str, template_id: str) -> None:
+        if self.conn.execute(
+            "SELECT 1 FROM task_template WHERE owner_id = ? AND deleted = 0 "
+            "AND TRIM(name) = ? AND template_id <> ? LIMIT 1", (owner_id, name, template_id),
+        ).fetchone():
+            raise BizError(409, "TEMPLATE_NAME_CONFLICT", "该任务名称已存在，请换一个名称")
+
     def create_template(self, payload: Dict[str, Any], actor: str = "system", owner_id: int = 1, *,
                         template_id: Optional[str] = None) -> Dict[str, Any]:
         now_s = self.now_str()
         with self.lock, self.conn:
+            self._lock_template_owner_unlocked(owner_id)
             norm = self._validate_and_normalize_template_unlocked(payload, existing=None, owner_id=owner_id)
             if template_id is None:
                 template_id = self._generate_unique_id_unlocked("task_template", "template_id", "t_")
@@ -3624,6 +3636,7 @@ class StateStore:
                 "AND action='template.purge' LIMIT 1", (template_id,),
             ).fetchone():
                 raise BizError(409, "TEMPLATE_REQUEST_EXPIRED", "此创建请求对应的模板已删除，请重新打开新建窗口")
+            self._check_template_name_unlocked(owner_id, norm["name"], template_id)
             self.conn.execute(
                 "INSERT INTO task_template(template_id, name, kind, role_ids, schema_json, allow_note, text_tpl, remind_at, notice_times, deadline, period, anchor_weekday, anchor_dom, deadline_offset, has_deadline, deadline_type, deadline_time, need_review, max_file_mb, attach_image, attach_image_path, attach_image_name, exec_weekdays, exec_dom_days, data_keys, spec_json, enabled, is_adhoc, is_manual, manual_deadline_at, deleted, created_by, created_at, updated_at, owner_id) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
@@ -3649,9 +3662,7 @@ class StateStore:
             row = self.conn.execute(sql, ((template_id or "").strip(),)).fetchone()
             return self._deserialize_template_row(row) if row else None
 
-    def list_templates(self, q: Optional[str] = None, kind: Optional[str] = None, enabled: Optional[bool] = None, page: int = 1, size: int = 20, platform: Optional[str] = None, owner_id: Optional[int] = None, *, variable_only: bool = False) -> Dict[str, Any]:
-        p, s = _clamp_page_size(page, size)
-        offset = (p - 1) * s
+    def list_templates(self, q: Optional[str] = None, kind: Optional[str] = None, enabled: Optional[bool] = None, page: int = 1, size: Optional[int] = 20, platform: Optional[str] = None, owner_id: Optional[int] = None, *, variable_only: bool = False) -> Dict[str, Any]:
         where_clauses, params = ["t.deleted = 0"], []
         if q and q.strip():
             where_clauses.append("t.name LIKE ?")
@@ -3678,26 +3689,41 @@ class StateStore:
             )
             params.extend((plat, plat))
         where_sql = "WHERE " + " AND ".join(where_clauses)
-        with self.lock:
-            total = int(self.conn.execute(f"SELECT COUNT(1) AS cnt FROM task_template t {where_sql}", tuple(params)).fetchone()["cnt"] or 0)
-            rows = self.conn.execute(
-            f"SELECT t.*, u.username AS owner_username, u.display_name AS owner_display_name "
+        sql = (
+            "SELECT t.*, u.username AS owner_username, u.display_name AS owner_display_name "
             f"FROM task_template t LEFT JOIN admin_user u ON u.id = t.owner_id "
-            f"{where_sql} ORDER BY t.created_at DESC, t.template_id DESC LIMIT ? OFFSET ?",
-            tuple(params + [s, offset]),
-        ).fetchall()
+            f"{where_sql} ORDER BY t.created_at DESC, t.template_id DESC"
+        )
+        with self.lock:
+            if size is None:
+                rows = self.conn.execute(sql, tuple(params)).fetchall()
+                total = len(rows)
+            else:
+                p, s = _clamp_page_size(page, size)
+                total = int(self.conn.execute(f"SELECT COUNT(1) AS cnt FROM task_template t {where_sql}", tuple(params)).fetchone()["cnt"] or 0)
+                rows = self.conn.execute(sql + " LIMIT ? OFFSET ?", tuple(params + [s, (p - 1) * s])).fetchall()
             return {"total": total, "items": [summarize_template(self._deserialize_template_row(r)) for r in rows]}
 
     def update_template(self, template_id: str, payload: Dict[str, Any], actor: str = "system", *,
                         owner_id: Optional[int] = None) -> Dict[str, Any]:
         clean_id, now_s = (template_id or "").strip(), self.now_str()
+        if owner_id is None:
+            owner_row = self.conn.execute(
+                "SELECT owner_id FROM task_template WHERE template_id = ? AND deleted = 0", (clean_id,),
+            ).fetchone()
+            if not owner_row:
+                raise BizError(404, "NOT_FOUND", "任务模板不存在")
+            owner_id = owner_row["owner_id"]
         with self.lock, self.conn:
+            self._lock_template_owner_unlocked(owner_id)
             row = self.conn.execute("SELECT * FROM task_template WHERE template_id = ? AND deleted = 0 FOR UPDATE", (clean_id,)).fetchone()
             if not row:
                 raise BizError(404, "NOT_FOUND", "任务模板不存在")
-            if owner_id is not None and row["owner_id"] != owner_id:
+            if row["owner_id"] != owner_id:
                 raise BizError(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
             norm = self._validate_and_normalize_template_unlocked(payload, existing=self._deserialize_template_row(row))
+            if norm["name"] != row["name"].strip():
+                self._check_template_name_unlocked(owner_id, norm["name"], clean_id)
             self.conn.execute(
                 "UPDATE task_template SET name = ?, kind = ?, role_ids = ?, schema_json = ?, allow_note = ?, text_tpl = ?, "
                 "remind_at = ?, notice_times = ?, deadline = ?, anchor_weekday = ?, anchor_dom = ?, deadline_offset = ?, "

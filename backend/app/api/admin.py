@@ -3514,7 +3514,7 @@ def create_admin_router(
         try:
             admin = _admin_profile(state, sess) if variable_only else _require_stats_panel_admin(sess)
             res = state.list_templates(
-                q=None, kind=None, enabled=None, page=1, size=500,
+                size=None,
                 platform=platform, owner_id=_owner_filter(admin, None), variable_only=variable_only,
             )
             items = []
