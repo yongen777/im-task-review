@@ -80,7 +80,7 @@ export type UploadH5Module = 'fields' | 'text' | 'image' | 'file';
 export interface DataInboxRecord {
   source_key: string;
   created_at: string;
-  status: 'waiting' | 'processing' | 'success' | 'failed' | 'skipped';
+  status: 'waiting' | 'processing' | 'queued' | 'sending' | 'success' | 'failed' | 'skipped';
   row_count: number | null;
   error_msg: string | null;
 }

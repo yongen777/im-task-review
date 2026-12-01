@@ -119,6 +119,7 @@ export interface DataInboxDraft {
 
 const inboxStatus: Record<DataInboxRecord['status'], string> = {
   waiting: '等待文件', processing: '投递中', success: '投递成功', failed: '已拦截或投递未完成', skipped: '重复文件已跳过',
+  queued: '已排队', sending: '投递中',
 };
 
 interface DataInboxTokenStatus {
@@ -134,7 +135,9 @@ interface IssuedDataInboxToken extends DataInboxTokenStatus {
   upload_url?: string | null;
 }
 
-function DataInboxTokenFields({ sourceKey, allSources = false }: { sourceKey?: string; allSources?: boolean }) {
+function DataInboxTokenFields({ sourceKey, allSources = false, dynamic = false }: {
+  sourceKey?: string; allSources?: boolean; dynamic?: boolean;
+}) {
   const [status, setStatus] = useState<DataInboxTokenStatus>();
   const [issued, setIssued] = useState<IssuedDataInboxToken>();
   const [busy, setBusy] = useState(false);
@@ -192,7 +195,9 @@ function DataInboxTokenFields({ sourceKey, allSources = false }: { sourceKey?: s
 
   const uploadUrl = issued?.upload_url?.replace(/'/g, "''");
   const command = issued && uploadUrl
-    ? `curl.exe -sS -H 'X-Data-Token: ${issued.token}' -F 'file=@C:\\路径\\通知变量表格.xlsx' --url '${uploadUrl}'`
+    ? dynamic
+      ? `python scripts/upload_to_imtask.py --base-url '${uploadUrl.replace(/\/api\/data-inbox\/[^/]+\/upload$/, '')}' --source-key '${sourceKey}' --manifest 'C:\\路径\\manifest.json'`
+      : `curl.exe -sS -H 'X-Data-Token: ${issued.token}' -F 'file=@C:\\路径\\通知变量表格.xlsx' --url '${uploadUrl}'`
     : '';
   const buttonClass = 'rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 disabled:opacity-50';
 
@@ -232,7 +237,8 @@ function DataInboxTokenFields({ sourceKey, allSources = false }: { sourceKey?: s
           </div>
           {command ? (
             <>
-              <p>Windows PowerShell 上传命令。将示例文件路径换成实际路径后运行。</p>
+              <p>{dynamic ? '在 Skill 中保存这个数据源的令牌，再替换清单路径并运行。'
+                : 'Windows PowerShell 上传命令。将示例文件路径换成实际路径后运行。'}</p>
               <code className="block break-all rounded-md bg-white px-2 py-1.5">{command}</code>
               <button type="button" className={buttonClass} onClick={() => void copy(command, '上传命令')}>复制上传命令</button>
             </>
@@ -248,29 +254,34 @@ export function PersonalDataInboxTokenFields({ allSources = false }: { allSource
   return <DataInboxTokenFields allSources={allSources} />;
 }
 
-export function DataInboxFields({ value, onChange, record, loading, loadFailed, canManageToken }: {
+export function DataInboxFields({ value, onChange, record, loading, loadFailed, canManageToken, dynamic, initiallyOpen }: {
   value: DataInboxDraft;
   onChange: (value: DataInboxDraft) => void;
   record: DataInboxRecord | null;
   loading: boolean;
   loadFailed: boolean;
   canManageToken: boolean;
+  dynamic: boolean;
+  initiallyOpen: boolean;
 }) {
   const helpId = useId();
+  const [open, setOpen] = useState(initiallyOpen || !dynamic);
   const [independentOpen, setIndependentOpen] = useState(false);
   const inputClass = 'mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2';
   const key = value.key.trim();
   const validKey = /^[A-Za-z0-9_-]{2,64}$/.test(key);
   const pathKey = validKey ? key : '{source_key}';
   return (
-    <fieldset className="space-y-2 rounded-xl border border-slate-200 p-3 text-xs">
-      <legend className="px-1 font-semibold">自动数据源接入（选填）</legend>
-      <div className="grid gap-2 sm:grid-cols-3">
+    <details className="space-y-2 rounded-xl border border-slate-200 p-3 text-xs" open={open}
+      onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer font-semibold">自动数据源接入（选填）</summary>
+      {open && <>
+      <div className={dynamic ? 'grid gap-2 sm:grid-cols-2' : 'grid gap-2 sm:grid-cols-3'}>
         <label>数据源键
           <input className={inputClass} value={value.key} maxLength={64} placeholder="例如 scores_01"
             onChange={event => onChange({ ...value, key: event.target.value })} />
         </label>
-        <label>文件有效时长（小时）
+        {!dynamic && <><label>文件有效时长（小时）
           <input className={inputClass} type="number" min={1} step={1} value={value.maxAge}
             aria-describedby={`${helpId}-max-age`}
             onChange={event => onChange({ ...value, maxAge: event.target.value })} />
@@ -279,9 +290,11 @@ export function DataInboxFields({ value, onChange, record, loading, loadFailed, 
           <input className={inputClass} type="number" min={1} step={1} value={value.minRows}
             aria-describedby={`${helpId}-min-rows`}
             onChange={event => onChange({ ...value, minRows: event.target.value })} />
-        </label>
+        </label></>}
       </div>
-      <div className="space-y-1 text-slate-500 leading-relaxed">
+      {dynamic ? <p className="text-slate-600">
+        上传图文清单后，按顺序向所选角色发送导语和图片。仅需上传触发时，可取消上方的固定推送内容。
+      </p> : <><div className="space-y-1 text-slate-500 leading-relaxed">
         <p id={`${helpId}-max-age`}>
           <span className="font-medium text-slate-600">文件有效时长</span>
           {' · 按文件上传到正式推送的最大间隔填写，与任务周期无关。超时旧表会被拦截，本次不推送。自动定时取数建议填 12–24 小时，提前跨天手工上传可填 72–168 小时。'}
@@ -291,23 +304,24 @@ export function DataInboxFields({ value, onChange, record, loading, loadFailed, 
           {' · 用于防止空表或残缺表，只计数据行，低于下限会拦截本次推送。固定全员通知建议按正常人数的 70%–80% 取整数，给人员变动留出余量。按动态未完成名单催办时可填 1。'}
         </p>
       </div>
-      <p className="text-slate-600">同机文件放入接入目录的 <code>{pathKey}/incoming/</code>。跨机请请求业务端口，携带文件字段 <code>file</code> 和上传令牌。</p>
-      <code className="block break-all text-slate-800">POST /api/data-inbox/{pathKey}/upload</code>
+      <p className="text-slate-600">同机文件放入接入目录的 <code>{pathKey}/incoming/</code>。跨机请请求业务端口，携带文件字段 <code>file</code> 和上传令牌。</p></>}
+      <code className="block break-all text-slate-800">POST /api/data-inbox/{pathKey}/{dynamic ? 'push-notice' : 'upload'}</code>
       {canManageToken && <PersonalDataInboxTokenFields />}
       {canManageToken && validKey && (
         <details onToggle={event => setIndependentOpen(event.currentTarget.open)}>
           <summary className="cursor-pointer py-1 font-medium text-slate-600">高级选项 · 单数据源独立令牌</summary>
-          {independentOpen && <DataInboxTokenFields key={key} sourceKey={key} />}
+          {independentOpen && <DataInboxTokenFields key={key} sourceKey={key} dynamic={dynamic} />}
         </details>
       )}
       {loading && <p role="status">正在读取最近接入记录…</p>}
       {!loading && (record?.source_key === key ? (
         <p className="break-words text-slate-700">
           最近接入 {record.created_at} · {inboxStatus[record.status]}
-          {record.row_count !== null && ` · ${record.row_count} 行`}
+          {record.row_count !== null && ` · ${record.row_count} ${dynamic ? '人' : '行'}`}
           {record.error_msg && ` · ${record.error_msg}`}
         </p>
       ) : <p className="text-slate-500">{loadFailed ? '最近接入记录读取失败' : '暂无接入记录'}</p>)}
-    </fieldset>
+      </>}
+    </details>
   );
 }

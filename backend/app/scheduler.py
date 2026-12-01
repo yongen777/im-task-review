@@ -941,7 +941,7 @@ class Scheduler:
         else:
             stats["failed"] += 1
             if send_res is not None and send_res.need_activate:
-                self.state.mark_delivery_target_unusable(task["phone"])
+                self.state.mark_delivery_target_unusable(task["phone"], platform=task.get("delivery_platform"))
         return ok
 
     def _deliver_batch_concurrent(
@@ -978,7 +978,10 @@ class Scheduler:
                     if not self._manual_500_retry_eligible(task):
                         res = SendResult(ok=False, result="skipped", error="MANUAL_RETRY_NO_LONGER_ELIGIBLE")
                         return res, format_dt(self.now())
+                elif task.get("eligible") is not None and not task["eligible"]():
+                    return SendResult(ok=False, result="skipped", error="TASK_CLOSED"), format_dt(self.now())
                 elif (task.get("instance_id") is not None
+                        and task.get("eligible") is None
                         and task["kind"] in ("notice", "notice_receipt", "remind", "manual_push")
                         and not self._instance_still_deliverable(int(task["instance_id"]), task["kind"])):
                     return SendResult(ok=False, result="skipped", error="TASK_CLOSED"), format_dt(self.now())
@@ -1711,6 +1714,93 @@ class Scheduler:
                 targets.pop(target)
         return delivered
 
+    def supports_inbox_images(self, platform):
+        notifier = (self.notifiers or {self.state.platform: self.notifier}).get(platform)
+        return any(callable(getattr(notifier, method, None))
+                   for method in ("prepare_notice_attachment", "send_notice_attachment", "send_image"))
+
+    def _inbox_recipient_eligible(self, job, instance_id, platform, external_id, external_type):
+        tpl = self.state.get_template(job["template_id"])
+        inst = self.state.get_instance(instance_id)
+        if (not tpl or not inst or inst["status"] not in ("pending", "sent")
+                or (tpl["spec_json"] or {}).get("data_source_key") != job["source_key"]
+                or variable_notice_config(tpl) or tpl["owner_id"] != inst["owner_id"]
+                or not self.state._template_owner_enabled(tpl["owner_id"])
+                or platform not in self.state._owner_allowed_platforms(tpl["owner_id"])
+                or self._template_platform(tpl) != platform or self.state.instance_close_reason(inst, tpl)):
+            return False
+        target = self.state.get_delivery_target(inst["phone"], platform=platform)
+        return bool(target and (target["external_id"], target.get("external_type") or "user")
+                    == (external_id, external_type))
+
+    def deliver_inbox_notice(self, job, items, now):
+        """按导语、图片顺序分阶段投递，每阶段复用现有并发引擎与发前占位。"""
+        tpl = self.state.get_template(job["template_id"])
+        if (not tpl or not tpl["enabled"] or not tpl["role_ids"]
+                or (tpl["spec_json"] or {}).get("data_source_key") != job["source_key"]
+                or variable_notice_config(tpl)):
+            return 0
+        platform = self._template_platform(tpl)
+        if (not self.state._template_owner_enabled(tpl["owner_id"])
+                or platform not in self.state._owner_allowed_platforms(tpl["owner_id"])
+                or not self.supports_inbox_images(platform)):
+            return 0
+        notifier = (self.notifiers or {self.state.platform: self.notifier})[platform]
+        recipients = []
+        for inst in self.state.list_instances_for_period(tpl["template_id"], job["batch_key"]):
+            target = self.state.get_delivery_target(inst["phone"], platform=platform)
+            if target and target["external_id"]:
+                recipients.append((inst, target["external_id"], target.get("external_type") or "user"))
+
+        now_s = format_dt(now)
+        stats = {"sent": 0, "failed": 0, "skipped": 0, "missed": 0}
+        phases = []
+        for sequence, item in enumerate(items, 1):
+            source = item["path"]
+            asset = {"kind": "image", "file_name": item["name"] + Path(source).suffix}
+            prepare = getattr(notifier, "prepare_notice_attachment", None)
+            prepared = {platform: prepare(source, asset)} if recipients and callable(prepare) else {}
+            if isinstance(prepared.get(platform), SendResult):
+                return 0
+            phases.extend(((sequence, "notice", item["caption"], None),
+                           (sequence, "inbox_image_end" if sequence == len(items) else "notice_img", "",
+                            (source, asset, prepared))))
+        for sequence, kind, caption, media in phases:
+            tasks, targets = [], []
+            for offset in range(0, len(recipients), 400):
+                with self.state.lock, self.state.conn:
+                    for inst, external_id, external_type in recipients[offset:offset + 400]:
+                        idem = self._idem_for(make_idem_key(tpl["template_id"], inst["phone"],
+                                                           job["batch_key"], kind, sequence, job["planned_at"]), platform)
+                        task = self._prepare_delivery(
+                            template_id=tpl["template_id"], instance_id=inst["id"], phone=inst["phone"],
+                            external_id=external_id, kind=kind, planned_str=job["planned_at"][:19],
+                            delay_sec=0, idem_key=idem, msg_text_fn=lambda: caption, cur_dt=now, now_s=now_s,
+                            stats=stats, claim=True, once=True,
+                        )
+                        if not task:
+                            continue
+                        task["eligible"] = functools.partial(self._inbox_recipient_eligible, job, inst["id"],
+                                                             platform, external_id, external_type)
+                        task["delivery_platform"] = platform
+                        if media is None:
+                            task["send_fn"] = functools.partial(notifier.send_text, receive_type=external_type)
+                        else:
+                            source, asset, prepared = media
+                            native = self._native_notice_sender(notifier, source, asset, external_id,
+                                                                external_type, idem, prepared, platform)
+                            task["send_fn"] = lambda _id, _text, _idem, send=native: (
+                                send() if send else SendResult(False, "failed", error="NATIVE_IMAGE_UNAVAILABLE"))
+                        tasks.append(task)
+                        targets.append((inst, external_id, external_type))
+            recipients = [target for target, ok in zip(targets, self._deliver_batch_concurrent(tasks, stats)) if ok]
+            if not recipients:
+                break
+        with self.state.lock, self.state.conn:
+            for inst, _, _ in recipients:
+                self.state.update_instance_status(inst["id"], "sent")
+        return len(recipients)
+
     def _notice_snapshot_media(self, tpl, period, seq, now_s, values, *, capture_keys=False):
         from mimetypes import guess_type
         from .notice_receipts import media_path
@@ -1875,8 +1965,11 @@ class Scheduler:
                 continue
             spec = tpl.get("spec_json")
             if tpl["kind"] == "notice" and isinstance(spec, dict) and spec.get("data_source_key"):
-                dispatch(self, tpl, cur_dt, stats)
-                continue
+                if variable_notice_config(tpl):
+                    dispatch(self, tpl, cur_dt, stats)
+                    continue
+                if not tpl.get("notice_times"):
+                    continue
             if not tpl["role_ids"]:
                 continue
 

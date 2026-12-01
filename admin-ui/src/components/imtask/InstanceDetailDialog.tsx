@@ -170,6 +170,7 @@ const reminderKindLabels: Record<string, string> = {
   portal: '工作台任务下发',
   submit_ack: '提交成功回执',
   notice_img: '通知图片',
+  inbox_image_end: '通知图片',
   notice_img_link: '通知图片链接',
   /* 2026-11-20：补齐通知附件的发送记录译名（原来这几种直接显示英文 kind） */
   notice_file: '通知文件',

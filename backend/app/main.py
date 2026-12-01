@@ -320,6 +320,21 @@ async def _scheduler_loop(scheduler: Scheduler, stop_event: asyncio.Event) -> No
             pass
 
 
+async def _inbox_notice_loop(scheduler: Scheduler, stop_event: asyncio.Event) -> None:
+    from .data_inbox_notice import dispatch_notice
+
+    while not stop_event.is_set():
+        try:
+            if await asyncio.to_thread(dispatch_notice, scheduler):
+                continue
+        except Exception:
+            logger.exception("动态图文队列执行异常")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def serve_dual_ports(config: Optional[Config] = None) -> None:
     """在同一事件循环内同时监听业务端口 (IMT_PUBLIC_PORT) 与管理后台端口 (IMT_ADMIN_PORT)，并启动 30s 调度循环。"""
     cfg = config or Config.from_env()
@@ -343,6 +358,7 @@ async def serve_dual_ports(config: Optional[Config] = None) -> None:
     adm_server = uvicorn.Server(adm_cfg)
     stop_event = asyncio.Event()
     sched_task = asyncio.create_task(_scheduler_loop(scheduler, stop_event))
+    inbox_task = asyncio.create_task(_inbox_notice_loop(scheduler, stop_event))
     cleanup_task = asyncio.create_task(run_upload_cleanup_loop(store, stop_event))
 
     try:
@@ -352,6 +368,7 @@ async def serve_dual_ports(config: Optional[Config] = None) -> None:
         sched_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await sched_task
+        await inbox_task
         await cleanup_task
         chan.close()
         store.close()

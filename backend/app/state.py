@@ -813,17 +813,20 @@ class StateStore:
             raise BizError(403, "DATA_INBOX_TOKEN_DISABLED", "上传令牌所属管理员已停用")
         return self.parse_admin_account(account)
 
-    def verify_data_inbox_token(self, key: str, digest: str, *, personal: bool) -> bool:
-        """单源优先，个人令牌必须按模板授权。返回 False 表示可以尝试旧环境变量。"""
+    def verify_data_inbox_token(self, key: str, digest: str, *, personal: bool,
+                                for_notice: bool = False) -> bool | int:
+        """单源优先。图文入口返回经授权的模板归属，用于队列的二次校验。"""
         with self.conn:
             source = self._data_inbox_token_row(key, lock=True)
             if source and source["enabled"] and hmac.compare_digest(digest, source["token_hash"]):
                 admin = self._active_inbox_token_admin(source["owner_id"])
+                if for_notice:
+                    self.require_data_inbox_notice_owner(key, admin)
                 self.conn.execute("UPDATE data_inbox_token SET last_used_at=? WHERE source_key=?",
                                   (self.now_str(), key))
                 self._insert_audit_unlocked(admin["username"], "data_inbox.upload.authorized", "data_inbox_source",
                                             key, {"auth_source": "source_token"})
-                return True
+                return int(admin["id"]) if for_notice else True
             if personal:
                 row = self.conn.execute(
                     "SELECT admin_id, token_hash, enabled FROM data_inbox_admin_token "
@@ -834,6 +837,8 @@ class StateStore:
                         raise BizError(403, "DATA_INBOX_TOKEN_DISABLED", "该个人上传令牌已停用")
                     admin_id = int(row["admin_id"])
                     admin = self._active_inbox_token_admin(admin_id)
+                    if for_notice:
+                        self.require_data_inbox_notice_owner(key, admin)
                     if admin["role_level"] != self.SUPER_ADMIN:
                         if ((source and source["owner_id"] != admin_id)
                                 or self._data_inbox_template_owners(key) != {admin_id}):
@@ -842,13 +847,25 @@ class StateStore:
                                       (self.now_str(), admin_id))
                     self._insert_audit_unlocked(admin["username"], "data_inbox.upload.authorized", "data_inbox_source",
                                                 key, {"auth_source": "personal_token"})
-                    return True
+                    return admin_id if for_notice else True
             if source and not source["enabled"]:
                 raise BizError(403, "DATA_INBOX_TOKEN_DISABLED", "该数据源的上传令牌已停用")
+            if for_notice and not personal and self.conn.execute(
+                "SELECT 1 FROM data_inbox_token WHERE token_hash=? AND enabled=1 LIMIT 1", (digest,),
+            ).fetchone():
+                raise BizError(403, "FORBIDDEN_OWNER", "该上传令牌只可用于其所属数据源")
             # 个人前缀专用于数据库，已经重置的个人令牌即使仍在环境变量里也不能复活。
             if source or personal:
                 raise BizError(401, "INVALID_DATA_INBOX_TOKEN", "上传密钥无效")
         return False
+
+    def require_data_inbox_notice_owner(self, key: str, admin: Dict[str, Any]) -> None:
+        if admin["role_level"] != self.SUB_ADMIN:
+            raise BizError(403, "SUPER_ADMIN_READONLY", "请使用分级管理员的上传令牌推送通知")
+        owner_id = int(admin["id"])
+        self._owned_data_inbox_token(key, owner_id)
+        if self._data_inbox_template_owners(key) != {owner_id}:
+            raise BizError(403, "FORBIDDEN_OWNER", "该数据源未独立归属于当前管理员的模板")
 
     # ── 2026-11-04 多管理员分级（超级管理员 + 分级管理员）────────────────────
     # 口径（用户 2026-11-04 定）：
@@ -3157,7 +3174,9 @@ class StateStore:
             except ValueError:
                 _spec_payload = None
         from .data_inbox import normalize_settings
+        variable_notice = isinstance(_spec_payload, dict) and _spec_payload.get("variable_notice") is not None
         inbox_settings = normalize_settings(_spec_payload) if isinstance(_spec_payload, dict) else {}
+        dynamic_notice = bool(inbox_settings and not variable_notice)
 
         # ── 2026-11-12 任务B：kind="upload" 归一 ─────────────────────────────
         # 前端重构后「上传任务」统一传 kind="upload"（不再细分 form/image/file），
@@ -3196,21 +3215,24 @@ class StateStore:
         if not isinstance(role_ids_raw, list):
             raise BizError(400, "VALIDATION_FAILED", "role_ids 必须为数组")
         role_ids = list(dict.fromkeys(str(rid or "").strip() for rid in role_ids_raw if str(rid or "").strip()))
-        if inbox_settings or (isinstance(_spec_payload, dict) and _spec_payload.get("variable_notice") is not None):
+        if variable_notice:
             role_ids = []
         if role_ids:
             placeholders = ",".join("?" for _ in role_ids)
             roles = {
-                r["role_id"]: r["platform"]
+                r["role_id"]: r
                 for r in self.conn.execute(
-                    f"SELECT role_id, platform FROM role WHERE role_id IN ({placeholders}) LOCK IN SHARE MODE",
+                    f"SELECT role_id, platform, owner_id FROM role WHERE role_id IN ({placeholders}) LOCK IN SHARE MODE",
                     tuple(role_ids),
                 ).fetchall()
             }
             missing_roles = [r for r in role_ids if r not in roles]
             if missing_roles:
                 raise BizError(400, "VALIDATION_FAILED", f"关联角色不存在: {', '.join(missing_roles)}")
-            if len(set(roles.values())) > 1:
+            if dynamic_notice and any(role["owner_id"] != (owner_id if owner_id is not None else existing["owner_id"])
+                                      for role in roles.values()):
+                raise BizError(403, "FORBIDDEN_OWNER", "通知角色不属于当前管理员")
+            if len({role["platform"] for role in roles.values()}) > 1:
                 raise BizError(400, "VALIDATION_FAILED", "同一任务模板只能选择同一办公软件下的角色")
 
         text_tpl = str(merged.get("text_tpl") or "").strip()
@@ -3245,21 +3267,24 @@ class StateStore:
         from .variable_notice import columns_for, validate as validate_variable_notice, validate_platform
 
         if inbox_settings:
-            if kind != "notice" or is_manual or is_adhoc:
-                raise BizError(400, "INVALID_DATA_INBOX_MODE", "自动数据源仅用于定时变量通知")
+            if kind != "notice" or is_adhoc or (variable_notice and is_manual):
+                raise BizError(400, "INVALID_DATA_INBOX_MODE", "数据源支持普通通知和定时变量通知")
             owner = owner_id if owner_id is not None else existing["owner_id"]
             config = _spec_payload.get("variable_notice")
             platform = config.get("platform") if isinstance(config, dict) else None
+            key = inbox_settings["data_source_key"]
             if not (existing and set(payload) == {"enabled"} and payload["enabled"] is False):
-                key = inbox_settings["data_source_key"]
                 source = self._owned_data_inbox_token(key, owner, lock=True)
                 old_spec = (existing or {}).get("spec_json")
-                if not source and (not isinstance(old_spec, dict) or old_spec.get("data_source_key") != key):
+                if dynamic_notice or (not source and (not isinstance(old_spec, dict) or old_spec.get("data_source_key") != key)):
                     self._check_legacy_data_inbox_owner(key, owner)
-                columns_for(text_tpl)
-                validate_platform(self, owner, platform)
-            _spec_payload = {**_spec_payload, **inbox_settings, "variable_notice": {"platform": platform}}
-        elif isinstance(_spec_payload, dict) and _spec_payload.get("variable_notice") is not None:
+                if variable_notice:
+                    columns_for(text_tpl)
+                    validate_platform(self, owner, platform)
+            _spec_payload = {**_spec_payload, **(inbox_settings if variable_notice else {"data_source_key": key})}
+            if variable_notice:
+                _spec_payload["variable_notice"] = {"platform": platform}
+        elif variable_notice:
             if kind != "notice" or not is_manual:
                 raise BizError(400, "INVALID_VARIABLE_NOTICE_MODE", "变量表格仅用于一次性立即推送的通知提醒")
             if not (existing and set(payload) == {"enabled"} and payload["enabled"] is False):
@@ -3318,7 +3343,9 @@ class StateStore:
             raise BizError(400, "VALIDATION_FAILED", "通知类模板不支持自主上报")
         if is_adhoc:
             text_tpl = ""
-        elif not text_tpl and not (kind == "notice" and (notice_assets or notice_images or merged.get("attach_image_path"))):
+        has_static_notice = bool(text_tpl or notice_assets or notice_images or merged.get("attach_image_path"))
+        inbox_only = dynamic_notice and not has_static_notice
+        if not is_adhoc and not text_tpl and not (kind == "notice" and (has_static_notice or dynamic_notice)):
             raise BizError(400, "VALIDATION_FAILED", "提醒文案 text_tpl 不能为空")
 
         if kind == "notice" or is_manual:
@@ -3351,7 +3378,7 @@ class StateStore:
         # 2026-11-12 任务E1：截止配置三件套默认值（notice 分支不参与，保持数据库列默认）
         has_deadline, deadline_type, deadline_time = True, None, None
 
-        if kind == "notice" and is_manual:
+        if kind == "notice" and (is_manual or inbox_only):
             has_deadline = False
         elif kind == "notice":
             nt_raw = merged.get("notice_times")
@@ -5253,7 +5280,9 @@ class StateStore:
     def ensure_template_instances(self, template_id: str, period_key: str, deadline_at: str,
                                   now_str: Optional[str] = None,
                                   trigger_at: Optional[str] = None,
-                                  only_phones: Optional[set] = None) -> List[Dict[str, Any]]:
+                                  only_phones: Optional[set] = None, *,
+                                  track_receipt: bool = True,
+                                  exclude_phones: Optional[set] = None) -> List[Dict[str, Any]]:
         """为模板生成当期实例。
 
         2026-11-09 用户口径（三条）：
@@ -5292,7 +5321,7 @@ class StateStore:
         trigger = trigger_at or now_s
         from .notice_media import notice_receipt_config
 
-        receipt_mode, phrase = notice_receipt_config(tpl)
+        receipt_mode, phrase = notice_receipt_config(tpl) if track_receipt else (None, None)
         receipt_platform = tpl_plats[0] if phrase and len(tpl_plats) == 1 else None
         role_names = self._role_names_snapshot(tpl.get("role_ids"))
         with self.lock, self.conn:
@@ -5307,6 +5336,8 @@ class StateStore:
             # 成员建实例（不建已完成者的新批次副本，避免后台实例页与待办里多出噪音行）。
             if only_phones is not None:
                 members = [m for m in members if str(m.get("phone") or "") in only_phones]
+            if exclude_phones:
+                members = [m for m in members if m["phone"] not in exclude_phones]
             for m in members:
                 # 2026-11-09：当天激活的成员只建「激活时刻之后」的实例
                 # 判定：激活时刻**晚于**本次触发时刻 → 这次的任务还没轮到他 → 跳过

@@ -15,7 +15,7 @@ INDEPENDENT = f"/api/admin/data-inbox/{SOURCE}/token"
 
 def template(client, source_key):
     draft = payload({"platform": "zdxlz"}, mode="none", data_source_key=source_key)
-    draft.update(is_manual=False, notice_times=["10:00"])
+    draft.update(name=f"接入模板 {source_key}", is_manual=False, notice_times=["10:00"])
     response = client.post(TEMPLATES, json=draft)
     assert response.status_code == 200, response.text
     return response.json()["template_id"]

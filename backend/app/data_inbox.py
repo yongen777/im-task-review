@@ -53,11 +53,15 @@ def _legacy_upload_token(key):
     return token if isinstance(token, str) and token else None
 
 
-def authorize_upload(state, key, token):
+def authorize_upload(state, key, token, *, for_notice=False):
     supplied = token.encode("utf-8")
     personal = PERSONAL_TOKEN.fullmatch(token) is not None
-    if state.verify_data_inbox_token(key, hashlib.sha256(supplied).hexdigest(), personal=personal):
-        return
+    verified = state.verify_data_inbox_token(key, hashlib.sha256(supplied).hexdigest(),
+                                            personal=personal, for_notice=for_notice)
+    if verified:
+        return verified
+    if for_notice:
+        raise BizError(403, "DATA_INBOX_TOKEN_NOT_CONFIGURED", "请使用该数据源或模板管理员的上传令牌")
     expected = _legacy_upload_token(key)
     if expected is None:
         raise BizError(403, "DATA_INBOX_TOKEN_NOT_CONFIGURED", "数据源未配置上传密钥")
