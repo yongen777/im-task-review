@@ -839,7 +839,7 @@ class StateStore:
                     admin = self._active_inbox_token_admin(admin_id)
                     if for_notice:
                         self.require_data_inbox_notice_owner(key, admin)
-                    if admin["role_level"] != self.SUPER_ADMIN:
+                    elif admin["role_level"] != self.SUPER_ADMIN:
                         if ((source and source["owner_id"] != admin_id)
                                 or self._data_inbox_template_owners(key) != {admin_id}):
                             raise BizError(403, "FORBIDDEN_OWNER", "该数据源未独立归属于当前管理员的模板")
@@ -861,10 +861,11 @@ class StateStore:
 
     def require_data_inbox_notice_owner(self, key: str, admin: Dict[str, Any]) -> None:
         if admin["role_level"] != self.SUB_ADMIN:
-            raise BizError(403, "SUPER_ADMIN_READONLY", "请使用分级管理员的上传令牌推送通知")
+            raise BizError(403, "SUPER_ADMIN_READONLY", "请使用分级管理员的上传令牌暂存媒体包")
         owner_id = int(admin["id"])
-        self._owned_data_inbox_token(key, owner_id)
-        if self._data_inbox_template_owners(key) != {owner_id}:
+        source = self._owned_data_inbox_token(key, owner_id)
+        owners = self._data_inbox_template_owners(key)
+        if owners - {owner_id} or (not owners and source is None):
             raise BizError(403, "FORBIDDEN_OWNER", "该数据源未独立归属于当前管理员的模板")
 
     # ── 2026-11-04 多管理员分级（超级管理员 + 分级管理员）────────────────────
@@ -3281,7 +3282,9 @@ class StateStore:
                 if variable_notice:
                     columns_for(text_tpl)
                     validate_platform(self, owner, platform)
-            _spec_payload = {**_spec_payload, **(inbox_settings if variable_notice else {"data_source_key": key})}
+            _spec_payload = {**_spec_payload, **(inbox_settings if variable_notice else {
+                "data_source_key": key, "max_file_age_hours": inbox_settings["max_file_age_hours"],
+            })}
             if variable_notice:
                 _spec_payload["variable_notice"] = {"platform": platform}
         elif variable_notice:
@@ -3344,7 +3347,8 @@ class StateStore:
         if is_adhoc:
             text_tpl = ""
         has_static_notice = bool(text_tpl or notice_assets or notice_images or merged.get("attach_image_path"))
-        inbox_only = dynamic_notice and not has_static_notice
+        legacy_unscheduled = (dynamic_notice and existing and not merged.get("notice_times")
+                              and "notice_times" not in payload)
         if not is_adhoc and not text_tpl and not (kind == "notice" and (has_static_notice or dynamic_notice)):
             raise BizError(400, "VALIDATION_FAILED", "提醒文案 text_tpl 不能为空")
 
@@ -3378,7 +3382,7 @@ class StateStore:
         # 2026-11-12 任务E1：截止配置三件套默认值（notice 分支不参与，保持数据库列默认）
         has_deadline, deadline_type, deadline_time = True, None, None
 
-        if kind == "notice" and (is_manual or inbox_only):
+        if kind == "notice" and (is_manual or legacy_unscheduled):
             has_deadline = False
         elif kind == "notice":
             nt_raw = merged.get("notice_times")
@@ -5281,8 +5285,7 @@ class StateStore:
                                   now_str: Optional[str] = None,
                                   trigger_at: Optional[str] = None,
                                   only_phones: Optional[set] = None, *,
-                                  track_receipt: bool = True,
-                                  exclude_phones: Optional[set] = None) -> List[Dict[str, Any]]:
+                                  track_receipt: bool = True) -> List[Dict[str, Any]]:
         """为模板生成当期实例。
 
         2026-11-09 用户口径（三条）：
@@ -5336,8 +5339,6 @@ class StateStore:
             # 成员建实例（不建已完成者的新批次副本，避免后台实例页与待办里多出噪音行）。
             if only_phones is not None:
                 members = [m for m in members if str(m.get("phone") or "") in only_phones]
-            if exclude_phones:
-                members = [m for m in members if m["phone"] not in exclude_phones]
             for m in members:
                 # 2026-11-09：当天激活的成员只建「激活时刻之后」的实例
                 # 判定：激活时刻**晚于**本次触发时刻 → 这次的任务还没轮到他 → 跳过
@@ -5369,8 +5370,9 @@ class StateStore:
     @staticmethod
     def supports_push_completion_filter(template: Dict[str, Any]) -> bool:
         from .notice_media import notice_receipt_config
+        from .data_inbox_notice import config_for as media_config
 
-        return template["kind"] != "notice" or bool(notice_receipt_config(template)[0])
+        return template["kind"] != "notice" or (not media_config(template) and bool(notice_receipt_config(template)[0]))
 
     def _completion_period_where(self, template_id: str, period_key: str, *,
                                  alias: str = "", template: Optional[Dict[str, Any]] = None) -> tuple:

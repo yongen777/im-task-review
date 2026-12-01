@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from 'react';
 import { api, plainError } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import { getCsrfToken } from '../../lib/realApi';
-import { DataInboxRecord, VariableNoticeConfig, VariableNoticeIssue } from '../../lib/types';
+import { DataInboxMedia, DataInboxRecord, VariableNoticeConfig, VariableNoticeIssue } from '../../lib/types';
 
 export interface VariableNoticeSample {
   phone: string;
@@ -120,6 +120,7 @@ export interface DataInboxDraft {
 const inboxStatus: Record<DataInboxRecord['status'], string> = {
   waiting: '等待文件', processing: '投递中', success: '投递成功', failed: '已拦截或投递未完成', skipped: '重复文件已跳过',
   queued: '已排队', sending: '投递中',
+  media_pending: '已排队', media_sending: '投递中',
 };
 
 interface DataInboxTokenStatus {
@@ -254,10 +255,31 @@ export function PersonalDataInboxTokenFields({ allSources = false }: { allSource
   return <DataInboxTokenFields allSources={allSources} />;
 }
 
-export function DataInboxFields({ value, onChange, record, loading, loadFailed, canManageToken, dynamic, initiallyOpen }: {
+export function DataInboxMediaSummary({ media, loadFailed = false }: {
+  media: DataInboxMedia | null;
+  loadFailed?: boolean;
+}) {
+  if (!media) return <p className="text-slate-500">{loadFailed ? '最新媒体包读取失败' : '暂无入库媒体包'}</p>;
+  return <div className="space-y-1.5">
+    <p className="font-medium text-slate-700">最近入库 {media.stored_at} · {media.media_count} 项媒体</p>
+    <ul className="space-y-1.5">
+      {media.items.map((item, index) => (
+        <li key={item.preview_url}>
+          <a className="break-words text-blue-700 hover:underline" href={item.preview_url} target="_blank" rel="noreferrer">
+            {index + 1}. {item.name} · {item.kind === 'image' ? '预览图片' : item.kind === 'video' ? '播放视频' : '下载文件'}
+          </a>
+          {item.caption_summary && <p className="break-words whitespace-pre-line text-slate-500">{item.caption_summary}</p>}
+        </li>
+      ))}
+    </ul>
+  </div>;
+}
+
+export function DataInboxFields({ value, onChange, record, media, loading, loadFailed, canManageToken, dynamic, initiallyOpen }: {
   value: DataInboxDraft;
   onChange: (value: DataInboxDraft) => void;
   record: DataInboxRecord | null;
+  media: DataInboxMedia | null;
   loading: boolean;
   loadFailed: boolean;
   canManageToken: boolean;
@@ -281,19 +303,19 @@ export function DataInboxFields({ value, onChange, record, loading, loadFailed, 
           <input className={inputClass} value={value.key} maxLength={64} placeholder="例如 scores_01"
             onChange={event => onChange({ ...value, key: event.target.value })} />
         </label>
-        {!dynamic && <><label>文件有效时长（小时）
+        <label>{dynamic ? '媒体包有效时长（小时）' : '文件有效时长（小时）'}
           <input className={inputClass} type="number" min={1} step={1} value={value.maxAge}
             aria-describedby={`${helpId}-max-age`}
             onChange={event => onChange({ ...value, maxAge: event.target.value })} />
         </label>
-        <label>最低行数
+        {!dynamic && <label>最低行数
           <input className={inputClass} type="number" min={1} step={1} value={value.minRows}
             aria-describedby={`${helpId}-min-rows`}
             onChange={event => onChange({ ...value, minRows: event.target.value })} />
-        </label></>}
+        </label>}
       </div>
-      {dynamic ? <p className="text-slate-600">
-        上传清单后，按顺序向所选角色发送导语和附件，支持图片、文件和视频。仅需上传触发时，可取消上方的固定推送内容。
+      {dynamic ? <p id={`${helpId}-max-age`} className="text-slate-600">
+        上传只暂存媒体包。到点或点击「一键推送」时，按最新有效包的清单向所选角色发送导语和附件。
       </p> : <><div className="space-y-1 text-slate-500 leading-relaxed">
         <p id={`${helpId}-max-age`}>
           <span className="font-medium text-slate-600">文件有效时长</span>
@@ -305,7 +327,7 @@ export function DataInboxFields({ value, onChange, record, loading, loadFailed, 
         </p>
       </div>
       <p className="text-slate-600">同机文件放入接入目录的 <code>{pathKey}/incoming/</code>。跨机请请求业务端口，携带文件字段 <code>file</code> 和上传令牌。</p></>}
-      <code className="block break-all text-slate-800">POST /api/data-inbox/{pathKey}/{dynamic ? 'push-notice' : 'upload'}</code>
+      <code className="block break-all text-slate-800">POST /api/data-inbox/{pathKey}/{dynamic ? 'stage-media' : 'upload'}</code>
       {canManageToken && <PersonalDataInboxTokenFields />}
       {canManageToken && validKey && (
         <details onToggle={event => setIndependentOpen(event.currentTarget.open)}>
@@ -314,13 +336,14 @@ export function DataInboxFields({ value, onChange, record, loading, loadFailed, 
         </details>
       )}
       {loading && <p role="status">正在读取最近接入记录…</p>}
+      {!loading && dynamic && <DataInboxMediaSummary media={media?.source_key === key ? media : null} loadFailed={loadFailed} />}
       {!loading && (record?.source_key === key ? (
         <p className="break-words text-slate-700">
-          最近接入 {record.created_at} · {inboxStatus[record.status]}
+          {dynamic ? '最近投递' : '最近接入'} {record.created_at} · {inboxStatus[record.status]}
           {record.row_count !== null && ` · ${record.row_count} ${dynamic ? '人' : '行'}`}
           {record.error_msg && ` · ${record.error_msg}`}
         </p>
-      ) : <p className="text-slate-500">{loadFailed ? '最近接入记录读取失败' : '暂无接入记录'}</p>)}
+      ) : !dynamic && <p className="text-slate-500">{loadFailed ? '最近接入记录读取失败' : '暂无接入记录'}</p>)}
       </>}
     </details>
   );

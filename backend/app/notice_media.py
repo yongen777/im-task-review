@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import logging
 import re
 import secrets
 import unicodedata
@@ -10,6 +11,7 @@ from pathlib import Path
 
 
 MIB = 1024 * 1024
+logger = logging.getLogger(__name__)
 LIMITS = {"image": 9 * MIB, "file": 64 * MIB, "video": 100 * MIB}
 MEDIA_DELIVERY = {
     "image": ("notice_img", "notice_img_link", "点击查看"),
@@ -166,10 +168,12 @@ def store_asset(store, owner: int, kind: str, filename: str, source, size: int, 
                 output.write(block)
         if written != size:
             raise BizError(400, "FILE_SIZE_REJECTED", "附件大小发生变化，请重新上传")
-        store.conn.execute(
-            "INSERT INTO notice_asset(asset_id,owner_id,kind,storage_name,file_name,mime,size,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (asset_id, owner, kind, stored, filename, mime, size, store.now_str()),
-        )
+        with store.lock, store.conn:
+            store.conn.execute(
+                "INSERT INTO notice_asset(asset_id,owner_id,kind,storage_name,file_name,mime,size,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (asset_id, owner, kind, stored, filename, mime, size, store.now_str()),
+            )
+            store.conn.commit()
     except Exception:
         target.unlink(missing_ok=True)
         raise
@@ -182,13 +186,19 @@ def cleanup_inbox_assets(store):
 
     now = store.now_str()
     cutoff = format_dt(parse_dt(now) - timedelta(hours=H5_TOKEN_TTL_BY_PURPOSE["notice_asset"] + 1))
-    rows = store.conn.execute(
-        "SELECT a.* FROM notice_asset a WHERE a.storage_name LIKE 'inbox-%' AND a.created_at < ? "
-        "AND NOT EXISTS (SELECT 1 FROM h5_token h WHERE h.purpose='notice_asset' AND h.period_key=a.asset_id "
-        "AND h.consumed=0 AND h.expires_at > ?)", (cutoff, now),
-    ).fetchall()
+    with store.lock, store.conn:
+        rows = store.conn.execute(
+            "SELECT a.* FROM notice_asset a WHERE a.storage_name LIKE 'inbox-%' AND a.created_at < ? "
+            "AND NOT EXISTS (SELECT 1 FROM h5_token h WHERE h.purpose='notice_asset' AND h.period_key=a.asset_id "
+            "AND h.consumed=0 AND h.expires_at > ?) FOR UPDATE", (cutoff, now),
+        ).fetchall()
+        if rows:
+            store.conn.executemany("DELETE FROM notice_asset WHERE asset_id=?", [(a["asset_id"],) for a in rows])
+            store.conn.commit()
     for asset in rows:
-        if path := asset_path(store, asset):
-            path.unlink(missing_ok=True)
-        store.conn.execute("DELETE FROM notice_asset WHERE asset_id=?", (asset["asset_id"],))
+        try:
+            if path := asset_path(store, asset):
+                path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("动态图文附件文件清理失败 asset=%s", asset["asset_id"])
     return len(rows)

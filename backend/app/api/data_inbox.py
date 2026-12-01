@@ -9,7 +9,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from ..data_inbox import MAX_UPLOAD_BYTES, authorize_upload, check_size, publish_upload, source_key as validate_key
-from ..data_inbox_notice import MAX_MANIFEST_BYTES, MAX_NOTICE_ITEMS, enqueue_notice
+from ..data_inbox_notice import MAX_MANIFEST_BYTES, MAX_NOTICE_ITEMS, store_notice
 from ..state import BizError
 from ..variable_notice import VariableTableError
 
@@ -82,14 +82,12 @@ def create_data_inbox_router(state):
             logger.exception("数据接入文件写入失败 source_key=%s", source_key)
             return error(503, "DATA_INBOX_STORAGE_UNAVAILABLE", "数据接入目录暂不可写")
 
-    @router.post("/api/data-inbox/{source_key:path}/push-notice")
-    async def push_notice(source_key: str, request: Request):
+    @router.post("/api/data-inbox/{source_key:path}/push-notice", include_in_schema=False)
+    @router.post("/api/data-inbox/{source_key:path}/stage-media", status_code=201)
+    async def stage_media(source_key: str, request: Request):
         try:
             key = validate_key(source_key)
             owner_id = await authorize_request(state, request, key, for_notice=True)
-            scheduler = getattr(request.app.state, "scheduler", None)
-            if scheduler is None:
-                raise BizError(503, "PUSH_UNAVAILABLE", "调度器未就绪，请稍后重试")
             async with multipart(request, limit=MAX_UPLOAD_BYTES, max_files=MAX_NOTICE_ITEMS, max_fields=1) as form:
                 files = {}
                 for field, part in form.multi_items():
@@ -98,8 +96,8 @@ def create_data_inbox_router(state):
                     if field == "manifest" or field in files or not isinstance(part, UploadFile):
                         raise BizError(400, "INVALID_DATA_INBOX_NOTICE", "图文上传字段无效或重复")
                     files[field] = (part.filename, part.file)
-                receipt = await run_in_threadpool(enqueue_notice, scheduler, key, owner_id, form.get("manifest"), files)
-            return JSONResponse(receipt, status_code=202 if receipt["queued"] else 200)
+                receipt = await run_in_threadpool(store_notice, state, key, owner_id, form.get("manifest"), files)
+            return JSONResponse(receipt, status_code=201)
         except UploadRequestTooLarge:
             return error(413, "DATA_INBOX_FILE_TOO_LARGE", "图文总包不得超过 20 MB")
         except MultiPartException:

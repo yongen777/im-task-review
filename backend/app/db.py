@@ -50,7 +50,8 @@ def _is_read_only(sql: str) -> bool:
 # 4：文件接入记录与定时批次恢复。
 # 5：按数据源管理上传令牌。
 # 6：管理员个人上传令牌。
-SCHEMA_VERSION = 6
+# 7：按属主与数据源暂存动态媒体包。
+SCHEMA_VERSION = 7
 
 # §16 P6 台账约定：10 业务表 + 3 支撑表(admin_user/admin_session/admin_audit)
 # + 1 版本门表(schema_version) + 4 功能表(channel_config/data_snapshot/pending_member/dept_option)
@@ -58,6 +59,7 @@ BUSINESS_TABLES = (
     "scope", "role", "member", "delivery_target", "task_template",
     "task_instance", "submission", "reminder_log", "upload_ref", "h5_token", "notice_asset", "notice_receipt_view",
     "admin_user", "admin_session", "admin_audit", "data_inbox_log", "data_inbox_token", "data_inbox_admin_token",
+    "data_inbox_media_batch",
 )
 VERSION_TABLE = "schema_version"
 
@@ -77,6 +79,20 @@ CREATE TABLE IF NOT EXISTS data_inbox_log (
   archive_pending INTEGER       NOT NULL DEFAULT 0,
   PRIMARY KEY (template_id, planned_at),
   UNIQUE (template_id, period_key, sha256, planned_at)
+)
+""".strip()
+
+DATA_INBOX_MEDIA_DDL = """
+CREATE TABLE IF NOT EXISTS data_inbox_media_batch (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  batch_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+  owner_id INT NOT NULL,
+  source_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  stored_at VARCHAR(32) NOT NULL,
+  sha256 CHAR(64) NOT NULL,
+  manifest_json MEDIUMTEXT NOT NULL,
+  KEY ix_inbox_media_latest (owner_id, source_key, id),
+  KEY ix_inbox_media_stored (stored_at, id)
 )
 """.strip()
 
@@ -434,6 +450,7 @@ CREATE TABLE IF NOT EXISTS dept_option (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """.strip() + (
     f"\n{DATA_INBOX_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
+    f"\n{DATA_INBOX_MEDIA_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
     f"\n{DATA_INBOX_TOKEN_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;"
     f"\n{DATA_INBOX_ADMIN_TOKEN_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;"
 )
@@ -861,6 +878,8 @@ def _upgrade_mysql_schema(proxy: "MySQLConnProxy") -> None:
          "ALTER TABLE submission ADD INDEX ix_sub_inst_status_id (instance_id, status, id)"),
         ("data_inbox_log", "ix_inbox_recovery",
          "ALTER TABLE data_inbox_log ADD INDEX ix_inbox_recovery (status, archive_pending, planned_at)"),
+        ("data_inbox_log", "ix_inbox_media_ref",
+         "ALTER TABLE data_inbox_log ADD INDEX ix_inbox_media_ref (file_name(43), status)"),
     ):
         exists = proxy.execute(
             "SELECT COUNT(1) AS cnt FROM information_schema.statistics "

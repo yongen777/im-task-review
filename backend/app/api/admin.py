@@ -1635,8 +1635,35 @@ def create_admin_router(
         result = {"ok": True, "template": tpl}
         if (spec := tpl.get("spec_json")) and isinstance(spec, dict) and (key := spec.get("data_source_key")):
             from ..data_inbox import latest_record
+            from ..data_inbox_notice import latest_media
             result["data_inbox_latest"] = latest_record(state, template_id, key)
+            result["data_inbox_media"] = await asyncio.to_thread(latest_media, state, tpl)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/templates/{template_id}/data-inbox-media/{batch_id}/{index}")
+    async def preview_inbox_media(template_id: str, batch_id: str, index: int, request: Request):
+        from ..data_inbox_notice import preview_media
+
+        sess, err = require_session(request, state, check_csrf=False)
+        if err is not None:
+            return err
+        admin = _admin_profile(state, sess)
+        tpl = state.get_template(template_id, include_deleted=False)
+        if not tpl:
+            return error_response(404, "NOT_FOUND", "任务模板不存在")
+        if not _is_super_admin(admin) and tpl["owner_id"] != admin["id"]:
+            return error_response(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
+        try:
+            result = await asyncio.to_thread(preview_media, state, tpl, batch_id, index)
+        except (BizError, OSError):
+            result = None
+        if not result:
+            return error_response(404, "DATA_INBOX_MEDIA_NOT_FOUND", "该媒体附件不存在或已清理")
+        path, item, name = result
+        return FileResponse(path, filename=name, media_type=item["mime"],
+                            content_disposition_type="attachment" if item["kind"] == "file" else "inline",
+                            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+                                     "Content-Security-Policy": "default-src 'none'", "Referrer-Policy": "no-referrer"})
 
     @router.put("/templates/{template_id}")
     async def update_template(template_id: str, request: Request):
@@ -1868,6 +1895,9 @@ def create_admin_router(
             return error_response(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
         canonical = "once" if _tpl.get("is_manual") else canonical_period_key(_tpl, state.now())
         try:
+            from ..data_inbox_notice import check_latest_media, config_for as media_config
+            if media_config(_tpl):
+                await asyncio.to_thread(check_latest_media, state, _tpl, state.now())
             info = state.push_skip_completed_preview(template_id, canonical)
         except BizError as exc:
             return biz_error_response(exc)
@@ -1876,7 +1906,8 @@ def create_admin_router(
     async def _queue_template_push(template_id: str, request: Request, background_tasks: BackgroundTasks,
                                   actor: str, confirmed: bool = False, skip_completed: bool = False,
                                   owner_id: Optional[int] = None, push_note: str = ""):
-        # 先验模板形态（notice 按时刻自动发，不占冷却 marker），再进软护栏
+        from ..data_inbox_notice import check_latest_media, config_for as media_config
+
         _tpl = state.get_template(template_id, include_deleted=False)
         if not _tpl or _tpl.get("deleted"):
             return error_response(404, "NOT_FOUND", "任务模板不存在")
@@ -1884,11 +1915,17 @@ def create_admin_router(
             return error_response(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
         if not _tpl.get("enabled"):
             return error_response(404, "NOT_FOUND", "任务模板已停用，请先启用再推送")
-        if _tpl.get("kind") == "notice" and not _tpl.get("is_manual"):
+        media = bool(media_config(_tpl))
+        if _tpl.get("kind") == "notice" and not _tpl.get("is_manual") and not media:
             return error_response(400, "VALIDATION_FAILED", "通知类模板按通知时刻自动发送，不支持手动推送")
         if _tpl.get("is_adhoc"):
             return error_response(400, "VALIDATION_FAILED", "自主上报不支持推送，请在个人工作台发起上报")
         variable = bool(variable_notice_config(_tpl))
+        if media:
+            try:
+                await asyncio.to_thread(check_latest_media, state, _tpl, state.now())
+            except BizError as exc:
+                return biz_error_response(exc)
 
         # 2026-11-19 需求一：本周期/历史上已推送过 → 先回一次「要不要新建批次」。
         # ⚠ 预检只读：不写冷却 marker、不建实例、不发消息；前端确认后带 ?confirmed=1 再来。
@@ -1917,7 +1954,7 @@ def create_admin_router(
             reprocess = bool(info["pushed_before"] and confirmed)
 
         # 软护栏：同模板 3 秒内拒绝重复推送（防手抖双击，2026-11-20 由 2 分钟下调）；通过即记 marker 占位
-        if not variable:
+        if not variable and not media:
             try:
                 guard = state.check_manual_push_cooldown(template_id, actor=actor)
             except BizError as exc:
@@ -1925,7 +1962,7 @@ def create_admin_router(
 
         scheduler = getattr(request.app.state, "scheduler", None)
         if scheduler is None or not callable(getattr(scheduler, "push_now", None)):
-            if variable:
+            if variable or media:
                 return error_response(503, "PUSH_UNAVAILABLE", "调度器未就绪，请稍后重试")
             state.record_reminder_log(
                 template_id=template_id, instance_id=None, phone=actor,
@@ -1950,7 +1987,7 @@ def create_admin_router(
             return error_response(500, "PUSH_FAILED", "推送准备阶段异常，请稍后重试")
         if push_note:
             prep["push_note"] = push_note
-        attempted_at = prep["pushed_at"] if variable else guard["attempted_at"]
+        attempted_at = prep["pushed_at"] if variable or media else guard["attempted_at"]
         return _accept_template_push(template_id, background_tasks, scheduler, prep, actor, attempted_at,
                                      bool(prep.get("skip_completed")))
 

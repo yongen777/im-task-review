@@ -5,13 +5,15 @@ import logging
 import re
 import struct
 import uuid
+from collections import Counter
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from threading import Lock
 
 from PIL import Image
 
-from .config import format_dt
+from .config import format_dt, parse_dt
 from .data_inbox import MAX_UPLOAD_BYTES, checked_path, source_path
 from .notice_media import LIMITS, validate_asset
 from .state import BizError
@@ -20,10 +22,6 @@ logger = logging.getLogger(__name__)
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 MAX_NOTICE_ITEMS = 32
 MAX_MANIFEST_BYTES = 128 * 1024
-DEBOUNCE_SECONDS = 60
-NOTICE_LOOKUP = "file_name LIKE 'notice-%'"
-KEY_PATTERN = ("BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(spec_json),spec_json,NULL),"
-               "'$.data_source_key')) = BINARY ?")
 
 
 def _bad_upload(reason):
@@ -90,49 +88,231 @@ def parse_notice(manifest, files):
                       "sha256": hashlib.sha256(raw).hexdigest(), "kind": kind, "mime": mime, "size": len(raw)})
         payloads.append(raw)
     metadata = json.dumps(media, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    digest = hashlib.sha256(metadata).hexdigest()
-    legacy_digest = digest
-    if all(item["kind"] == "image" for item in media):
-        legacy = [{key: item[key] for key in ("name", "caption", "file", "sha256")} for item in media]
-        legacy_digest = hashlib.sha256(json.dumps(legacy, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    return metadata, payloads, digest, legacy_digest, media
+    return metadata, payloads, hashlib.sha256(metadata).hexdigest(), media
 
 
-def _package_dir(state, key, file_name):
-    if not re.fullmatch(r"notice-[a-f0-9]{32}\.json", file_name):
-        raise _bad_upload("图文接入路径无效")
-    return source_path(state, key, "notice", Path(file_name).stem)
+def config_for(template):
+    spec = template.get("spec_json") or {}
+    return spec if (template["kind"] == "notice" and spec.get("data_source_key")
+                    and spec.get("variable_notice") is None) else None
 
 
-def _clear_package(state, key, file_name):
-    folder = _package_dir(state, key, file_name)
+def _batch_path(state, owner_id, key, batch_id, *parts):
+    if not re.fullmatch(r"[a-f0-9]{32}", batch_id):
+        raise _bad_upload("媒体包编号无效")
+    return source_path(state, key, "media", str(int(owner_id)), batch_id, *parts)
+
+
+def _remove_batch_files(folder):
     try:
         for path in folder.iterdir():
-            if path.name == "manifest.json" or re.fullmatch(r"[0-9]+\.[a-z0-9]+", path.name):
+            if re.fullmatch(r"[0-9]+\.[a-z0-9]+", path.name):
                 checked_path(folder, path.name).unlink(missing_ok=True)
         folder.rmdir()
     except FileNotFoundError:
         pass
 
 
-def _receipt(state, key, file_name, *, duplicate):
-    jobs = state.conn.execute(
-        "SELECT template_id, batch_key, row_count, status FROM data_inbox_log "
-        "WHERE source_key=? AND file_name=?", (key, file_name),
-    ).fetchall()
-    queued = delivered = failed = 0
-    for job in jobs:
-        if job["status"] in ("queued", "sending"):
-            queued += job["row_count"]
-        elif job["status"] == "success":
-            delivered += job["row_count"]
-        else:
-            count = _fully_delivered(state, job)
-            delivered += count
-            failed += job["row_count"] - count
-    return {"ok": True, "source_key": key, "log_id": Path(file_name).stem.removeprefix("notice-"),
-            "duplicate": duplicate, "templates": len(jobs), "queued": queued, "delivered": delivered,
-            "failed": failed}
+def _batch(state, owner_id, key, batch_id=None, *, lock=False):
+    sql = "SELECT * FROM data_inbox_media_batch WHERE owner_id=? AND source_key=?"
+    params = (owner_id, key)
+    if batch_id is not None:
+        sql += " AND batch_id=?"
+        params += (batch_id,)
+    return state.conn.execute(sql + " ORDER BY id DESC LIMIT 1" + (" FOR UPDATE" if lock else ""), params).fetchone()
+
+
+def _items(batch):
+    metadata = batch["manifest_json"].encode("utf-8")
+    if hashlib.sha256(metadata).hexdigest() != batch["sha256"]:
+        raise OSError("媒体清单与入库记录不一致")
+    return json.loads(metadata)
+
+
+def _summary(batch):
+    items = _items(batch)
+    return {"batch_id": batch["batch_id"], "source_key": batch["source_key"], "stored_at": batch["stored_at"],
+            "sha256": batch["sha256"], "media_count": len(items),
+            "media_types": dict(Counter(item["kind"] for item in items)),
+            "items": [{"name": item["name"], "kind": item["kind"], "size": item["size"],
+                       "caption_summary": item["caption"][:120]} for item in items]}
+
+
+def store_notice(state, key, owner_id, manifest, files):
+    metadata, payloads, digest, media = parse_notice(manifest, files)
+    batch_id = uuid.uuid4().hex
+    folder = None
+    commit_started = False
+    try:
+        with state.lock, state.conn:
+            state._lock_template_owner_unlocked(owner_id)
+            state.require_data_inbox_notice_owner(key, state._active_inbox_token_admin(owner_id))
+            stored_at = state.now_str()
+            target = _batch_path(state, owner_id, key, batch_id)
+            target.mkdir(parents=True, exist_ok=False)
+            folder = target
+            for item, data in zip(media, payloads):
+                checked_path(folder, item["file"]).write_bytes(data)
+            batch = {"batch_id": batch_id, "source_key": key, "stored_at": stored_at,
+                     "sha256": digest, "manifest_json": metadata.decode("utf-8")}
+            receipt = _summary(batch)
+            # 递增主键决定最新批次。目录与内容写齐后才提交这一行。
+            state.conn.execute(
+                "INSERT INTO data_inbox_media_batch(batch_id,owner_id,source_key,stored_at,sha256,manifest_json) "
+                "VALUES(?,?,?,?,?,?)", (batch_id, owner_id, key, stored_at, digest, batch["manifest_json"]),
+            )
+            commit_started = True
+            state.conn.commit()
+    except Exception:
+        if commit_started:
+            # 提交应答丢失时先查实际结果，避免移除已被最新记录引用的快照。
+            try:
+                with state.lock:
+                    committed = _batch(state, owner_id, key, batch_id)
+            except Exception:
+                logger.exception("媒体包提交结果暂不可核对 batch=%s", batch_id)
+                raise
+            if committed:
+                return {"ok": True, "stored": True, **receipt}
+        if folder is not None:
+            try:
+                _remove_batch_files(folder)
+            except OSError:
+                logger.exception("未入库的媒体包文件清理失败 batch=%s", batch_id)
+        raise
+    return {"ok": True, "stored": True, **receipt}
+
+
+def latest_media(state, template):
+    spec = config_for(template)
+    if not spec:
+        return None
+    with state.lock:
+        batch = _batch(state, template["owner_id"], spec["data_source_key"])
+    if not batch:
+        return None
+    result = _summary(batch)
+    url = f"/api/admin/templates/{template['template_id']}/data-inbox-media/{batch['batch_id']}"
+    for index, item in enumerate(result["items"]):
+        item["preview_url"] = f"{url}/{index}"
+    return result
+
+
+def preview_media(state, template, batch_id, index):
+    spec = config_for(template)
+    if not spec or not re.fullmatch(r"[a-f0-9]{32}", batch_id):
+        return None
+    with state.lock:
+        batch = _batch(state, template["owner_id"], spec["data_source_key"], batch_id)
+    if not batch:
+        return None
+    items = _items(batch)
+    if not 0 <= index < len(items):
+        return None
+    item = items[index]
+    path = _batch_path(state, template["owner_id"], spec["data_source_key"], batch_id, item["file"])
+    return (path, item, media_filename(item, path)) if path.is_file() else None
+
+
+def media_filename(item, path):
+    suffix = path.suffix
+    return item["name"] if item["name"].lower().endswith(suffix) else item["name"] + suffix
+
+
+def _check_fresh(batch, spec, now):
+    if not batch:
+        raise BizError(409, "DATA_INBOX_MEDIA_MISSING", "该数据源尚未入库媒体包，请先上传")
+    hours = spec.get("max_file_age_hours", 24)
+    if (parse_dt(format_dt(now)) - parse_dt(batch["stored_at"])).total_seconds() >= hours * 3600:
+        raise BizError(409, "DATA_INBOX_MEDIA_STALE", f"最新媒体包已超过 {hours} 小时有效期，请上传新媒体包")
+
+
+def check_latest_media(state, template, now):
+    spec = config_for(template)
+    with state.lock:
+        _check_fresh(_batch(state, template["owner_id"], spec["data_source_key"]), spec, now)
+
+
+def _timed_hash_seen(state, template_id, key, sha256):
+    return state.conn.execute(
+        "SELECT 1 FROM data_inbox_log j WHERE j.template_id=? AND BINARY j.source_key=BINARY ? AND j.sha256=? "
+        "AND CHAR_LENGTH(j.planned_at)=19 AND j.file_name LIKE 'media-%' "
+        "AND (j.status IN ('media_pending','media_sending') OR EXISTS (SELECT 1 FROM task_instance i "
+        "JOIN reminder_log r ON r.instance_id=i.id WHERE i.template_id=j.template_id AND i.period_key=j.batch_key "
+        "AND r.result IN ('sent','pending'))) LIMIT 1", (template_id, key, sha256),
+    ).fetchone() is not None
+
+
+def _job(state, template_id, planned_at):
+    return state.conn.execute("SELECT * FROM data_inbox_log WHERE template_id=? AND planned_at=?",
+                              (template_id, planned_at)).fetchone()
+
+
+def _log_job(state, template_id, key, canonical, planned, batch, count, status, now, *,
+             batch_key=None, reason=None):
+    state.conn.execute(
+        "INSERT INTO data_inbox_log(source_key,template_id,period_key,planned_at,file_name,sha256,"
+        "row_count,status,created_at,batch_key,error_msg) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (key, template_id, canonical, planned, f"media-{batch['batch_id']}.json" if batch else None,
+         batch["sha256"] if batch else None, count, status, now, batch_key, reason),
+    )
+
+
+def prepare_push(scheduler, template_id, now, *, scheduled_at=None, actor="system", skip_completed=False):
+    state, now_s = scheduler.state, format_dt(now)
+    timed = scheduled_at is not None
+    planned = format_dt(scheduled_at) if timed else f"{now_s}.{uuid.uuid4().hex[:12]}"
+    with state.lock, state.conn:
+        row = state.conn.execute("SELECT * FROM task_template WHERE template_id=? AND deleted=0 FOR UPDATE",
+                                 (template_id,)).fetchone()
+        if not row or not row["enabled"]:
+            if timed:
+                return None
+            raise BizError(404, "NOT_FOUND", "任务模板不存在或未启用")
+        template = state._deserialize_template_row(row)
+        spec = config_for(template)
+        if not spec or (timed and (template["is_manual"]
+                                   or scheduled_at.strftime("%H:%M") not in (template["notice_times"] or []))):
+            if timed:
+                return None
+            raise BizError(409, "DATA_INBOX_MEDIA_CHANGED", "媒体数据源配置已变更，请刷新后重试")
+        if timed and _job(state, template_id, planned):
+            return None
+        owner, key = template["owner_id"], spec["data_source_key"]
+        canonical = "once" if template["is_manual"] else now_s[:10]
+        batch = _batch(state, owner, key, lock=True)
+        try:
+            state.require_data_inbox_notice_owner(key, state._active_inbox_token_admin(owner))
+            _check_fresh(batch, spec, now)
+            platform = scheduler._template_platform(template)
+            if platform not in state._owner_allowed_platforms(owner) or not scheduler.supports_inbox_notice(platform):
+                raise BizError(503, "PUSH_UNAVAILABLE", "当前办公软件平台的投递通道未就绪")
+            if timed and _timed_hash_seen(state, template_id, key, batch["sha256"]):
+                raise BizError(409, "DATA_INBOX_MEDIA_ALREADY_SENT", "最新媒体包内容已定时发送，等待数据源更新")
+        except BizError as exc:
+            if not timed:
+                raise
+            _log_job(state, template_id, key, canonical, planned, batch, 0, "skipped", now_s, reason=exc.message)
+            state.conn.commit()
+            return {"media_planned_at": planned, "media_skipped": True}
+        only_phones = None
+        if skip_completed:
+            deliverable = {member["phone"] for member in state.template_deliverable_members(template)}
+            only_phones = deliverable - state.push_excluded_phones(template, canonical)
+            if not only_phones:
+                raise BizError(409, "ALL_SENT", "当前没有需要补发的可投递成员")
+        if not timed:
+            state.check_manual_push_cooldown(template_id, actor=actor, now_dt=now)
+        batch_key = scheduler._next_batch_period_key(template_id, canonical, now)
+        deadline = format_dt(now + timedelta(hours=24))
+        instances = state.ensure_template_instances(template_id, batch_key, deadline, now_s,
+                                                   trigger_at=now_s, track_receipt=False, only_phones=only_phones)
+        _log_job(state, template_id, key, canonical, planned, batch, len(instances), "media_pending", now_s,
+                 batch_key=batch_key)
+        state.conn.commit()
+        return {"template_id": template_id, "media_planned_at": planned, "period_key": batch_key,
+                "pushed_at": now_s, "deadline_at": deadline, "new_batch": True,
+                "instance_count": len(instances), "skip_completed": skip_completed}
 
 
 def _fully_delivered(state, job):
@@ -144,137 +324,123 @@ def _fully_delivered(state, job):
     ).fetchone()["n"]
 
 
-def enqueue_notice(scheduler, key, owner_id, manifest, files):
-    metadata, payloads, digest, legacy_digest, media = parse_notice(manifest, files)
-    state, now = scheduler.state, scheduler.now()
-    now_s = format_dt(now)
-    file_name = f"notice-{uuid.uuid4().hex}.json"
-    folder = None
-    try:
-        with state.lock, state.conn:
-            state._lock_template_owner_unlocked(owner_id)
-            state.require_data_inbox_notice_owner(key, state._active_inbox_token_admin(owner_id))
-            duplicate = state.conn.execute(
-                "SELECT j.file_name FROM data_inbox_log j JOIN task_template t ON t.template_id=j.template_id "
-                "WHERE t.owner_id=? AND BINARY j.source_key=BINARY ? AND j.sha256 IN (?,?) "
-                "AND j.file_name LIKE 'notice-%' AND (j.planned_at >= ? OR j.status IN ('queued','sending')) "
-                "ORDER BY j.planned_at DESC, j.template_id DESC LIMIT 1 FOR UPDATE",
-                (owner_id, key, digest, legacy_digest, format_dt(now - timedelta(seconds=DEBOUNCE_SECONDS))),
-            ).fetchone()
-            if duplicate:
-                return _receipt(state, key, duplicate["file_name"], duplicate=True)
-            rows = state.conn.execute(
-                "SELECT * FROM task_template WHERE owner_id=? AND kind='notice' AND enabled=1 AND deleted=0 "
-                f"AND {KEY_PATTERN} ORDER BY template_id FOR UPDATE", (owner_id, key),
-            ).fetchall()
-            allowed = state._owner_allowed_platforms(owner_id)
-            templates = []
-            for row in rows:
-                tpl = state._deserialize_template_row(row)
-                if (tpl["spec_json"].get("variable_notice") is not None or not tpl["role_ids"]):
-                    continue
-                platform = scheduler._template_platform(tpl)
-                if platform in allowed and scheduler.supports_inbox_notice(platform):
-                    templates.append((tpl, platform))
-            if not templates:
-                raise BizError(409, "DATA_INBOX_NO_NOTICE_TEMPLATE", "没有已启用且投递通道可用的角色通知模板")
-            planned = f"{now_s}.{now.microsecond:06d}.{file_name[7:12]}"
-            deadline = format_dt(now + timedelta(hours=24))
-            queued = 0
-            seen_by_platform = {}
-            for tpl, platform in templates:
-                template_id = tpl["template_id"]
-                canonical = "once" if tpl["is_manual"] else now_s[:10]
-                batch = scheduler._next_batch_period_key(template_id, canonical, now)
-                seen = seen_by_platform.setdefault(platform, set())
-                instances = state.ensure_template_instances(
-                    template_id, batch, deadline, now_s, trigger_at=now_s, track_receipt=False, exclude_phones=seen,
-                )
-                seen.update(inst["phone"] for inst in instances)
-                count = len(instances)
-                queued += count
-                state.conn.execute(
-                    "INSERT INTO data_inbox_log(source_key,template_id,period_key,planned_at,file_name,sha256,"
-                    "row_count,status,created_at,batch_key) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (key, template_id, canonical, planned, file_name, digest, count,
-                     "queued" if count else "success", now_s, batch),
-                )
-            if queued:
-                folder = _package_dir(state, key, file_name)
-                folder.mkdir(parents=True, exist_ok=False)
-                for item, data in zip(media, payloads):
-                    checked_path(folder, item["file"]).write_bytes(data)
-                checked_path(folder, "manifest.json").write_bytes(metadata)
-            receipt = _receipt(state, key, file_name, duplicate=False)
-            state.conn.commit()
-            return receipt
-    except Exception:
-        if folder is not None:
-            _clear_package(state, key, file_name)
-        raise
-
-
-def _finish_notice(state, job, delivered, now_s):
-    total = job["row_count"]
+def _finish_job(state, job, delivered, reason=None):
+    total = job["row_count"] or 0
     state.conn.execute(
-        "UPDATE data_inbox_log SET status=?, error_msg=?, created_at=? "
-        "WHERE template_id=? AND planned_at=? AND status='sending'",
-        ("success" if delivered == total else "failed",
-         None if delivered == total else f"完整送达 {delivered}/{total} 人",
-         now_s, job["template_id"], job["planned_at"]),
+        "UPDATE data_inbox_log SET status=?,error_msg=?,created_at=? WHERE template_id=? AND planned_at=?",
+        ("success" if delivered == total and not reason else "failed",
+         reason or (f"完整送达 {delivered}/{total} 人" if delivered < total else None),
+         state.now_str(), job["template_id"], job["planned_at"]),
     )
-    active = state.conn.execute(
-        "SELECT 1 FROM data_inbox_log WHERE source_key=? AND file_name=? "
-        "AND status IN ('queued','sending') LIMIT 1", (job["source_key"], job["file_name"]),
-    ).fetchone()
-    if not active:
+
+
+def execute_push(scheduler, template_id, prep, now):
+    state, planned = scheduler.state, prep["media_planned_at"]
+    stats = {"sent": 0, "failed": 0, "skipped": 0, "missed": 0, "pushed_instances": 0}
+    lock = scheduler._broadcast_push_locks.setdefault(template_id, Lock())
+    with lock:
+        with state.lock, state.conn:
+            job = _job(state, template_id, planned)
+            if not job or job["status"] != "media_pending":
+                return stats
+            claimed = state.conn.execute(
+                "UPDATE data_inbox_log SET status='media_sending' WHERE template_id=? AND planned_at=? "
+                "AND status='media_pending'", (template_id, planned),
+            ).rowcount
+            state.conn.commit()
+        if not claimed:
+            return stats
+
+        reason = None
         try:
-            _clear_package(state, job["source_key"], job["file_name"])
-        except (OSError, BizError):
-            logger.exception("动态图文临时文件清理失败 template=%s", job["template_id"])
-
-
-def dispatch_notice(scheduler):
-    """一次认领一个持久化批次。中途退出的批次保留发前占位，避免重启后重复触达。"""
-    state, now = scheduler.state, scheduler.now()
-    cutoff = format_dt(now - timedelta(hours=1))
-    stale = state.conn.execute(
-        f"SELECT * FROM data_inbox_log WHERE status='sending' AND {NOTICE_LOOKUP} AND created_at < ? "
-        "ORDER BY planned_at, template_id LIMIT 20", (cutoff,),
-    ).fetchall()
-    for job in stale:
-        _finish_notice(state, job, _fully_delivered(state, job), format_dt(now))
-    job = state.conn.execute(
-        f"SELECT * FROM data_inbox_log WHERE status='queued' AND archive_pending=0 AND {NOTICE_LOOKUP} "
-        "ORDER BY planned_at, template_id LIMIT 1"
-    ).fetchone()
-    if not job or not state.conn.execute(
-        "UPDATE data_inbox_log SET status='sending', created_at=? "
-        "WHERE template_id=? AND planned_at=? AND status='queued'",
-        (format_dt(now), job["template_id"], job["planned_at"]),
-    ).rowcount:
-        return False
-    delivered = 0
-    try:
-        if job["planned_at"] >= cutoff:
-            folder = _package_dir(state, job["source_key"], job["file_name"])
-            data = checked_path(folder, "manifest.json").read_bytes()
-            if hashlib.sha256(data).hexdigest() != job["sha256"]:
-                raise OSError("图文清单与接入记录不一致")
-            items = json.loads(data)
+            template = state.get_template(template_id)
+            spec = config_for(template) if template else None
+            if not template or not template["enabled"] or not spec or spec["data_source_key"] != job["source_key"]:
+                raise BizError(409, "DATA_INBOX_MEDIA_CHANGED", "模板已停用或媒体数据源已变更")
+            if not re.fullmatch(r"media-[a-f0-9]{32}\.json", job["file_name"] or ""):
+                raise OSError("媒体包引用无效")
+            batch_id = job["file_name"][6:-5]
+            owner, key = template["owner_id"], job["source_key"]
+            batch = _batch(state, owner, key, batch_id)
+            _check_fresh(batch, spec, now)
+            if batch["sha256"] != job["sha256"]:
+                raise OSError("媒体包与投递记录不一致")
+            items = _items(batch)
             for item in items:
-                path = checked_path(folder, item["file"])
+                path = _batch_path(state, owner, key, batch_id, item["file"])
                 with path.open("rb") as stream:
                     raw = stream.read(MAX_MEDIA_BYTES + 1)
-                if len(raw) > MAX_MEDIA_BYTES or hashlib.sha256(raw).hexdigest() != item["sha256"]:
-                    raise OSError("附件与接入记录不一致")
-                if "kind" not in item:  # 升级前已排队的图片
-                    _, _, mime = validate_asset("image", path.name, BytesIO(raw), len(raw))
-                    item.update(kind="image", size=len(raw), mime=mime)
+                if len(raw) != item["size"] or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+                    raise OSError("附件与入库记录不一致")
                 item["path"] = str(path)
-            delivered = scheduler.deliver_inbox_notice(job, items, now)
-    except Exception:
-        logger.exception("动态图文批次投递失败 template=%s", job["template_id"])
-        delivered = _fully_delivered(state, job)
-    _finish_notice(state, job, delivered, format_dt(scheduler.now()))
-    return True
+            stats["pushed_instances"] = scheduler.deliver_inbox_notice(job, items, now, stats,
+                                                                       push_note=prep.get("push_note", ""))
+        except BizError as exc:
+            reason = exc.message
+        except Exception:
+            reason = "媒体包读取或投递失败，请核对入库内容与投递日志"
+            logger.exception("动态媒体批次投递失败 template=%s", template_id)
+        with state.lock, state.conn:
+            if reason:
+                stats["pushed_instances"] = _fully_delivered(state, job)
+                stats["failed"] = max(stats["failed"], job["row_count"] - stats["pushed_instances"])
+            _finish_job(state, job, stats["pushed_instances"], reason)
+            state.conn.commit()
+    return stats
+
+
+def dispatch_scheduled(scheduler, template, now, stats):
+    for at in sorted(template["notice_times"] or []):
+        planned = scheduler._build_planned_dt(now, at)
+        if not 0 <= (now - planned).total_seconds() <= scheduler.COMPENSATION_WINDOW_SECONDS:
+            continue
+        prep = prepare_push(scheduler, template["template_id"], now, scheduled_at=planned)
+        if not prep:
+            continue
+        if prep.get("media_skipped"):
+            stats["skipped"] += 1
+            continue
+        stats["generated_instances"] += prep["instance_count"]
+        result = execute_push(scheduler, template["template_id"], prep, now)
+        for key in ("sent", "failed", "skipped", "missed"):
+            stats[key] += result[key]
+
+
+def fail_interrupted_pushes(state):
+    """服务启动只收口旧进程的未完成任务，保留发送占位和历史记录。"""
+    with state.lock, state.conn:
+        rows = state.conn.execute(
+            "SELECT * FROM data_inbox_log WHERE status IN ('media_pending','media_sending','queued','sending') "
+            "AND (file_name LIKE 'media-%' OR file_name LIKE 'notice-%') FOR UPDATE"
+        ).fetchall()
+        for job in rows:
+            _finish_job(state, job, _fully_delivered(state, job), "服务重启或接入模式升级，未完成投递已中止")
+        if rows:
+            state.conn.commit()
+
+
+def cleanup_media_batches(state):
+    cutoff = format_dt(parse_dt(state.now_str()) - timedelta(days=7))
+    with state.lock, state.conn:
+        rows = state.conn.execute(
+            "SELECT b.* FROM data_inbox_media_batch b WHERE b.stored_at < ? "
+            "AND EXISTS (SELECT 1 FROM data_inbox_media_batch newer WHERE newer.owner_id=b.owner_id "
+            "AND newer.source_key=b.source_key AND newer.id>b.id) "
+            "AND NOT EXISTS (SELECT 1 FROM data_inbox_log j WHERE j.file_name=CONCAT('media-',b.batch_id,'.json') "
+            "AND j.status IN ('media_pending','media_sending')) ORDER BY b.stored_at,b.id LIMIT 200 FOR UPDATE",
+            (cutoff,),
+        ).fetchall()
+        # 候选查询等行锁期间可能已有准备事务提交，删除前用当前读再确认引用。
+        rows = [row for row in rows if not state.conn.execute(
+            "SELECT 1 FROM data_inbox_log WHERE file_name=? AND status IN ('media_pending','media_sending') "
+            "LIMIT 1 FOR UPDATE", (f"media-{row['batch_id']}.json",),
+        ).fetchone()]
+        if rows:
+            state.conn.executemany("DELETE FROM data_inbox_media_batch WHERE id=?", [(row["id"],) for row in rows])
+            state.conn.commit()
+    for row in rows:
+        try:
+            _remove_batch_files(_batch_path(state, row["owner_id"], row["source_key"], row["batch_id"]))
+        except (BizError, OSError):
+            logger.exception("历史媒体包文件清理失败 batch=%s", row["batch_id"])
+    return len(rows)

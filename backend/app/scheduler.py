@@ -83,6 +83,11 @@ async def run_upload_cleanup_loop(state: StateStore, stop_event: asyncio.Event) 
             await asyncio.to_thread(cleanup_inbox_assets, state)
         except Exception:
             logger.exception("动态图文附件清理失败")
+        try:
+            from .data_inbox_notice import cleanup_media_batches
+            await asyncio.to_thread(cleanup_media_batches, state)
+        except Exception:
+            logger.exception("动态媒体历史批次清理失败")
 
 
 def _to_date(value: DateLike) -> date:
@@ -1192,6 +1197,9 @@ class Scheduler:
         tpl = self.state.get_template(template_id, include_deleted=False)
         if not tpl or not tpl.get("enabled") or tpl.get("deleted"):
             raise BizError(404, "NOT_FOUND", "任务模板不存在或未启用")
+        from .data_inbox_notice import config_for as media_config, prepare_push as prepare_media_push
+        if media_config(tpl):
+            return prepare_media_push(self, template_id, cur_dt, actor=actor, skip_completed=skip_completed)
         manual = tpl.get("is_manual", False)
         if tpl["kind"] == "notice" and not manual:
             raise BizError(400, "VALIDATION_FAILED", "通知类模板按通知时刻自动发送，不支持手动推送")
@@ -1365,6 +1373,9 @@ class Scheduler:
         prep 来自 push_now_prepare；p_key/pushed_at 固定（重放同 prep → 幂等 0 新增）。
         上传任务整批准备后交给 _deliver_batch_concurrent，复用线程上限、令牌桶和熔断。
         """
+        if prep.get("media_planned_at"):
+            from .data_inbox_notice import execute_push as execute_media_push
+            return execute_media_push(self, template_id, prep, self.now())
         cur_dt = parse_dt(str(prep.get("pushed_at") or ""))
         if cur_dt.tzinfo is None:
             cur_dt = cur_dt.replace(tzinfo=SHANGHAI_TZ)
@@ -1752,9 +1763,10 @@ class Scheduler:
         return bool(target and (target["external_id"], target.get("external_type") or "user")
                     == (external_id, external_type))
 
-    def deliver_inbox_notice(self, job, items, now):
+    def deliver_inbox_notice(self, job, items, now, stats, *, push_note=""):
         """逐项投递导语和附件，每阶段复用并发引擎与发前占位。"""
         from .notice_media import store_asset
+        from .data_inbox_notice import media_filename
 
         tpl = self.state.get_template(job["template_id"])
         if (not tpl or not tpl["enabled"] or not tpl["role_ids"]
@@ -1774,7 +1786,6 @@ class Scheduler:
                 recipients.append((inst, target["external_id"], target.get("external_type") or "user"))
 
         now_s = format_dt(now)
-        stats = {"sent": 0, "failed": 0, "skipped": 0, "missed": 0}
         def send_phase(targets_in, sequence, kind, message_for, *, media=None, falling_back=False):
             tasks, targets = [], []
             for offset in range(0, len(targets_in), 400):
@@ -1813,14 +1824,15 @@ class Scheduler:
             failed = [target for target, res in zip(targets, outcomes) if self._can_fallback_notice_media(res)]
             return delivered, failed
 
+        if push_note:
+            recipients, _ = send_phase(recipients, 0, "notice", lambda _: f"【补充提醒】{push_note}")
         for sequence, item in enumerate(items, 1):
             if item["caption"].strip():
                 recipients, _ = send_phase(recipients, sequence, "notice", lambda _: item["caption"])
             if not recipients:
                 break
             source = item["path"]
-            suffix = Path(source).suffix
-            name = item["name"] if item["name"].lower().endswith(suffix) else item["name"] + suffix
+            name = media_filename(item, Path(source))
             asset = {"kind": item["kind"], "file_name": name, "mime": item["mime"], "size": item["size"]}
             prepare = getattr(notifier, "prepare_notice_attachment", None)
             prepared = {platform: self._prepare_notice_native(prepare, source, asset)} if callable(prepare) else {}
@@ -2003,6 +2015,7 @@ class Scheduler:
         from .portal import run_portal_tasks
         run_portal_tasks(self, cur_dt)
         from .data_inbox_dispatch import dispatch, recover
+        from .data_inbox_notice import config_for as media_config, dispatch_scheduled as dispatch_media
         recover(self, cur_dt)
 
         for tpl in self.state.list_active_templates(include_notice=True):
@@ -2013,7 +2026,8 @@ class Scheduler:
                 if variable_notice_config(tpl):
                     dispatch(self, tpl, cur_dt, stats)
                     continue
-                if not tpl.get("notice_times"):
+                if media_config(tpl):
+                    dispatch_media(self, tpl, cur_dt, stats)
                     continue
             if not tpl["role_ids"]:
                 continue

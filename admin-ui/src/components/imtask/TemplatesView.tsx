@@ -32,10 +32,11 @@ import { api, plainError } from '../../lib/api';
 import { ApiRequestError } from '../../lib/realApi';
 import { AdminScopeHeader } from './AdminScopeHeader';
 import { secondaryButton, usePanelQuery } from './StatisticsView';
-import { DataInboxDraft, DataInboxFields, PersonalDataInboxTokenFields, VariableNoticeFields, VariableNoticeIssues, VariableNoticeValidation, normalizeVariableBody } from './VariableNoticeFields';
+import { DataInboxDraft, DataInboxFields, DataInboxMediaSummary, PersonalDataInboxTokenFields, VariableNoticeFields, VariableNoticeIssues, VariableNoticeValidation, normalizeVariableBody } from './VariableNoticeFields';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
 import {
+  DataInboxMedia,
   DataInboxRecord,
   FormFieldSpec,
   NoticeContentFormat,
@@ -103,13 +104,32 @@ function describeTemplateSchedule(tpl: TemplateItem): string {
   return label.startsWith('周') ? `每周 ${label}` : label;
 }
 
+function hasDynamicMedia(tpl: TemplateItem): boolean {
+  return tpl.kind === 'notice' && Boolean(tpl.spec?.data_source_key) && !tpl.spec?.variable_notice;
+}
+
 function isBroadcastNotice(tpl: TemplateItem): boolean {
+  if (hasDynamicMedia(tpl)) return true;
   return tpl.kind === 'notice' && !tpl.spec?.notice_receipt?.enabled;
 }
 
 function broadcastAudience(tpl: TemplateItem): string {
+  if (hasDynamicMedia(tpl)) return '将向当前角色中符合资格的成员发送最新有效媒体包。';
   const audience = tpl.spec?.variable_notice ? '变量表格中的成员' : '当前角色分组中符合资格的成员';
   return `发送范围为${audience}。`;
+}
+
+function TemplateMediaDetails({ templateId }: { templateId: TemplateItem['id'] }) {
+  const [result, setResult] = useState<{ media: DataInboxMedia | null; error?: boolean }>();
+  useEffect(() => {
+    let active = true;
+    api.get<{ data_inbox_media: DataInboxMedia | null }>(`/api/admin/templates/${templateId}`)
+      .then(value => { if (active) setResult({ media: value.data_inbox_media }); })
+      .catch(() => { if (active) setResult({ media: null, error: true }); });
+    return () => { active = false; };
+  }, [templateId]);
+  return result ? <DataInboxMediaSummary media={result.media} loadFailed={result.error} />
+    : <span role="status" className="text-slate-500">正在读取最新媒体包…</span>;
 }
 
 type PushPreview = { total: number; completed: number; unfinished: number };
@@ -629,9 +649,9 @@ export const TemplatesView: React.FC = () => {
   const automaticVariable = variableEnabled && !isManual;
   const [inboxDraft, setInboxDraft] = useState<DataInboxDraft>({ key: '', maxAge: '24', minRows: '1' });
   const dynamicInbox = kind === 'notice' && !variableEnabled;
-  const inboxOnly = dynamicInbox && Boolean(inboxDraft.key.trim()) &&
-    (noticeKinds.length === 0 || (noticeKinds.length === 1 && noticeKinds[0] === 'text' && !noticeText.trim()));
+  const hasDynamicSource = dynamicInbox && Boolean(inboxDraft.key.trim());
   const [inboxRecord, setInboxRecord] = useState<DataInboxRecord | null>(null);
+  const [inboxMedia, setInboxMedia] = useState<DataInboxMedia | null>(null);
   const [inboxRecordState, setInboxRecordState] = useState<'idle' | 'loading' | 'error'>('idle');
   const savedInboxKey = editingTpl?.spec?.data_source_key;
   const editingTemplateId = editingTpl?.id;
@@ -640,9 +660,12 @@ export const TemplatesView: React.FC = () => {
     if (!modalOpen || !savedInboxKey || editingTemplateId === undefined) return;
     let active = true;
     setInboxRecordState('loading');
-    api.get<{ data_inbox_latest: DataInboxRecord | null }>(`/api/admin/templates/${editingTemplateId}`).then(result => {
+    api.get<{ data_inbox_latest: DataInboxRecord | null; data_inbox_media: DataInboxMedia | null }>(
+      `/api/admin/templates/${editingTemplateId}`,
+    ).then(result => {
       if (active) {
         setInboxRecord(result.data_inbox_latest);
+        setInboxMedia(result.data_inbox_media);
         setInboxRecordState('idle');
       }
     }).catch(() => {
@@ -928,6 +951,7 @@ export const TemplatesView: React.FC = () => {
     setVariableResult(undefined);
     setSampleIndex(0);
     setInboxRecord(null);
+    setInboxMedia(null);
     setInboxRecordState('idle');
     if (!enabled) setInboxDraft({ key: '', maxAge: '24', minRows: '1' });
   }
@@ -973,17 +997,17 @@ export const TemplatesView: React.FC = () => {
       toast.warning('请填写任务模板名称');
       return;
     }
-    if (!inboxOnly && !isAdhoc && !isManual && !remindAt.trim()) {
+    if (!isAdhoc && !isManual && !remindAt.trim()) {
       toast.warning('请填写执行时间');
       return;
     }
     /* 2026-10-29 执行日：必须至少选一天，否则永远不会执行（2026-11-02 起周期固定按周）*/
     /* 2026-11-10 月度模式：切换为「每月执行」时必须至少选一个日期 */
-    if (!inboxOnly && !isAdhoc && !isManual && execMode === 'weekly' && execWeekdays.length === 0) {
+    if (!isAdhoc && !isManual && execMode === 'weekly' && execWeekdays.length === 0) {
       toast.warning('请至少选择一天「执行日」', '缺少执行日');
       return;
     }
-    if (!inboxOnly && !isAdhoc && !isManual && execMode === 'monthly' && execDomDays.length === 0) {
+    if (!isAdhoc && !isManual && execMode === 'monthly' && execDomDays.length === 0) {
       toast.warning('每月执行至少选择一个日期（或点「每月月底」快捷）', '缺少执行日');
       return;
     }
@@ -1000,8 +1024,12 @@ export const TemplatesView: React.FC = () => {
       toast.warning('请填写 2–64 位英文字母、数字、下划线或连字符作为数据源键');
       return;
     }
-    if (automaticVariable && (!Number.isSafeInteger(maxAge) || maxAge < 1 || !Number.isSafeInteger(minRows) || minRows < 1)) {
-      toast.warning('文件有效时长和最低行数须为正整数');
+    if ((automaticVariable || hasDynamicSource) && (!Number.isSafeInteger(maxAge) || maxAge < 1)) {
+      toast.warning('有效时长须为正整数');
+      return;
+    }
+    if (automaticVariable && (!Number.isSafeInteger(minRows) || minRows < 1)) {
+      toast.warning('最低行数须为正整数');
       return;
     }
     const selectedRoles = variableEnabled ? [] : roleIds;
@@ -1009,21 +1037,21 @@ export const TemplatesView: React.FC = () => {
     let spec: Record<string, any> = {};
 
     if (kind === 'notice') {
-      if (!inboxOnly && !noticeKinds.length) {
+      if (!hasDynamicSource && !noticeKinds.length) {
         toast.warning('请选择至少一种通知内容');
         return;
       }
-      if (!inboxOnly && noticeKinds.includes('text') && !noticeText.trim()) {
+      if (!hasDynamicSource && noticeKinds.includes('text') && !noticeText.trim()) {
         toast.warning('请填写通知正文');
         return;
       }
-      for (const assetKind of noticeKinds.filter(key => key !== 'text')) {
+      for (const assetKind of (hasDynamicSource ? [] : noticeKinds.filter(key => key !== 'text'))) {
         if (!activeNoticeItems.some(item => item.format === assetKind && (item.asset_id || item.image_path))) {
           toast.warning(`请至少上传一个${NOTICE_LABELS[assetKind]}附件`);
           return;
         }
       }
-      if (!inboxOnly && receiptEnabled && !(receiptMode === 'link' ? receiptButtonLabel : receiptPhrase).trim()) {
+      if (!hasDynamicSource && receiptEnabled && !(receiptMode === 'link' ? receiptButtonLabel : receiptPhrase).trim()) {
         toast.warning(receiptMode === 'link' ? '请填写确认按钮文案' : '请填写要求回复的话术');
         return;
       }
@@ -1037,12 +1065,12 @@ export const TemplatesView: React.FC = () => {
           max_file_age_hours: maxAge,
           min_rows: minRows,
         } : {}),
-        ...(dynamicInbox && sourceKey ? { data_source_key: sourceKey } : {}),
+        ...(hasDynamicSource ? { data_source_key: sourceKey, max_file_age_hours: maxAge } : {}),
         notice_items: [
           ...(finalTextTpl ? [{ id: 'notice_text', format: 'text', text_content: finalTextTpl }] : []),
           ...activeNoticeItems,
         ],
-        notice_receipt: { enabled: !inboxOnly && receiptEnabled, mode: receiptMode,
+        notice_receipt: { enabled: !hasDynamicSource && receiptEnabled, mode: receiptMode,
           ...(receiptMode === 'link'
             ? { button_label: receiptButtonLabel.trim(), ...(receiptGuideText.trim() ? { receipt_guide_text: receiptGuideText.trim() } : {}) }
             : { phrase: receiptPhrase.trim() }) },
@@ -1111,7 +1139,7 @@ export const TemplatesView: React.FC = () => {
           name: name.trim(),
           role_id: selectedRoles[0],
           role_ids: selectedRoles,
-          remind_at: isAdhoc || isManual || inboxOnly ? '' : remindAt.trim(),
+          remind_at: isAdhoc || isManual ? '' : remindAt.trim(),
           is_adhoc: kind !== 'notice' && isAdhoc,
           ...manualConfig,
           deadline: finalDeadline,
@@ -1132,7 +1160,7 @@ export const TemplatesView: React.FC = () => {
           /* 通知类模板的每个提醒时刻都存在 notice_times，界面上只有一个「执行时间」输入框，
              必须显式映射过去，否则改了时间不会真的改发送时刻（后端对该类模板忽略 remind_at）。 */
           ...(kind === 'notice'
-            ? { notice_times: isManual || inboxOnly ? [] : Array.from(new Set([remindAt.trim(), ...(editingTpl.notice_times?.slice(1) || [])])),
+            ? { notice_times: isManual ? [] : Array.from(new Set([remindAt.trim(), ...(editingTpl.notice_times?.slice(1) || [])])),
               attach_image: Boolean(noticeImagePath), attach_image_path: noticeImagePath || null, attach_image_name: noticeImageName || null }
             : {}),
         });
@@ -1152,7 +1180,7 @@ export const TemplatesView: React.FC = () => {
           period: 'day',
           role_id: selectedRoles[0],
           role_ids: selectedRoles,
-          remind_at: isAdhoc || isManual || inboxOnly ? '' : remindAt.trim(),
+          remind_at: isAdhoc || isManual ? '' : remindAt.trim(),
           is_adhoc: kind !== 'notice' && isAdhoc,
           ...manualConfig,
           deadline: finalDeadline,
@@ -1161,8 +1189,8 @@ export const TemplatesView: React.FC = () => {
           deadline_time: finalDeadlineTime,
           text_tpl: finalTextTpl,
           spec,
-          enabled: (isManual && !inboxOnly) || enabled,
-          ...(isManual && !inboxOnly ? { push_on_create: pushOnCreate, request_id: createRequestId.current } : {}),
+          enabled: isManual || enabled,
+          ...(isManual ? { push_on_create: pushOnCreate, request_id: createRequestId.current } : {}),
           /* 2026-11-02：不再有周期概念，选哪几天就每周那几天触发；七天全选等价「每天」存 null */
           exec_weekdays: isAdhoc || isManual || execWeekdays.length === 7 ? null : execWeekdays,
           exec_dom_days: !isAdhoc && !isManual && execMode === 'monthly' ? execDomDays : [],
@@ -1172,7 +1200,7 @@ export const TemplatesView: React.FC = () => {
             : {}),
         });
         setModalOpen(false);
-        if (res.replayed && isManual && !inboxOnly && pushOnCreate) {
+        if (res.replayed && isManual && pushOnCreate) {
           toast.success('此创建请求已处理，请在提醒日志核对推送状态。', '模板已保存');
         } else if (res.push?.queued && res.push.instance_count) {
           toast.success(`推送已受理，涉及 ${res.push.instance_count} 条任务实例。请在提醒日志查看结果。`, '已创建并提交推送');
@@ -1533,7 +1561,15 @@ export const TemplatesView: React.FC = () => {
                       {/* 5. 任务内容配置 */}
                       <td className="py-4 px-3 max-w-xl">
                         {isNotice ? (
-                          items.length > 0 ? (
+                          hasDynamicMedia(tpl) ? (
+                            <div className="space-y-2 text-xs">
+                              <button type="button" onClick={() => toggleExpandRow(tpl.id)} aria-expanded={isExpanded}
+                                className="font-medium text-blue-700 hover:underline">
+                                {isExpanded ? '收起入库详情' : '查看最新入库'}
+                              </button>
+                              {isExpanded && <TemplateMediaDetails templateId={tpl.id} />}
+                            </div>
+                          ) : items.length > 0 ? (
                             <div className="space-y-2">
                               {items.map((item, index) => (
                                 <div key={item.id || index} className="flex gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
@@ -1680,23 +1716,24 @@ export const TemplatesView: React.FC = () => {
                                 <span>统计</span>
                               </button>
                             )}
-                            {(tpl.is_manual || (tpl.kind !== 'notice' && !tpl.is_adhoc)) && (
+                            {(hasDynamicMedia(tpl) || tpl.is_manual || (tpl.kind !== 'notice' && !tpl.is_adhoc)) && (
                               <button
                                 onClick={() => {
-                                  if (isBroadcastNotice(tpl)) setSkipCompleted(true);
+                                  if (isBroadcastNotice(tpl)) setSkipCompleted(!hasDynamicMedia(tpl));
                                   setPushNote('');
                                   setPushConfirmTpl(tpl);
                                 }}
                                 disabled={!tpl.enabled || busyId === tpl.id || pushingId === tpl.id}
                                 title={
                                   tpl.enabled
-                                    ? (tpl.is_manual ? '立即向当前符合资格的成员发送一次' : '手动推送当期提醒，同模板 2 分钟内不可重复推送')
+                                    ? (hasDynamicMedia(tpl) ? '立即发送最新有效媒体包'
+                                      : tpl.is_manual ? '立即向当前符合资格的成员发送一次' : '手动推送当期提醒，同模板 3 秒内不可重复推送')
                                     : '模板已停用，请先启用再推送'
                                 }
                                 className="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold text-xs inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 <Send className="w-3.5 h-3.5 shrink-0" />
-                                <span>{pushingId === tpl.id ? '推送中…' : '推送'}</span>
+                                <span>{pushingId === tpl.id ? '推送中…' : hasDynamicMedia(tpl) ? '一键推送' : '推送'}</span>
                               </button>
                             )}
                             <button
@@ -1946,7 +1983,7 @@ export const TemplatesView: React.FC = () => {
 
                     {/* 2026-11-02 用户口径：去掉「执行周期」概念 —— 管理员只选星期几，固定在每周选中的那几天触发 */}
                     {/* 2026-11-10 双模式：每周（周几）/ 每月（几号）；月底=31（调度自动适配小月/闰年） */}
-                    {!isAdhoc && !isManual && !inboxOnly && <>
+                    {!isAdhoc && !isManual && <>
                     <div>
                       <label className="font-semibold text-slate-700 flex items-center gap-1.5 mb-1">
                         <span>执行日</span>
@@ -2152,15 +2189,15 @@ export const TemplatesView: React.FC = () => {
                       <label className="inline-flex items-center gap-2 cursor-pointer select-none">
                         <input
                           type="checkbox"
-                          checked={isManual && !inboxOnly && !editingTpl ? pushOnCreate : enabled}
-                          onChange={(e) => isManual && !inboxOnly && !editingTpl
+                          checked={isManual && !editingTpl ? pushOnCreate : enabled}
+                          onChange={(e) => isManual && !editingTpl
                             ? setPushOnCreate(e.target.checked) : setEnabled(e.target.checked)}
                           className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500"
                         />
-                        <span className="font-semibold text-slate-800">{inboxOnly ? '启用图文接入' : isAdhoc ? '在个人工作台开放自主上报'
+                        <span className="font-semibold text-slate-800">{isAdhoc ? '在个人工作台开放自主上报'
                           : isManual ? (editingTpl ? '启用模板' : '创建后立即推送') : '立即启用自动调度'}</span>
                       </label>
-                      {isManual && !inboxOnly && !editingTpl && <p className="mt-1 text-slate-500">关闭时只保存，可稍后在任务模板列表推送。</p>}
+                      {isManual && !editingTpl && <p className="mt-1 text-slate-500">关闭时只保存，可稍后在任务模板列表推送。</p>}
                     </div>
                   </div>
 
@@ -2168,7 +2205,8 @@ export const TemplatesView: React.FC = () => {
                   {kind === 'notice' && (
                     <div className="space-y-4 pt-1">
                       <fieldset className="space-y-2">
-                        <legend className="font-bold text-slate-800">推送内容 {!inboxOnly && <span className="text-rose-500">*</span>}</legend>
+                        <legend className="font-bold text-slate-800">固定推送内容 {!hasDynamicSource && <span className="text-rose-500">*</span>}</legend>
+                        {hasDynamicSource && <p className="text-xs text-slate-500">当前模板按已入库的媒体清单发送。</p>}
                         <div className="flex flex-wrap gap-2">
                           {NOTICE_KINDS.map(key => <label key={key}
                             className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-3 py-2">
@@ -2190,7 +2228,7 @@ export const TemplatesView: React.FC = () => {
                         automatic={automaticVariable} validation={variableValidation} busy={variableBusy}
                         onUpload={file => validateVariableDraft(noticeText, file)} />}
                       {(automaticVariable || dynamicInbox) && <DataInboxFields value={inboxDraft} onChange={setInboxDraft}
-                        record={inboxRecord} loading={inboxRecordState === 'loading'} loadFailed={inboxRecordState === 'error'}
+                        record={inboxRecord} media={inboxMedia} loading={inboxRecordState === 'loading'} loadFailed={inboxRecordState === 'error'}
                         canManageToken={!isSuperAdmin} dynamic={dynamicInbox} initiallyOpen={Boolean(savedInboxKey)} />}
                       {variableEnabled && isManual && variableResult && !variableValidation && (
                         <p className="text-xs text-amber-800">正文已修改，请重新导入表格校验。</p>
@@ -2475,7 +2513,7 @@ export const TemplatesView: React.FC = () => {
                   disabled={saving || uploadingAssetId !== null || (variableEnabled && isManual && !variableValidation)}
                   className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold shadow-xs cursor-pointer disabled:opacity-60"
                 >
-                  {saving ? '正在保存…' : editingTpl ? '保存修改' : isManual && !inboxOnly && pushOnCreate ? '创建并推送' : '确认创建'}
+                  {saving ? '正在保存…' : editingTpl ? '保存修改' : isManual && pushOnCreate ? '创建并推送' : '确认创建'}
                 </button>
               </div>
             </form>
