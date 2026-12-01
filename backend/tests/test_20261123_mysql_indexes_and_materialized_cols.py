@@ -174,6 +174,12 @@ def test_first_sent_at_and_latest_source_realtime_maintenance(store, tmp_path):
                               sent_at="2026-11-23 12:00:00", result="sent",
                               error=None, idem_key="rt|a2")
     assert col(a["id"])["first_sent_at"] == "2026-11-23 10:00:02"
+    # 更早完成的投递可能晚于同批其他结果落库，仍应作为首次送达。
+    store.record_reminder_log(template_id=tid, instance_id=a["id"], phone=phone,
+                              kind="remind", planned_at="2026-11-23 10:00:00",
+                              sent_at="2026-11-23 10:00:01", result="sent",
+                              error=None, idem_key="rt|a-earlier")
+    assert col(a["id"])["first_sent_at"] == "2026-11-23 10:00:01"
     # ② 失败投递不写；非投递类 kind（回执提示）也不写
     store.record_reminder_log(template_id=tid, instance_id=b["id"], phone=phone,
                               kind="remind", planned_at="2026-11-23 10:00:00",

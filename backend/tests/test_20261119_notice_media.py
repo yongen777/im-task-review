@@ -12,6 +12,7 @@ import pytest
 from PIL import Image
 
 from app.channels.zdxlz import SendResult, ZdxlzChannel
+from app.config import format_dt
 from app.scheduler import FakeNotifier
 from test_20261117_manual_mark_submitted import NOW, ctx
 from test_wecom_aibot_image import FakeClientWithWs, FakeWsManager, _seam_bridge
@@ -212,7 +213,7 @@ def make_template(owner, tpl, items, is_manual, text="", receipt=False):
 
 
 @pytest.mark.parametrize("is_manual", [False, True])
-def test_save_and_send_each_attachment_once_across_three_ticks(ctx, is_manual):
+def test_save_and_send_each_attachment_once_across_three_ticks(ctx, monkeypatch, is_manual):
     store, scheduler, _, _, owner, create_owner, tpl, member = ctx
     store.update_template(tpl["template_id"], {"enabled": False})
     images = io.BytesIO()
@@ -234,12 +235,25 @@ def test_save_and_send_each_attachment_once_across_three_ticks(ctx, is_manual):
                                  activated_at="2026-11-16 08:00:00")
     notifier = NativeNoticeTester()
     scheduler.notifiers = {"zdxlz": notifier}
-    if is_manual:
-        for _ in range(3):
+    now = NOW
+
+    def advance_before_return(send):
+        def send_with_clock(*args, **kwargs):
+            nonlocal now
+            result = send(*args, **kwargs)
+            now += timedelta(seconds=1)
+            return result
+        return send_with_clock
+
+    monkeypatch.setattr(scheduler, "_now_fn", lambda: now)
+    monkeypatch.setattr(notifier, "send_text", advance_before_return(notifier.send_text))
+    monkeypatch.setattr(notifier, "send_prepared_notice", advance_before_return(notifier.send_prepared_notice))
+    for tick in range(3):
+        now = NOW + timedelta(seconds=tick * 30)
+        if is_manual:
             scheduler.push_now(template_id)
-    else:
-        for tick in range(3):
-            scheduler.run_once(NOW + timedelta(seconds=tick * 30))
+        else:
+            scheduler.run_once(now)
     media_order = [(asset["kind"], asset["file_name"]) for group in ("image", "file", "video")
                    for asset in reversed(assets) if asset["kind"] == group]
     assert [(kind, name) for kind, name, _, _ in notifier.native] == media_order
@@ -247,7 +261,14 @@ def test_save_and_send_each_attachment_once_across_three_ticks(ctx, is_manual):
         "text", "【德阳量密助手】以上为《媒体通知》通知内容，查收后请直接回复「好的」即可完成确认登记。",
     )]
     period = "once" if is_manual else NOW.date().isoformat()
-    assert store.get_instance_by_key(template_id, member["phone"], period)["receipt_prompt_at"]
+    instance = store.get_instance_by_key(template_id, member["phone"], period)
+    assert instance["first_sent_at"] == format_dt(NOW + timedelta(seconds=1))
+    assert instance["receipt_prompt_at"] == format_dt(NOW + timedelta(seconds=8))
+    rows = store.list_reminder_logs(template_id=template_id, instance_id=instance["id"])
+    assert len(rows) == 8
+    assert {row["planned_at"] for row in rows} == {format_dt(NOW)}
+    assert {row["sent_at"] for row in rows} == {format_dt(NOW + timedelta(seconds=i)) for i in range(1, 9)}
+    assert all(row["attempted_at"] == row["sent_at"] for row in rows)
     assert len({idem for _, _, idem, _ in notifier.native}) == 6
     assert all(receive_type == "union_id" for _, _, _, receive_type in notifier.native)
     assert not any("/h5/notice-media" in message.text or "/h5/img/" in message.text for message in notifier.sent_messages)

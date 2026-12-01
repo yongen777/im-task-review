@@ -5841,8 +5841,7 @@ class StateStore:
     ) -> Dict[str, Any]:
         """一键推送软护栏——同模板短窗口内拒绝重复推送（429）。
 
-        判定口径：reminder_log 中该模板 kind='manual_push' 最近一次记录（任意成员、任意结果
-        ——failed/missed 也算「点过」，防手抖优先），attempted_at 距今 < 冷却窗口即拒绝。
+        以最近一次推送请求的 marker 时间计算冷却。历史记录没有 marker 时，回退到建批时间。
         通过后**当场记一条 marker**（无实例、phone=操作人、idem 唯一），空名单模板也计入冷却，
         不给「连点 10 次只有 1 次真发出去」留缝。返回时间基线给调用方审计与幂等键。
         2026-11-20 用户拍板：窗口 120s → 3s（只挡快速双击，不再挡管理员连续重推）。
@@ -5853,11 +5852,17 @@ class StateStore:
         with self.lock, self.conn:
             self.conn.execute("SELECT template_id FROM task_template WHERE template_id = ? FOR UPDATE", (clean_id,)).fetchone()
             row = self.conn.execute(
-                "SELECT attempted_at FROM reminder_log WHERE template_id = ? AND kind = 'manual_push' ORDER BY id DESC LIMIT 1",
+                "SELECT planned_at FROM reminder_log WHERE template_id = ? AND kind = 'manual_push' "
+                "AND instance_id IS NULL AND error = 'push_marker' ORDER BY id DESC LIMIT 1",
                 (clean_id,),
             ).fetchone()
+            if row is None:
+                row = self.conn.execute(
+                    "SELECT planned_at FROM reminder_log WHERE template_id = ? AND kind = 'manual_push' "
+                    "ORDER BY id DESC LIMIT 1", (clean_id,),
+                ).fetchone()
             if row is not None:
-                last_ts = str(row["attempted_at"] or "").strip()
+                last_ts = str(row["planned_at"] or "").strip()
                 if last_ts:
                     elapsed = (parse_dt(now_s) - parse_dt(last_ts)).total_seconds()
                     if 0 <= elapsed < self.MANUAL_PUSH_COOLDOWN_SECONDS:
@@ -5887,14 +5892,15 @@ class StateStore:
     def _mark_first_sent_unlocked(self, instance_id, sent_at: Optional[str]) -> None:
         """reminder_log 记到 result='sent' 时顺手物化「首次送达时间」。
 
-        仅当原值为 NULL 时写入（IS NULL 条件兜底幂等），保持「首次送达」语义；
-        后续重推/重发的 sent 不覆盖。单条 UPDATE，事务内原子，无需额外加锁。
+        并发发送可能先记录较晚完成的结果，始终保留最早送达时间。
+        后续重推/重发的较晚时间不会覆盖。单条 UPDATE，事务内原子。
         """
         if not instance_id:
             return
         self.conn.execute(
-            "UPDATE task_instance SET first_sent_at = ? WHERE id = ? AND first_sent_at IS NULL",
-            (sent_at, int(instance_id)),
+            "UPDATE task_instance SET first_sent_at = ? WHERE id = ? "
+            "AND (first_sent_at IS NULL OR first_sent_at > ?)",
+            (sent_at, int(instance_id), sent_at),
         )
 
     def _refresh_latest_submit_source_unlocked(self, instance_id) -> None:
@@ -5939,19 +5945,20 @@ class StateStore:
                 return int(cur.lastrowid)
             return None
 
-    def complete_claimed_reminder(self, log_id: int, *, sent_at: Optional[str], result: str, error: Optional[str]) -> None:
-        cur = self.conn.execute(
-            "UPDATE reminder_log SET sent_at=?, result=?, error=? WHERE id=? AND result='pending'",
-            (sent_at, result, error, int(log_id)),
-        )
-        # 2026-11-23：调度器两段式投递（claim→complete）补记首次送达时间。
-        # 调用方（scheduler._record_delivery 等）已持有 conn 事务，这里读行补物化即可。
-        if result == "sent" and int(cur.rowcount or 0) > 0:
-            row = self.conn.execute(
-                "SELECT instance_id, kind, sent_at FROM reminder_log WHERE id = ?", (int(log_id),)
-            ).fetchone()
-            if row and row["instance_id"] and row["kind"] in self._FIRST_SENT_KINDS:
-                self._mark_first_sent_unlocked(row["instance_id"], row["sent_at"] or sent_at)
+    def complete_claimed_reminder(self, log_id: int, *, sent_at: Optional[str], result: str,
+                                  error: Optional[str], attempted_at: Optional[str] = None) -> None:
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE reminder_log SET attempted_at=COALESCE(?, attempted_at), sent_at=?, result=?, error=? "
+                "WHERE id=? AND result='pending'",
+                (attempted_at, sent_at, result, error, int(log_id)),
+            )
+            if result == "sent" and int(cur.rowcount or 0) > 0:
+                row = self.conn.execute(
+                    "SELECT instance_id, kind, sent_at FROM reminder_log WHERE id = ?", (int(log_id),)
+                ).fetchone()
+                if row and row["instance_id"] and row["kind"] in self._FIRST_SENT_KINDS:
+                    self._mark_first_sent_unlocked(row["instance_id"], row["sent_at"] or sent_at)
 
     def list_reminder_logs(self, template_id: Optional[str] = None, instance_id: Optional[int] = None, owner_id: Optional[int] = None) -> List[Dict[str, Any]]:
         where, params = [], []

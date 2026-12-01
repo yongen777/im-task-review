@@ -4,13 +4,14 @@ import sqlite3
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from threading import get_ident
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 
-from app.config import SHANGHAI_TZ
+from app.config import SHANGHAI_TZ, format_dt
 from app.scheduler import SendResult
 from test_20261124_variable_notice import FIRST, HEADER, TEMPLATES, VALID, add_second, payload
 from test_20261117_manual_mark_submitted import NOW, ctx
@@ -132,6 +133,26 @@ def test_http_upload_and_scheduled_delivery(ctx, inbox, monkeypatch, extension, 
     state, scheduler, notifier, _, owner, *_ = ctx
     client, root = inbox
     monkeypatch.setenv("IMT_DATA_INBOX_TOKEN", TOKEN)
+    monkeypatch.setenv("IMT_DELIVERY_THREADS", "1")
+    now = NOW
+    send = notifier.send_text
+    mark_receipt_sent = state.mark_receipt_prompt_sent
+    scheduler_thread = get_ident()
+    receipt_threads = []
+    monkeypatch.setattr(scheduler, "_now_fn", lambda: now)
+    monkeypatch.setattr(notifier, "_now_fn", lambda: now)
+
+    def advance_and_send(*args, **kwargs):
+        nonlocal now
+        now += timedelta(seconds=1)
+        return send(*args, **kwargs)
+
+    def mark_receipt_on_scheduler_thread(*args):
+        receipt_threads.append(get_ident())
+        return mark_receipt_sent(*args)
+
+    monkeypatch.setattr(notifier, "send_text", advance_and_send)
+    monkeypatch.setattr(state, "mark_receipt_prompt_sent", mark_receipt_on_scheduler_thread)
     add_second(ctx)
     template_id = scheduled(ctx, mode="link")
     raw = contents()
@@ -149,8 +170,20 @@ def test_http_upload_and_scheduled_delivery(ctx, inbox, monkeypatch, extension, 
     stamp = (NOW - timedelta(seconds=5)).timestamp()
     os.utime(target, (stamp, stamp))
     for seconds in (0, 30, 60):
-        scheduler.run_once(NOW + timedelta(seconds=seconds))
+        now = NOW + timedelta(seconds=seconds)
+        scheduler.run_once(now)
     assert len(notifier.sent_messages) == 4
+    assert receipt_threads == [scheduler_thread, scheduler_thread]
+    assert {message.sent_at for message in notifier.sent_messages} == {
+        format_dt(NOW + timedelta(seconds=offset)) for offset in range(1, 5)
+    }
+    for message in notifier.sent_messages:
+        [attempt] = state.list_reminder_attempts(message.idem_key)
+        assert attempt["planned_at"] == format_dt(NOW)
+        assert attempt["attempted_at"] == attempt["sent_at"] == message.sent_at
+        instance = state.get_instance(attempt["instance_id"])
+        stamp_field = "first_sent_at" if attempt["kind"] == "notice" else "receipt_prompt_at"
+        assert instance[stamp_field] == message.sent_at
     assert sum("/h5/notice-receipt" in message.text for message in notifier.sent_messages) == 2
     assert any("测试成员您好，得分 95" in message.text for message in notifier.sent_messages)
     assert any("第二成员您好，得分 88" in message.text for message in notifier.sent_messages)

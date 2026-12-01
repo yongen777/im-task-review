@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from app.channels.zdxlz import SendResult, ZdxlzChannel
+from app.config import format_dt
 from test_20261117_manual_mark_submitted import NOW, PHONE, ctx  # noqa: F401
 from test_20261119_manual_repush_batches import add_member, make_periodic_form
 
@@ -30,7 +31,8 @@ def test_manual_batch_retries_only_undelivered_http500_with_same_payload(ctx, mo
     store, scheduler, notifier, _, owner, _, base, _ = ctx
     role = base["role_ids"][0]
     phones = {}
-    targets = ("recovers", "persistent", "bad-request", "later-delivered", "cancelled", "other-batch-delivered")
+    targets = ("recovers", "persistent", "bad-request", "later-delivered", "cancelled", "other-batch-delivered",
+               "second-success")
     for suffix, target in enumerate(targets, 2):
         phone = f"1390000950{suffix}"
         add_member(store, role, phone, "测试成员", base["owner_id"], ext=target)
@@ -49,14 +51,21 @@ def test_manual_batch_retries_only_undelivered_http500_with_same_payload(ctx, mo
             self.callback(*self.args)
 
     monkeypatch.setattr("app.scheduler.Timer", FakeTimer, raising=False)
+    monkeypatch.setenv("IMT_DELIVERY_THREADS", "1")
     calls = {}
+    completions = {}
+    now = NOW
+    monkeypatch.setattr(scheduler, "_now_fn", lambda: now)
 
     def send(receive_id, text, idem_key, *, receive_type):
+        nonlocal now
+        now += timedelta(seconds=1)
+        completions.setdefault(receive_id, []).append(format_dt(now))
         attempts = calls.setdefault(receive_id, [])
         attempts.append((text, idem_key, receive_type))
         if receive_id == "bad-request":
             return SendResult(False, "failed", 400, error="BAD_REQUEST")
-        if receive_id != "test_recipient" and (receive_id != "recovers" or len(attempts) == 1):
+        if receive_id not in ("test_recipient", "second-success") and (receive_id != "recovers" or len(attempts) == 1):
             return SendResult(False, "failed", 500, retryable=True, error="HTTP_500: fixture")
         return SendResult(True, "sent", 200)
 
@@ -65,6 +74,10 @@ def test_manual_batch_retries_only_undelivered_http500_with_same_payload(ctx, mo
     scheduler.push_now_deliver(template, prep)
     assert [timer.delay for timer in timers] == [30]
     instances = {row["phone"]: row for row in store.list_instances_for_period(template, prep["period_key"])}
+    first_sent = instances[PHONE]["first_sent_at"]
+    second_sent = instances[phones["second-success"]]["first_sent_at"]
+    assert first_sent == completions["test_recipient"][0]
+    assert second_sent == completions["second-success"][0] != first_sent
     assert store.get_delivery_target(phones["recovers"]) is not None
     store.conn.execute("UPDATE task_instance SET first_sent_at=? WHERE id=?",
                        (store.now_str(), instances[phones["later-delivered"]]["id"]))
@@ -76,24 +89,32 @@ def test_manual_batch_retries_only_undelivered_http500_with_same_payload(ctx, mo
     )
     store.conn.execute("UPDATE task_instance SET first_sent_at=? WHERE id=?", (store.now_str(), another_batch["id"]))
     first = timers[0]
+    now += timedelta(seconds=first.delay)
     first.fire()
     first.fire()  # 同一轮重入必须命中数据库占位。
     assert [timer.delay for timer in timers] == [30, 120]
+    now += timedelta(seconds=timers[1].delay)
     timers[1].fire()
     for _ in range(3):
         scheduler.push_now_deliver(template, prep)
 
     assert {target: len(attempts) for target, attempts in calls.items()} == {
         "test_recipient": 1, "recovers": 2, "persistent": 3, "bad-request": 1, "later-delivered": 1,
-        "cancelled": 1, "other-batch-delivered": 1,
+        "cancelled": 1, "other-batch-delivered": 1, "second-success": 1,
     }
     assert len(set(calls["recovers"])) == len(set(calls["persistent"])) == 1
     assert [timer.delay for timer in timers] == [30, 120]
-    assert store.get_instance(instances[phones["recovers"]]["id"])["first_sent_at"] is not None
+    assert store.get_instance(instances[phones["recovers"]]["id"])["first_sent_at"] == completions["recovers"][1]
     assert store.get_instance(instances[phones["persistent"]]["id"])["first_sent_at"] is None
-    for target, results in (("recovers", ["failed", "sent"]), ("persistent", ["failed", "failed", "failed"])):
+    for target, results in (("test_recipient", ["sent"]), ("second-success", ["sent"]), ("recovers", ["failed", "sent"]),
+                            ("persistent", ["failed", "failed", "failed"])):
         attempts = store.list_reminder_attempts(calls[target][0][1])
         assert [(row["retry"], row["result"]) for row in attempts] == list(enumerate(results))
+        assert {row["planned_at"] for row in attempts} == {prep["pushed_at"]}
+        assert [row["attempted_at"] for row in attempts] == completions[target]
+        assert [row["sent_at"] for row in attempts] == [
+            stamp if result == "sent" else None for stamp, result in zip(completions[target], results)
+        ]
 
 
 @pytest.mark.parametrize("kind", ["form", "notice"])
@@ -113,6 +134,8 @@ def test_scheduled_http500_respects_backoff_and_keeps_binding(ctx, monkeypatch, 
     keys = []
 
     def send(_receive_id, _text, idem_key, *, receive_type):
+        nonlocal now
+        now += timedelta(seconds=1)
         keys.append(idem_key)
         if recovers and len(keys) == 2:
             return SendResult(True, "sent", 200)
@@ -121,8 +144,8 @@ def test_scheduled_http500_respects_backoff_and_keeps_binding(ctx, monkeypatch, 
     monkeypatch.setattr(notifier, "send_text", send)
     now = start
     monkeypatch.setattr(scheduler, "_now_fn", lambda: now)
-    expected = {0: 1, 29: 1, 30: 2, 149: 2, 150: 2 if recovers else 3}
-    expected.update({offset: expected[150] for offset in (450, 480, 510)})
+    expected = {0: 1, 30: 1, 31: 2, 151: 2, 152: 2 if recovers else 3}
+    expected.update({offset: expected[152] for offset in (450, 480, 510)})
     for offset, count in expected.items():
         now = start + timedelta(seconds=offset)
         scheduler.run_once(now)
@@ -134,6 +157,14 @@ def test_scheduled_http500_respects_backoff_and_keeps_binding(ctx, monkeypatch, 
     assert {row["template_id"] for row in attempts} == {template_id}
     assert [(row["retry"], row["result"]) for row in attempts] == (
         [(0, "failed"), (1, "sent")] if recovers else [(0, "failed"), (1, "failed"), (2, "failed")]
+    )
+    assert {row["planned_at"] for row in attempts} == {format_dt(start)}
+    assert [row["attempted_at"] for row in attempts] == [
+        format_dt(start + timedelta(seconds=offset)) for offset in ((1, 32) if recovers else (1, 32, 153))
+    ]
+    instance = store.get_instance(attempts[0]["instance_id"])
+    assert instance["first_sent_at"] == attempts[-1]["sent_at"] == (
+        format_dt(start + timedelta(seconds=32)) if recovers else None
     )
     assert scheduler._resolve_retry_slot(keys[0], now) is None
 

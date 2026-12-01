@@ -790,10 +790,12 @@ class Scheduler:
                 fallback = not res.ok and not getattr(res, "retryable", False)
         except Exception as exc:  # noqa: BLE001
             res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120])
+        completed_at = format_dt(self.now())
         error = None if res.ok else (res.error or "SEND_FAILED")
         if fallback:
             error = f"MEDIA_LINK_FALLBACK:{error}"
-        self.state.complete_claimed_reminder(task["claim_id"], sent_at=now_s if res.ok else None,
+        self.state.complete_claimed_reminder(task["claim_id"], attempted_at=completed_at,
+                                            sent_at=completed_at if res.ok else None,
                                             result=res.result, error=error[:255] if error else None)
         if fallback:
             stats["failed"] += 1
@@ -826,7 +828,9 @@ class Scheduler:
                                                            link_idem, receive_type=external_type)
         except Exception as exc:  # noqa: BLE001
             res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120])
-        self.state.complete_claimed_reminder(task["claim_id"], sent_at=now_s if res.ok else None,
+        completed_at = format_dt(self.now())
+        self.state.complete_claimed_reminder(task["claim_id"], attempted_at=completed_at,
+                                            sent_at=completed_at if res.ok else None,
                                             result=res.result, error=None if res.ok else (res.error or "SEND_FAILED")[:255])
         if not res.ok and res.result != "skipped":
             stats["failed"] += 1
@@ -888,7 +892,7 @@ class Scheduler:
             "template_id": template_id, "instance_id": instance_id, "phone": phone,
             "external_id": external_id, "kind": kind, "planned_str": planned_str,
             "idem_key": idem_key, "retry_no": retry_no, "msg_text": msg_text_fn(),
-            "now_s": now_s, "claim_id": claim_id,
+            "claim_id": claim_id,
         }
 
     def _instance_still_deliverable(self, instance_id: int, kind: str) -> bool:
@@ -912,20 +916,22 @@ class Scheduler:
         return bool(template and not template.get("is_adhoc")
                     and self.state.instance_close_reason(instance, template) is None)
 
-    def _record_delivery(self, task: Dict[str, Any], send_res: Optional[SendResult], stats: Dict[str, int]) -> bool:
-        """主线程记账（worker 纯网络 IO，DB 全部回主线程串行写）。返回是否真的发出。"""
+    def _record_delivery(self, task: Dict[str, Any], send_res: Optional[SendResult],
+                         completed_at: str, stats: Dict[str, int]) -> bool:
+        """主线程串行记账。返回是否真的发出。"""
         ok = bool(send_res is not None and send_res.ok)
-        outcome = {"sent_at": task["now_s"] if ok else None, "result": send_res.result if send_res else "failed",
+        outcome = {"attempted_at": completed_at, "sent_at": completed_at if ok else None,
+                   "result": send_res.result if send_res else "failed",
                    "error": send_res.error if send_res else "CIRCUIT_OPEN"}
         if task.get("claim_id") is not None:
             with self.state.conn:
                 self.state.complete_claimed_reminder(task["claim_id"], **outcome)
                 if ok and task.get("receipt_prompt"):
-                    self.state.mark_receipt_prompt_sent(task["instance_id"], task.get("receipt_sent_at") or task["now_s"])
+                    self.state.mark_receipt_prompt_sent(task["instance_id"], completed_at)
         else:
             self.state.record_reminder_log(
                 template_id=task["template_id"], instance_id=task["instance_id"], phone=task["phone"],
-                kind=task["kind"], planned_at=task["planned_str"], attempted_at=task["now_s"],
+                kind=task["kind"], planned_at=task["planned_str"],
                 retry=task["retry_no"], idem_key=task["idem_key"], **outcome,
             )
         if send_res is not None and send_res.result == "skipped":
@@ -945,7 +951,7 @@ class Scheduler:
     ) -> List[bool]:
         """2026-11-13 冲刺模块二：**受控并发投递引擎**（定时链与一键推送共用）。
 
-        · 8 工作线程（IMT_DELIVERY_THREADS，规范 8~10）：worker 只做网络发送，规避 sqlite 跨线程；
+        · 8 工作线程（IMT_DELIVERY_THREADS，规范 8~10）：worker 复核资格、发送并记录完成时间；
         · 全局令牌桶 25 QPS（IMT_DELIVERY_QPS）：2665 人总投递 ≤ ~107s（< 120s 闸门），流量平滑不触发 429；
         · 连续失败熔断（IMT_DELIVERY_BREAKER_N，默认 10）：下游通道连续超时/不可用时短路剩余批次
           （剩余任务记 failed/CIRCUIT_OPEN，防慢连接耗尽线程拖垮后台与 H5）；
@@ -962,56 +968,50 @@ class Scheduler:
             self._delivery_bucket, self._delivery_breaker = bucket, breaker
         breaker = retry_breaker or breaker
 
-        def _send_worker(task: Dict[str, Any]) -> Optional[SendResult]:
-            # 熔断开启 → 剩余任务快速短路（不占桶、不睡网络），主线程按 CIRCUIT_OPEN 记账
-            if breaker.is_open():
-                return None
-            # 令牌桶挡在**真实网络发送前**（worker 侧全局限流；主线程只负责喂任务不阻塞）
-            bucket.acquire()
-            if task.get("retry_no", 0) and task.get("manual_retry_target"):
-                if not self._manual_500_retry_eligible(task):
-                    return SendResult(ok=False, result="skipped", error="MANUAL_RETRY_NO_LONGER_ELIGIBLE")
-            elif (task.get("instance_id") is not None
-                    and task["kind"] in ("notice", "notice_receipt", "remind", "manual_push")
-                    and not self._instance_still_deliverable(int(task["instance_id"]), task["kind"])):
-                return SendResult(ok=False, result="skipped", error="TASK_CLOSED")
-            res = task["send_fn"](task["external_id"], task["msg_text"], task["idem_key"])
-            if res and res.ok and task.get("receipt_prompt"):
-                try:
-                    task["receipt_sent_at"] = self.state.now_str()
-                    self.state.mark_receipt_prompt_sent(task["instance_id"], task["receipt_sent_at"])
-                except Exception:  # noqa: BLE001
-                    logger.exception("通知回执投递时间写入失败 instance=%s", task["instance_id"])
-            return res
+        def _send_worker(task: Dict[str, Any]) -> Tuple[Optional[SendResult], str]:
+            try:
+                # 熔断开启时短路，主线程按 CIRCUIT_OPEN 记账。
+                if breaker.is_open():
+                    return None, format_dt(self.now())
+                bucket.acquire()
+                if task.get("retry_no", 0) and task.get("manual_retry_target"):
+                    if not self._manual_500_retry_eligible(task):
+                        res = SendResult(ok=False, result="skipped", error="MANUAL_RETRY_NO_LONGER_ELIGIBLE")
+                        return res, format_dt(self.now())
+                elif (task.get("instance_id") is not None
+                        and task["kind"] in ("notice", "notice_receipt", "remind", "manual_push")
+                        and not self._instance_still_deliverable(int(task["instance_id"]), task["kind"])):
+                    return SendResult(ok=False, result="skipped", error="TASK_CLOSED"), format_dt(self.now())
+                res = task["send_fn"](task["external_id"], task["msg_text"], task["idem_key"])
+            except Exception as exc:  # noqa: BLE001 - 发送或前置检查失败时继续处理同批其他任务
+                completed_at = format_dt(self.now())
+                logger.warning("delivery worker exception idem=%s: %s", task["idem_key"], exc)
+                return SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120]), completed_at
+            completed_at = format_dt(self.now())
+            return res, completed_at
 
-        results: List[Optional[Tuple[Dict[str, Any], Optional[SendResult]]]] = [None] * len(tasks)
+        results: List[Tuple[Dict[str, Any], Optional[SendResult], str]] = []
         with ThreadPoolExecutor(max_workers=delivery_threads()) as pool:
             futures = [pool.submit(_send_worker, t) for t in tasks]
-            for idx, fut in enumerate(futures):
-                try:
-                    res = fut.result()
-                except Exception as exc:  # noqa: BLE001 - 通道抛异常按发送失败记账（不拖垮整批）
-                    logger.warning("delivery worker exception idem=%s: %s", tasks[idx]["idem_key"], exc)
-                    res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120], need_activate=False)
+            for task, future in zip(tasks, futures):
+                res, completed_at = future.result()
                 if res is not None and res.ok:
                     breaker.record_success()
                 elif res is None and breaker.is_open():
                     breaker.record_failure()  # 熔断开启后的剩余任务按失败记账（保持节奏统计）
                 elif res is not None and not res.ok and res.result != "skipped":
                     breaker.record_failure()
-                results[idx] = (tasks[idx], res)
+                results.append((task, res, completed_at))
 
         # 2026-11-16 方案B：MySQL 下逐条「INSERT+commit」每条 ~6ms fsync（SQLite 同进程写
         # 几乎零开销，2665 条批量投递曾从 ~110s 涨到 ~150s）——记账改走**同线程事务段 +
         # 每 500 条分片提交**：常规路径 fsync 从 2665 次降到 ~6 次；崩溃窗口（已发送未记账
         # 的最大行数）从单条扩到 ≤500 条，幂等护栏（发送前的查重判断）不受影响。
-        if not results:
-            return []
         ok_flags: List[bool] = []
         n_in_tx = 0
         with self.state.conn:
-            for t, res in results:
-                ok_flags.append(self._record_delivery(t, res, stats))
+            for t, res, completed_at in results:
+                ok_flags.append(self._record_delivery(t, res, completed_at, stats))
                 if (http500_failures is not None and t.get("manual_retry_target") and res is not None
                         and not res.ok and res.status_code == 500 and res.retryable and not res.need_activate):
                     http500_failures.append(t)
@@ -1068,7 +1068,7 @@ class Scheduler:
                         result="pending", error=None, retry=retry, idem_key=task["idem_key"],
                     )
                     if claim is not None:
-                        batch.append({**task, "claim_id": claim, "retry_no": retry, "now_s": now_s})
+                        batch.append({**task, "claim_id": claim, "retry_no": retry})
             still_failed = []
             self._deliver_batch_concurrent(
                 batch, {"sent": 0, "skipped": 0, "failed": 0}, http500_failures=still_failed,
@@ -1110,7 +1110,7 @@ class Scheduler:
             return False
         active_send = send_fn or self.notifier.send_text
         send_res = active_send(task["external_id"], task["msg_text"], task["idem_key"])
-        return self._record_delivery(task, send_res, stats)
+        return self._record_delivery(task, send_res, format_dt(self.now()), stats)
 
     def push_now(self, template_id: str, actor: str = "system", now_dt: Optional[datetime] = None) -> Dict[str, int]:
         """2026-11-12 任务D：上传任务**一键推送**（创建者分级管理员专属测试按钮）。

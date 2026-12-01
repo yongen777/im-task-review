@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -457,11 +457,19 @@ def test_d_push_now_double_send_with_scheduled_and_same_second_dedupe() -> None:
         store.close()
 
 
-def test_d_push_now_cooldown_window_429() -> None:
+def test_d_push_now_cooldown_window_429(monkeypatch) -> None:
     """软护栏：同模板 3 秒内重复推送 → 先回 needs_confirm（预检不占 marker），
     确认后撞 429 PUSH_COOLDOWN；满 3 秒放行并新建批次（2026-11-20 防抖改 3 秒）。"""
     store, app, sa, sub, sched, ntf, tpl_id = _d_setup()
     try:
+        monkeypatch.setenv("IMT_DELIVERY_THREADS", "1")
+        send = ntf.send_text
+
+        def advance_and_send(*args, **kwargs):
+            CLOCK["now"] += timedelta(seconds=1)
+            return send(*args, **kwargs)
+
+        monkeypatch.setattr(ntf, "send_text", advance_and_send)
         CLOCK["now"] = datetime(2026, 11, 12, 10, 0, 0)
         r1 = sub.post(f"/api/admin/templates/{tpl_id}/push-now")
         assert r1.status_code == 200, r1.text
