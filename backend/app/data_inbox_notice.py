@@ -13,12 +13,12 @@ from PIL import Image
 
 from .config import format_dt
 from .data_inbox import MAX_UPLOAD_BYTES, checked_path, source_path
-from .scheduler import batch_period_key
+from .notice_media import LIMITS, validate_asset
 from .state import BizError
 
 logger = logging.getLogger(__name__)
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_NOTICE_IMAGES = 32
+MAX_MEDIA_BYTES = 10 * 1024 * 1024
+MAX_NOTICE_ITEMS = 32
 MAX_MANIFEST_BYTES = 128 * 1024
 DEBOUNCE_SECONDS = 60
 NOTICE_LOOKUP = "file_name LIKE 'notice-%'"
@@ -30,21 +30,15 @@ def _bad_upload(reason):
     return BizError(400, "INVALID_DATA_INBOX_NOTICE", reason)
 
 
-def _image_extension(raw):
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        extension, expected = ".png", "PNG"
-    elif raw.startswith(b"\xff\xd8\xff"):
-        extension, expected = ".jpg", "JPEG"
-    elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
-        extension, expected = ".webp", "WEBP"
-    else:
+def _verify_image(raw, extension):
+    expected = {"png": "PNG", "jpg": "JPEG", "webp": "WEBP"}.get(extension)
+    if not expected:
         raise _bad_upload("图片内容须为 PNG、JPEG 或 WEBP")
     try:
         with Image.open(BytesIO(raw), formats=(expected,)) as image:
             image.verify()
     except (OSError, EOFError, SyntaxError, ValueError, struct.error, Image.DecompressionBombError) as exc:
         raise _bad_upload("无法读取上传图片，请检查文件是否损坏") from exc
-    return extension
 
 
 def parse_notice(manifest, files):
@@ -54,43 +48,54 @@ def parse_notice(manifest, files):
         data = json.loads(manifest)
     except (ValueError, RecursionError) as exc:
         raise _bad_upload("manifest 不是有效的 JSON") from exc
-    items = data.get("images") if isinstance(data, dict) else None
-    if not isinstance(items, list) or not 1 <= len(items) <= MAX_NOTICE_IMAGES:
-        raise _bad_upload(f"manifest.images 须包含 1–{MAX_NOTICE_IMAGES} 组图文")
+    if not isinstance(data, dict) or ("images" in data and "items" in data):
+        raise _bad_upload("manifest 须只提供 items 或 images 中的一组")
+    items = data.get("items", data.get("images"))
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_NOTICE_ITEMS:
+        raise _bad_upload(f"manifest.items 须包含 1–{MAX_NOTICE_ITEMS} 项媒体")
     if len(files) != len(items):
-        raise _bad_upload("上传文件与 manifest 图片数量不一致")
-    seen, images, payloads = set(), [], []
+        raise _bad_upload("上传文件与 manifest 媒体数量不一致")
+    seen, media, payloads = set(), [], []
     total = len(manifest.encode("utf-8"))
     for index, item in enumerate(items, 1):
         if not isinstance(item, dict):
             raise _bad_upload("图文条目格式错误")
-        field, name, caption = (item.get(key) for key in ("file_field", "name", "caption"))
+        field, name = (item.get(key) for key in ("file_field", "name"))
+        kind, caption = item.get("kind", "image"), item.get("caption", "")
+        if not isinstance(kind, str) or kind not in LIMITS:
+            raise _bad_upload("kind 须为 image、file 或 video")
         if (not isinstance(field, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", field)
                 or field in seen or field not in files):
             raise _bad_upload("file_field 须唯一且与上传字段一一对应")
         seen.add(field)
         if (not isinstance(name, str) or not name.strip() or len(name) > 128
-                or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in name)):
+                or any(c in "/\\:" or ord(c) < 32 or ord(c) == 127 or 0xd800 <= ord(c) <= 0xdfff for c in name)):
             raise _bad_upload("图文名称须为 1–128 字的单行文本")
-        if (not isinstance(caption, str) or not caption.strip() or len(caption) > 4000
+        if (not isinstance(caption, str) or len(caption) > 4000
                 or any((ord(c) < 32 and c not in "\r\n\t") or 0xd800 <= ord(c) <= 0xdfff for c in caption)):
-            raise _bad_upload("导语须为 1–4000 字的纯文本")
+            raise _bad_upload("导语须为不超过 4000 字的纯文本")
         filename, stream = files[field]
         if (not filename or len(filename) > 255 or filename in (".", "..")
                 or any(c in "/\\:" or ord(c) < 32 for c in filename)):
             raise _bad_upload("上传文件名不得包含路径")
-        raw = stream.read(MAX_IMAGE_BYTES + 1)
-        if len(raw) > MAX_IMAGE_BYTES:
-            raise BizError(413, "DATA_INBOX_IMAGE_TOO_LARGE", "单张图片不得超过 10 MB")
+        raw = stream.read(MAX_MEDIA_BYTES + 1)
         total += len(raw)
         if total > MAX_UPLOAD_BYTES:
             raise BizError(413, "DATA_INBOX_FILE_TOO_LARGE", "图文总包不得超过 20 MB")
-        relative = f"{index}{_image_extension(raw)}"
-        images.append({"name": name, "caption": caption, "file": relative,
-                       "sha256": hashlib.sha256(raw).hexdigest()})
+        _, extension, mime = validate_asset(kind, filename, BytesIO(raw), len(raw), max_bytes=MAX_MEDIA_BYTES)
+        if kind == "image":
+            _verify_image(raw, extension)
+        relative = f"{index}.{extension}"
+        media.append({"name": name, "caption": caption, "file": relative,
+                      "sha256": hashlib.sha256(raw).hexdigest(), "kind": kind, "mime": mime, "size": len(raw)})
         payloads.append(raw)
-    metadata = json.dumps(images, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return metadata, payloads, hashlib.sha256(metadata).hexdigest(), images
+    metadata = json.dumps(media, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(metadata).hexdigest()
+    legacy_digest = digest
+    if all(item["kind"] == "image" for item in media):
+        legacy = [{key: item[key] for key in ("name", "caption", "file", "sha256")} for item in media]
+        legacy_digest = hashlib.sha256(json.dumps(legacy, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    return metadata, payloads, digest, legacy_digest, media
 
 
 def _package_dir(state, key, file_name):
@@ -103,7 +108,7 @@ def _clear_package(state, key, file_name):
     folder = _package_dir(state, key, file_name)
     try:
         for path in folder.iterdir():
-            if path.name == "manifest.json" or re.fullmatch(r"[0-9]+\.(?:png|jpg|webp)", path.name):
+            if path.name == "manifest.json" or re.fullmatch(r"[0-9]+\.[a-z0-9]+", path.name):
                 checked_path(folder, path.name).unlink(missing_ok=True)
         folder.rmdir()
     except FileNotFoundError:
@@ -133,13 +138,14 @@ def _receipt(state, key, file_name, *, duplicate):
 def _fully_delivered(state, job):
     return state.conn.execute(
         "SELECT COUNT(DISTINCT i.id) n FROM task_instance i JOIN reminder_log r ON r.instance_id=i.id "
-        "WHERE i.template_id=? AND i.period_key=? AND r.kind='inbox_image_end' AND r.result='sent'",
+        "WHERE i.template_id=? AND i.period_key=? "
+        "AND r.kind IN ('inbox_image_end','inbox_media_end','inbox_link_end') AND r.result='sent'",
         (job["template_id"], job["batch_key"]),
     ).fetchone()["n"]
 
 
 def enqueue_notice(scheduler, key, owner_id, manifest, files):
-    metadata, payloads, digest, images = parse_notice(manifest, files)
+    metadata, payloads, digest, legacy_digest, media = parse_notice(manifest, files)
     state, now = scheduler.state, scheduler.now()
     now_s = format_dt(now)
     file_name = f"notice-{uuid.uuid4().hex}.json"
@@ -150,10 +156,10 @@ def enqueue_notice(scheduler, key, owner_id, manifest, files):
             state.require_data_inbox_notice_owner(key, state._active_inbox_token_admin(owner_id))
             duplicate = state.conn.execute(
                 "SELECT j.file_name FROM data_inbox_log j JOIN task_template t ON t.template_id=j.template_id "
-                "WHERE t.owner_id=? AND BINARY j.source_key=BINARY ? AND j.sha256=? "
+                "WHERE t.owner_id=? AND BINARY j.source_key=BINARY ? AND j.sha256 IN (?,?) "
                 "AND j.file_name LIKE 'notice-%' AND (j.planned_at >= ? OR j.status IN ('queued','sending')) "
                 "ORDER BY j.planned_at DESC, j.template_id DESC LIMIT 1 FOR UPDATE",
-                (owner_id, key, digest, format_dt(now - timedelta(seconds=DEBOUNCE_SECONDS))),
+                (owner_id, key, digest, legacy_digest, format_dt(now - timedelta(seconds=DEBOUNCE_SECONDS))),
             ).fetchone()
             if duplicate:
                 return _receipt(state, key, duplicate["file_name"], duplicate=True)
@@ -168,7 +174,7 @@ def enqueue_notice(scheduler, key, owner_id, manifest, files):
                 if (tpl["spec_json"].get("variable_notice") is not None or not tpl["role_ids"]):
                     continue
                 platform = scheduler._template_platform(tpl)
-                if platform in allowed and scheduler.supports_inbox_images(platform):
+                if platform in allowed and scheduler.supports_inbox_notice(platform):
                     templates.append((tpl, platform))
             if not templates:
                 raise BizError(409, "DATA_INBOX_NO_NOTICE_TEMPLATE", "没有已启用且投递通道可用的角色通知模板")
@@ -196,8 +202,8 @@ def enqueue_notice(scheduler, key, owner_id, manifest, files):
             if queued:
                 folder = _package_dir(state, key, file_name)
                 folder.mkdir(parents=True, exist_ok=False)
-                for image, data in zip(images, payloads):
-                    checked_path(folder, image["file"]).write_bytes(data)
+                for item, data in zip(media, payloads):
+                    checked_path(folder, item["file"]).write_bytes(data)
                 checked_path(folder, "manifest.json").write_bytes(metadata)
             receipt = _receipt(state, key, file_name, duplicate=False)
             state.conn.commit()
@@ -258,8 +264,13 @@ def dispatch_notice(scheduler):
             items = json.loads(data)
             for item in items:
                 path = checked_path(folder, item["file"])
-                if hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
-                    raise OSError("图片与接入记录不一致")
+                with path.open("rb") as stream:
+                    raw = stream.read(MAX_MEDIA_BYTES + 1)
+                if len(raw) > MAX_MEDIA_BYTES or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+                    raise OSError("附件与接入记录不一致")
+                if "kind" not in item:  # 升级前已排队的图片
+                    _, _, mime = validate_asset("image", path.name, BytesIO(raw), len(raw))
+                    item.update(kind="image", size=len(raw), mime=mime)
                 item["path"] = str(path)
             delivered = scheduler.deliver_inbox_notice(job, items, now)
     except Exception:

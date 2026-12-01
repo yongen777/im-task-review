@@ -293,7 +293,7 @@ export function DataInboxFields({ value, onChange, record, loading, loadFailed, 
         </label></>}
       </div>
       {dynamic ? <p className="text-slate-600">
-        上传图文清单后，按顺序向所选角色发送导语和图片。仅需上传触发时，可取消上方的固定推送内容。
+        上传清单后，按顺序向所选角色发送导语和附件，支持图片、文件和视频。仅需上传触发时，可取消上方的固定推送内容。
       </p> : <><div className="space-y-1 text-slate-500 leading-relaxed">
         <p id={`${helpId}-max-age`}>
           <span className="font-medium text-slate-600">文件有效时长</span>

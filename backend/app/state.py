@@ -5948,6 +5948,7 @@ class StateStore:
     _FIRST_SENT_KINDS = frozenset({
         "remind", "manual_push", "notice", "notice_img", "notice_img_link",
         "notice_file", "notice_file_link", "notice_video", "notice_vid_link", "portal",
+        "inbox_media_end", "inbox_link_end",
     })
 
     def _mark_first_sent_unlocked(self, instance_id, sent_at: Optional[str]) -> None:

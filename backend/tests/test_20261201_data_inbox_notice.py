@@ -10,7 +10,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.api.data_inbox import create_data_inbox_router
-from app.data_inbox_notice import MAX_IMAGE_BYTES, dispatch_notice
+from app.data_inbox_notice import MAX_MEDIA_BYTES, dispatch_notice
+from app.notice_media import LIMITS, cleanup_inbox_assets
 from app.scheduler import SendResult
 from test_20261117_manual_mark_submitted import PHONE, ctx
 from test_20261127_data_inbox_personal_token import issue
@@ -32,7 +33,7 @@ class RecordingNotice:
         self.events = {}
         self.prepared = []
         self.lock = Lock()
-        self.fail_image_for = None
+        self.media_failure = None
 
     def send_text(self, receive_id, text, idem_key, receive_type):
         with self.lock:
@@ -45,11 +46,10 @@ class RecordingNotice:
         return {"name": asset["file_name"]}
 
     def send_prepared_notice(self, receive_id, kind, asset, idem_key, receive_type):
-        assert kind == "image"
         with self.lock:
-            self.events.setdefault(receive_id, []).append(("image", asset["name"], idem_key, receive_type))
-        if receive_id == self.fail_image_for:
-            return SendResult(False, "failed", error="test_failure")
+            self.events.setdefault(receive_id, []).append((kind, asset["name"], idem_key, receive_type))
+        if self.media_failure and kind == self.media_failure[0]:
+            return self.media_failure[1]
         return SendResult(True, "sent")
 
 
@@ -76,13 +76,13 @@ def template(admin, roles, key=SOURCE, *, name="图文示例", enabled=True):
     return response
 
 
-def push(client, token, *, key=SOURCE, images=None, groups=None):
+def push(client, token, *, key=SOURCE, images=None, groups=None, collection="images"):
     images = images or [("chart.png", image_data("PNG")), ("chart.jpg", image_data("JPEG"))]
     if groups is None:
         groups = [{"name": f"图表{index}", "caption": f"导语{index}", "file_field": f"part{index}"}
                   for index in range(len(images))]
     return client.post(f"/api/data-inbox/{key}/push-notice", headers={"Authorization": f"Bearer {token}"},
-                       data={"manifest": json.dumps({"images": groups}, ensure_ascii=False)},
+                       data={"manifest": json.dumps({collection: groups}, ensure_ascii=False)},
                        files=[(f"part{index}", image) for index, image in enumerate(images)])
 
 
@@ -138,7 +138,7 @@ def test_notice_personal_token_order_debounce_and_log(ctx, notice_client):
         assert len(instances) == job["row_count"]
         assert all(inst["status"] == "sent" and inst["first_sent_at"] and not inst["receipt_mode"] for inst in instances)
         assert {inst["phone"] for inst in instances}.issubset({PHONE, SECOND})
-    logs = state.conn.execute("SELECT * FROM reminder_log WHERE kind IN ('notice','notice_img','inbox_image_end')").fetchall()
+    logs = state.conn.execute("SELECT * FROM reminder_log WHERE kind IN ('notice','notice_img','inbox_media_end')").fetchall()
     assert len(logs) == 8 and all(log["result"] == "sent" and log["sent_at"] for log in logs)
     latest = owner.get(f"/api/admin/templates/{template_id}").json()["data_inbox_latest"]
     assert latest["status"] == "success"
@@ -167,8 +167,8 @@ def test_source_tokens_owner_isolation_and_disabled_template(ctx, notice_client)
     ([("bad.png", b"not an image")], 400),
     ([("bad.png", b"\x89PNG\r\n\x1a\n")], 400),
     ([("../wrong.png", image_data("PNG"))], 400),
-    ([("huge.png", b"z" * (MAX_IMAGE_BYTES + 1))], 413),
-    ([("huge.png", b"z" * MAX_IMAGE_BYTES)] * 2, 413),
+    ([("huge.png", b"z" * (LIMITS["image"] + 1))], 413),
+    ([("huge.png", b"z" * MAX_MEDIA_BYTES)] * 2, 413),
 ])
 def test_rejects_invalid_images_paths_and_limits(ctx, notice_client, files, expected):
     state, scheduler, _, _, owner, _, existing, _ = ctx
@@ -186,7 +186,7 @@ def test_failed_image_stops_later_parts_without_replaying(ctx, notice_client):
     client, recorder, _ = notice_client
     assert template(owner, existing["role_ids"]).status_code == 200
     token = issue(owner)
-    recorder.fail_image_for = "test_recipient"
+    recorder.media_failure = ("image", SendResult(False, "pending", retryable=True, error="test_unconfirmed"))
     accepted = push(client, token, images=[("demo.webp", image_data("WEBP")), ("demo.png", image_data("PNG"))])
     assert accepted.status_code == 202
     for _ in range(3):
@@ -194,6 +194,70 @@ def test_failed_image_stops_later_parts_without_replaying(ctx, notice_client):
     assert [event[:2] for event in recorder.events["test_recipient"]] == [("text", "导语0"), ("image", "图表0.webp")]
     replay = push(client, token, images=[("demo.webp", image_data("WEBP")), ("demo.png", image_data("PNG"))])
     assert replay.status_code == 200 and replay.json()["failed"] == 1 and replay.json()["duplicate"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_mixed_notice_delivers_caption_image_and_file(ctx, notice_client, fallback):
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    client, recorder, root = notice_client
+    assert template(owner, existing["role_ids"]).status_code == 200
+    if fallback:
+        recorder.media_failure = ("file", SendResult(False, "failed", error="NATIVE_FILE_REJECTED" * 20))
+    token = issue(owner)
+    attachment = b"%PDF-1.4\n"
+    media = [("table.png", image_data("PNG")), ("attachment.pdf", attachment)]
+    groups = [{"name": "表格", "caption": "本次导语", "file_field": "part0"},
+              {"name": "附件", "kind": "file", "file_field": "part1"}]
+    bad = push(client, token, images=[media[0], ("attachment.pdf", b"not PDF")], groups=groups, collection="items")
+    assert bad.status_code == 400 and bad.json()["code"] == "FILE_TYPE_REJECTED"
+    accepted = push(client, token, images=media, groups=groups, collection="items")
+    assert accepted.status_code == 202 and accepted.json()["queued"] == 1
+    for _ in range(3):
+        dispatch_notice(scheduler)
+    events = recorder.events["test_recipient"]
+    assert [event[:2] for event in events[:3]] == [
+        ("text", "本次导语"), ("image", "表格.png"), ("file", "附件.pdf"),
+    ]
+    if fallback:
+        assert len(events) == 4
+        assert events[3][0] == "text" and "点击下载" in events[3][1]
+        link = events[3][1].splitlines()[-1]
+        response = owner.get(link)
+        assert response.status_code == 200 and response.content == attachment
+        assert response.headers["content-type"] == "application/pdf"
+        assert response.headers["content-disposition"].startswith("attachment")
+        assert state.conn.execute("SELECT COUNT(*) n FROM notice_asset WHERE kind='file'").fetchone()["n"] == 1
+        state.conn.execute("UPDATE notice_asset SET created_at='2000-01-01 00:00:00' WHERE kind='file'")
+        assert cleanup_inbox_assets(state) == 0
+        state.conn.execute("UPDATE h5_token SET expires_at='2000-01-01 00:00:00' WHERE purpose='notice_asset'")
+        assert cleanup_inbox_assets(state) == 1
+        assert not list((state.data_dir / "notice_assets").iterdir())
+        error = state.conn.execute("SELECT error FROM reminder_log WHERE kind='inbox_media_end'").fetchone()["error"]
+        assert error.startswith("MEDIA_LINK_FALLBACK:") and len(error) == 255
+    else:
+        assert len(events) == 3
+    assert len({event[2] for event in events}) == len(events)
+    assert not list(root.rglob("*.pdf"))
+    replay = push(client, token, images=media, groups=groups, collection="items")
+    assert replay.status_code == 200 and replay.json()["delivered"] == 1 and replay.json()["duplicate"]
+
+
+def test_video_reuses_native_validation_and_order(ctx, notice_client):
+    _, scheduler, _, _, owner, _, existing, _ = ctx
+    client, recorder, _ = notice_client
+    assert template(owner, existing["role_ids"]).status_code == 200
+    token = issue(owner)
+    ftyp = b"\x00\x00\x00\x10ftypmp42\x00\x00\x00\x00"
+    boxes = b"\x00\x00\x00\x09moovx\x00\x00\x00\x09mdatx"
+    group = [{"name": "演示", "caption": "视频说明", "kind": "video", "file_field": "part0"}]
+    bad = push(client, token, images=[("demo.mp4", ftyp)], groups=group, collection="items")
+    assert bad.status_code == 400 and bad.json()["code"] == "FILE_TYPE_REJECTED"
+    response = push(client, token, images=[("demo.mp4", ftyp + boxes)], groups=group, collection="items")
+    assert response.status_code == 202
+    assert dispatch_notice(scheduler)
+    assert [event[:2] for event in recorder.events["test_recipient"]] == [
+        ("text", "视频说明"), ("video", "演示.mp4"),
+    ]
 
 
 def test_rebinding_source_never_reuses_previous_owners_log(ctx, notice_client):

@@ -16,7 +16,6 @@ import {
   Calendar,
   Search,
   ListFilter,
-  Download,
 } from 'lucide-react';
 import {
   getInstanceStatusMeta,
@@ -166,7 +165,6 @@ export const InstancesView: React.FC = () => {
   const [items, setItems] = useState<TaskInstanceItem[]>([]);
   const [localStats, setLocalStats] = useState<InstanceStats | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
-  const [exporting, setExporting] = useState(false);
   const requestId = useRef(0);
   const [detailId, setDetailId] = useState<number | null>(null);
   const roleLabel = useInstanceRoleLabel();
@@ -266,29 +264,6 @@ export const InstancesView: React.FC = () => {
     setTplPickerOpen(false);
     toast.info('已重置所有筛选条件（日期已恢复为今天）。', '筛选已重置');
   };
-
-  async function exportCsv() {
-    setExporting(true);
-    try {
-      const response = await fetch(`/api/admin/instances/export?${filterQueryText}`, { credentials: 'same-origin', cache: 'no-store' });
-      if (!response.ok) {
-        const error = await response.json().catch(() => null);
-        throw new Error(error?.error?.message || `导出失败（HTTP ${response.status}）`);
-      }
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = '任务实例.csv';
-      document.body.append(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err) {
-      toast.error(err instanceof Error ? plainError(err.message) : '导出任务实例失败');
-    } finally {
-      setExporting(false);
-    }
-  }
 
   const [pendingRefresh, setPendingRefresh] = useState(0);
   const handlePendingChanged = useCallback(() => {
@@ -534,15 +509,6 @@ export const InstancesView: React.FC = () => {
             className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-800 outline-none focus:bg-white focus:border-blue-500 w-44"
           />
 
-          <button
-            type="button"
-            onClick={exportCsv}
-            disabled={needsTemplate || exporting || loading || !total || phoneFilter.trim() !== searchQuery}
-            className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium rounded-xl inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>{exporting ? '正在导出…' : '导出 CSV'}</span>
-          </button>
           <button
             type="button"
             onClick={handleResetFilters}

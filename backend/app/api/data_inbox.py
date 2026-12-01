@@ -9,7 +9,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from ..data_inbox import MAX_UPLOAD_BYTES, authorize_upload, check_size, publish_upload, source_key as validate_key
-from ..data_inbox_notice import MAX_MANIFEST_BYTES, MAX_NOTICE_IMAGES, enqueue_notice
+from ..data_inbox_notice import MAX_MANIFEST_BYTES, MAX_NOTICE_ITEMS, enqueue_notice
 from ..state import BizError
 from ..variable_notice import VariableTableError
 
@@ -90,7 +90,7 @@ def create_data_inbox_router(state):
             scheduler = getattr(request.app.state, "scheduler", None)
             if scheduler is None:
                 raise BizError(503, "PUSH_UNAVAILABLE", "调度器未就绪，请稍后重试")
-            async with multipart(request, limit=MAX_UPLOAD_BYTES, max_files=MAX_NOTICE_IMAGES, max_fields=1) as form:
+            async with multipart(request, limit=MAX_UPLOAD_BYTES, max_files=MAX_NOTICE_ITEMS, max_fields=1) as form:
                 files = {}
                 for field, part in form.multi_items():
                     if field == "manifest" and isinstance(part, str):

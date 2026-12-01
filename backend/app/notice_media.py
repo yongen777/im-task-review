@@ -5,11 +5,17 @@ import re
 import secrets
 import unicodedata
 import zipfile
+from datetime import timedelta
 from pathlib import Path
 
 
 MIB = 1024 * 1024
 LIMITS = {"image": 9 * MIB, "file": 64 * MIB, "video": 100 * MIB}
+MEDIA_DELIVERY = {
+    "image": ("notice_img", "notice_img_link", "点击查看"),
+    "file": ("notice_file", "notice_file_link", "点击下载"),
+    "video": ("notice_video", "notice_vid_link", "点击播放"),
+}
 
 
 def receipt_key(text: str) -> str:
@@ -107,7 +113,7 @@ def _mime_for(kind: str, extension: str, source, size: int) -> tuple[str, str] |
 def asset_path(store, asset: dict) -> Path | None:
     root = (store.data_dir / "notice_assets").resolve()
     name = str(asset.get("storage_name") or "")
-    if not re.fullmatch(r"[0-9a-f]{32}\.[a-z0-9]+", name):
+    if not re.fullmatch(r"(?:inbox-)?[0-9a-f]{32}\.[a-z0-9]+", name):
         return None
     target = (root / name).resolve()
     return target if target.is_relative_to(root) and target.is_file() else None
@@ -120,13 +126,15 @@ def get_asset(store, asset_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def store_asset(store, owner: int, kind: str, filename: str, source, size: int) -> dict:
+def validate_asset(kind: str, filename: str, source, size: int, *, max_bytes: int | None = None):
     from .state import BizError
 
     if kind not in LIMITS:
         raise BizError(400, "INVALID_ASSET_KIND", "请选择图片、文件或视频")
-    if not 0 < size <= LIMITS[kind]:
-        raise BizError(400, "FILE_SIZE_REJECTED", f"附件必须非空且不超过 {LIMITS[kind] // MIB} MB")
+    limit = LIMITS[kind] if max_bytes is None else min(LIMITS[kind], max_bytes)
+    if not 0 < size <= limit:
+        raise BizError(413 if max_bytes is not None and size > limit else 400, "FILE_SIZE_REJECTED",
+                       f"附件必须非空且不超过 {limit // MIB} MB")
     filename = re.sub(r"[\x00-\x1f\x7f]", "", filename.replace("\\", "/").rsplit("/", 1)[-1]).strip()
     suffix = Path(filename).suffix.lower().lstrip(".")
     content = _mime_for(kind, suffix, source, size)
@@ -135,8 +143,15 @@ def store_asset(store, owner: int, kind: str, filename: str, source, size: int) 
     extension, mime = content
     if len(filename) > 240:
         filename = f"{Path(filename).stem[:220]}.{suffix}"
+    return filename, extension, mime
+
+
+def store_asset(store, owner: int, kind: str, filename: str, source, size: int, *, inbox=False) -> dict:
+    from .state import BizError
+
+    filename, extension, mime = validate_asset(kind, filename, source, size)
     asset_id = secrets.token_hex(16)
-    stored = f"{asset_id}.{extension}"
+    stored = f"{'inbox-' if inbox else ''}{asset_id}.{extension}"
     root = store.data_dir / "notice_assets"
     root.mkdir(parents=True, exist_ok=True)
     target = root / stored
@@ -159,3 +174,21 @@ def store_asset(store, owner: int, kind: str, filename: str, source, size: int) 
         target.unlink(missing_ok=True)
         raise
     return {"asset_id": asset_id, "kind": kind, "file_name": filename, "file_mime": mime, "file_size": size}
+
+
+def cleanup_inbox_assets(store):
+    from .config import format_dt, parse_dt
+    from .state import H5_TOKEN_TTL_BY_PURPOSE
+
+    now = store.now_str()
+    cutoff = format_dt(parse_dt(now) - timedelta(hours=H5_TOKEN_TTL_BY_PURPOSE["notice_asset"] + 1))
+    rows = store.conn.execute(
+        "SELECT a.* FROM notice_asset a WHERE a.storage_name LIKE 'inbox-%' AND a.created_at < ? "
+        "AND NOT EXISTS (SELECT 1 FROM h5_token h WHERE h.purpose='notice_asset' AND h.period_key=a.asset_id "
+        "AND h.consumed=0 AND h.expires_at > ?)", (cutoff, now),
+    ).fetchall()
+    for asset in rows:
+        if path := asset_path(store, asset):
+            path.unlink(missing_ok=True)
+        store.conn.execute("DELETE FROM notice_asset WHERE asset_id=?", (asset["asset_id"],))
+    return len(rows)

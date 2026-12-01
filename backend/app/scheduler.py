@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
 
 from .channels.zdxlz import SendResult
 from .config import SHANGHAI_TZ, NowFn, canonical_part, default_now, format_dt, parse_dt
+from .notice_media import MEDIA_DELIVERY, cleanup_inbox_assets
 from .state import (  # calc_resubmit_deadline 在此处 re-export：旧用例与文档都从 scheduler 导入
     NO_DEADLINE_SENTINEL,
     StateStore,
@@ -78,6 +79,10 @@ async def run_upload_cleanup_loop(state: StateStore, stop_event: asyncio.Event) 
             logger.info("孤儿上传清理完成，移除 %d 条", removed)
         except Exception:
             logger.exception("孤儿上传清理失败")
+        try:
+            await asyncio.to_thread(cleanup_inbox_assets, state)
+        except Exception:
+            logger.exception("动态图文附件清理失败")
 
 
 def _to_date(value: DateLike) -> date:
@@ -760,6 +765,16 @@ class Scheduler:
         """附图直链文本的幂等键：由基础 idem 派生，发送侧与门控侧必须用同一份。"""
         return hashlib.sha1(f"{base_idem}|link".encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _can_fallback_notice_media(result):
+        return bool(result is not None and not result.ok and result.result == "failed"
+                    and not result.retryable and not result.need_activate
+                    and not (result.error or "").startswith("EXC:"))
+
+    @staticmethod
+    def _notice_media_link_text(name, action, url):
+        return f"{(name or '').strip() or '数据图片'}（{action}）：\n{url}"
+
     def _send_notice_media(
         self, *, external_id: str, send_native: Callable[[], SendResult], idem: str,
         template_id: str, instance_id: int, phone: str,
@@ -787,7 +802,7 @@ class Scheduler:
                 res = SendResult(ok=False, result="skipped", error="TASK_CLOSED")
             else:
                 res = send_native()
-                fallback = not res.ok and not getattr(res, "retryable", False)
+                fallback = self._can_fallback_notice_media(res)
         except Exception as exc:  # noqa: BLE001
             res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120])
         completed_at = format_dt(self.now())
@@ -823,8 +838,7 @@ class Scheduler:
                 res = SendResult(ok=False, result="failed", error="NOTICE_MEDIA_UNAVAILABLE")
             else:
                 self._delivery_bucket.acquire()
-                display = (image_name or "").strip() or "数据图片"
-                res = (notifier or self.notifier).send_text(external_id, f"{display}（{action}）：\n{url}",
+                res = (notifier or self.notifier).send_text(external_id, self._notice_media_link_text(image_name, action, url),
                                                            link_idem, receive_type=external_type)
         except Exception as exc:  # noqa: BLE001
             res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120])
@@ -920,9 +934,12 @@ class Scheduler:
                          completed_at: str, stats: Dict[str, int]) -> bool:
         """主线程串行记账。返回是否真的发出。"""
         ok = bool(send_res is not None and send_res.ok)
+        error = send_res.error if send_res else "CIRCUIT_OPEN"
+        if task.get("allow_media_fallback") and self._can_fallback_notice_media(send_res):
+            error = f"MEDIA_LINK_FALLBACK:{error or 'SEND_FAILED'}"
         outcome = {"attempted_at": completed_at, "sent_at": completed_at if ok else None,
                    "result": send_res.result if send_res else "failed",
-                   "error": send_res.error if send_res else "CIRCUIT_OPEN"}
+                   "error": error[:255] if error else None}
         if task.get("claim_id") is not None:
             with self.state.conn:
                 self.state.complete_claimed_reminder(task["claim_id"], **outcome)
@@ -948,6 +965,7 @@ class Scheduler:
         self, tasks: List[Dict[str, Any]], stats: Dict[str, int], *,
         http500_failures: Optional[List[Dict[str, Any]]] = None,
         retry_breaker: Optional[CircuitBreaker] = None,
+        outcomes: Optional[List[Optional[SendResult]]] = None,
     ) -> List[bool]:
         """2026-11-13 冲刺模块二：**受控并发投递引擎**（定时链与一键推送共用）。
 
@@ -1002,8 +1020,11 @@ class Scheduler:
                     breaker.record_success()
                 elif res is None and breaker.is_open():
                     breaker.record_failure()  # 熔断开启后的剩余任务按失败记账（保持节奏统计）
-                elif res is not None and not res.ok and res.result != "skipped":
+                elif (res is not None and not res.ok and res.result != "skipped"
+                      and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))):
                     breaker.record_failure()
+                if outcomes is not None:
+                    outcomes.append(res)
                 results.append((task, res, completed_at))
 
         # 2026-11-16 方案B：MySQL 下逐条「INSERT+commit」每条 ~6ms fsync（SQLite 同进程写
@@ -1547,16 +1568,20 @@ class Scheduler:
         return f"{self.public_base_url}/h5/notice-media?token={token}"
 
     @staticmethod
+    def _prepare_notice_native(prepare, source, asset):
+        try:
+            return prepare(source, asset)
+        except Exception as exc:  # noqa: BLE001
+            return SendResult(False, "failed", retryable=False, error=f"UPLOAD_FAILED:{exc}"[:255])
+
+    @staticmethod
     def _native_notice_sender(notifier, source, asset, external_id, external_type, idem, prepared, channel):
         kind = asset["kind"]
         prepare = getattr(notifier, "prepare_notice_attachment", None)
         if callable(prepare):
             def send_prepared():
                 if channel not in prepared:
-                    try:
-                        prepared[channel] = prepare(source, asset)
-                    except Exception as exc:  # noqa: BLE001
-                        prepared[channel] = SendResult(False, "failed", retryable=False, error=f"UPLOAD_FAILED:{exc}")
+                    prepared[channel] = Scheduler._prepare_notice_native(prepare, source, asset)
                 fields = prepared[channel]
                 if isinstance(fields, SendResult):
                     return fields
@@ -1603,12 +1628,7 @@ class Scheduler:
                 link_url = self._publish_image_link(source, asset["file_name"]) or ""
             return link_url
 
-        media_kind = "notice_img" if kind == "image" else f"notice_{kind}"
-        link_kind, action = {
-            "image": ("notice_img_link", "点击查看"),
-            "file": ("notice_file_link", "点击下载"),
-            "video": ("notice_vid_link", "点击播放"),
-        }[kind]
+        media_kind, link_kind, action = MEDIA_DELIVERY[kind]
         plan = f"{'once' if once else planned_str}|{key}"
         for target, (inst, external_id, external_type, notifier) in list(targets.items()):
             instance_id, channel = target
@@ -1714,10 +1734,9 @@ class Scheduler:
                 targets.pop(target)
         return delivered
 
-    def supports_inbox_images(self, platform):
+    def supports_inbox_notice(self, platform):
         notifier = (self.notifiers or {self.state.platform: self.notifier}).get(platform)
-        return any(callable(getattr(notifier, method, None))
-                   for method in ("prepare_notice_attachment", "send_notice_attachment", "send_image"))
+        return callable(getattr(notifier, "send_text", None))
 
     def _inbox_recipient_eligible(self, job, instance_id, platform, external_id, external_type):
         tpl = self.state.get_template(job["template_id"])
@@ -1734,7 +1753,9 @@ class Scheduler:
                     == (external_id, external_type))
 
     def deliver_inbox_notice(self, job, items, now):
-        """按导语、图片顺序分阶段投递，每阶段复用现有并发引擎与发前占位。"""
+        """逐项投递导语和附件，每阶段复用并发引擎与发前占位。"""
+        from .notice_media import store_asset
+
         tpl = self.state.get_template(job["template_id"])
         if (not tpl or not tpl["enabled"] or not tpl["role_ids"]
                 or (tpl["spec_json"] or {}).get("data_source_key") != job["source_key"]
@@ -1743,7 +1764,7 @@ class Scheduler:
         platform = self._template_platform(tpl)
         if (not self.state._template_owner_enabled(tpl["owner_id"])
                 or platform not in self.state._owner_allowed_platforms(tpl["owner_id"])
-                or not self.supports_inbox_images(platform)):
+                or not self.supports_inbox_notice(platform)):
             return 0
         notifier = (self.notifiers or {self.state.platform: self.notifier})[platform]
         recipients = []
@@ -1754,28 +1775,20 @@ class Scheduler:
 
         now_s = format_dt(now)
         stats = {"sent": 0, "failed": 0, "skipped": 0, "missed": 0}
-        phases = []
-        for sequence, item in enumerate(items, 1):
-            source = item["path"]
-            asset = {"kind": "image", "file_name": item["name"] + Path(source).suffix}
-            prepare = getattr(notifier, "prepare_notice_attachment", None)
-            prepared = {platform: prepare(source, asset)} if recipients and callable(prepare) else {}
-            if isinstance(prepared.get(platform), SendResult):
-                return 0
-            phases.extend(((sequence, "notice", item["caption"], None),
-                           (sequence, "inbox_image_end" if sequence == len(items) else "notice_img", "",
-                            (source, asset, prepared))))
-        for sequence, kind, caption, media in phases:
+        def send_phase(targets_in, sequence, kind, message_for, *, media=None, falling_back=False):
             tasks, targets = [], []
-            for offset in range(0, len(recipients), 400):
+            for offset in range(0, len(targets_in), 400):
                 with self.state.lock, self.state.conn:
-                    for inst, external_id, external_type in recipients[offset:offset + 400]:
+                    for inst, external_id, external_type in targets_in[offset:offset + 400]:
                         idem = self._idem_for(make_idem_key(tpl["template_id"], inst["phone"],
                                                            job["batch_key"], kind, sequence, job["planned_at"]), platform)
+                        if falling_back:
+                            idem = self._link_idem(idem)
                         task = self._prepare_delivery(
                             template_id=tpl["template_id"], instance_id=inst["id"], phone=inst["phone"],
                             external_id=external_id, kind=kind, planned_str=job["planned_at"][:19],
-                            delay_sec=0, idem_key=idem, msg_text_fn=lambda: caption, cur_dt=now, now_s=now_s,
+                            delay_sec=0, idem_key=idem, msg_text_fn=functools.partial(message_for, inst),
+                            cur_dt=now, now_s=now_s,
                             stats=stats, claim=True, once=True,
                         )
                         if not task:
@@ -1790,10 +1803,42 @@ class Scheduler:
                             native = self._native_notice_sender(notifier, source, asset, external_id,
                                                                 external_type, idem, prepared, platform)
                             task["send_fn"] = lambda _id, _text, _idem, send=native: (
-                                send() if send else SendResult(False, "failed", error="NATIVE_IMAGE_UNAVAILABLE"))
+                                send() if send else SendResult(False, "failed", error="NATIVE_MEDIA_UNAVAILABLE"))
+                            task["allow_media_fallback"] = bool(self.public_base_url)
                         tasks.append(task)
                         targets.append((inst, external_id, external_type))
-            recipients = [target for target, ok in zip(targets, self._deliver_batch_concurrent(tasks, stats)) if ok]
+            outcomes = []
+            successes = self._deliver_batch_concurrent(tasks, stats, outcomes=outcomes)
+            delivered = [target for target, ok in zip(targets, successes) if ok]
+            failed = [target for target, res in zip(targets, outcomes) if self._can_fallback_notice_media(res)]
+            return delivered, failed
+
+        for sequence, item in enumerate(items, 1):
+            if item["caption"].strip():
+                recipients, _ = send_phase(recipients, sequence, "notice", lambda _: item["caption"])
+            if not recipients:
+                break
+            source = item["path"]
+            suffix = Path(source).suffix
+            name = item["name"] if item["name"].lower().endswith(suffix) else item["name"] + suffix
+            asset = {"kind": item["kind"], "file_name": name, "mime": item["mime"], "size": item["size"]}
+            prepare = getattr(notifier, "prepare_notice_attachment", None)
+            prepared = {platform: self._prepare_notice_native(prepare, source, asset)} if callable(prepare) else {}
+            native_kind, link_kind, action = MEDIA_DELIVERY[item["kind"]]
+            if sequence == len(items):
+                native_kind, link_kind = "inbox_media_end", "inbox_link_end"
+            recipients, failed = send_phase(recipients, sequence, native_kind, lambda _: "",
+                                            media=(source, asset, prepared))
+            if failed and self.public_base_url:
+                with Path(source).open("rb") as stream:
+                    stored = store_asset(self.state, tpl["owner_id"], item["kind"], name, stream, item["size"],
+                                         inbox=True)
+                def link_for(inst):
+                    url = self._notice_asset_url(inst, stored["asset_id"])
+                    return self._notice_media_link_text(name, action, url)
+
+                fallback_delivered, _ = send_phase(failed, sequence, link_kind, link_for, falling_back=True)
+                recipients.extend(fallback_delivered)
             if not recipients:
                 break
         with self.state.lock, self.state.conn:
