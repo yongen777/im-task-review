@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Building2, ChevronDown, ChevronLeft, ChevronRight, Download, Pencil, RefreshCw, Search, Users, X } from 'lucide-react';
 import { plainError } from '../../lib/api';
+import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
 import { ImageViewer } from '../../lib/ImageViewer';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
@@ -225,6 +226,10 @@ type GrantedMember = {
   deliverable: boolean;
 };
 type Candidate = { phone: string; name: string; dept_path: string };
+async function fetchGrantCandidates(url: string): Promise<ListPage<Candidate>> {
+  const result = await portalAdminRequest(url) as Omit<ListPage<Candidate>, 'items'> & { members: Candidate[] };
+  return { ...result, items: result.members };
+}
 
 function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
   const toast = useToast();
@@ -233,8 +238,10 @@ function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [candidateQuery, setCandidateQuery] = useState('');
-  const [candidates, setCandidates] = useState<Candidate[] | null>(null);
-  const [candidateLoading, setCandidateLoading] = useState(false);
+  const [candidateRevision, setCandidateRevision] = useState(0);
+  const candidateParams = new URLSearchParams({ platform, q: candidateQuery.trim(), size: '20' });
+  const candidateResults = useLoadMore(`portal-grant-candidates?${candidateParams}`, fetchGrantCandidates, candidateRevision, 220);
+  const candidates = candidateResults.data?.items ?? [];
   const [editPhone, setEditPhone] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<GrantedMember | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -252,23 +259,6 @@ function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
     }
   };
   useEffect(() => { void load(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [platform, query]);
-
-  const loadCandidates = async (keyword: string) => {
-    setCandidateLoading(true);
-    try {
-      const result = await portalAdminRequest(
-        `portal-grant-candidates?platform=${encodeURIComponent(platform)}`
-        + (keyword ? `&q=${encodeURIComponent(keyword)}` : '')) as { members: Candidate[] };
-      setCandidates(result.members);
-    } catch (err) {
-      toast.error((err as Error).message);
-      setCandidates([]);
-    } finally {
-      setCandidateLoading(false);
-    }
-  };
-  useEffect(() => { const timer = window.setTimeout(() => void loadCandidates(candidateQuery.trim()), 220);
-    return () => window.clearTimeout(timer); }, [platform, candidateQuery]);
 
   const granted = new Set((members ?? []).map((row) => row.phone));
 
@@ -376,7 +366,7 @@ function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
               onChange={(e) => setCandidateQuery(e.target.value)} className={fieldClass + ' pl-8'} />
           </div>
           <ul className="mt-2 max-h-52 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-100">
-            {candidates === null || candidateLoading ? (
+            {candidateResults.loading && !candidates.length ? (
               <li role="status" className="px-3 py-6 text-center text-xs text-slate-500">正在搜索成员…</li>
             ) : !candidates.length ? (
               <li className="px-3 py-6 text-center text-xs text-slate-500">
@@ -399,6 +389,14 @@ function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
                 </button>
               </li>
             ))}
+            {candidateResults.data?.has_more && <li className="p-2">
+              <button type="button" className={secondaryButton} onClick={candidateResults.loadMore} disabled={candidateResults.loading}>
+                {candidateResults.loading ? '加载中…' : `加载更多（已显示 ${candidates.length} / 共 ${candidateResults.data.total} 人）`}
+              </button>
+            </li>}
+            {candidateResults.error && <li className="p-2 text-xs text-red-700" role="alert">
+              {candidateResults.error} <button type="button" className={secondaryButton} onClick={candidateResults.retry}>重试</button>
+            </li>}
           </ul>
           <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-500">
             <Pencil className="h-3.5 w-3.5" />搜索成员并点「修改范围」调整其可发布范围
@@ -409,7 +407,7 @@ function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
       {editPhone && (
         <PortalGrantDialog key={platform + editPhone} phone={editPhone} platform={platform}
           onClose={() => setEditPhone(null)}
-          onSaved={() => { void load(); void loadCandidates(candidateQuery.trim()); }} />
+          onSaved={() => { void load(); setCandidateRevision(n => n + 1); }} />
       )}
 
       {cancelTarget && (

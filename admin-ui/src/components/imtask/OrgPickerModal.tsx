@@ -51,6 +51,8 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
   const [crumbs, setCrumbs] = useState<Crumb[]>([]);
   const [depts, setDepts] = useState<OrgDept[]>([]);
   const [users, setUsers] = useState<OrgUser[]>([]);
+  const [userQuery, setUserQuery] = useState('');
+  const [visibleUsers, setVisibleUsers] = useState(50);
   const [loading, setLoading] = useState(false);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [selected, setSelected] = useState<Record<string, OrgUser>>({});
@@ -59,6 +61,10 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
   const [configured, setConfigured] = useState(true);
 
   const currentDeptId = crumbs.length ? crumbs[crumbs.length - 1].dept_id : '';
+  const keyword = userQuery.trim().toLowerCase();
+  const matchedUsers = users.filter(user => (user.name || '').toLowerCase().includes(keyword)
+    || (user.phone || '').includes(keyword));
+  useEffect(() => { setUserQuery(''); setVisibleUsers(50); }, [currentDeptId, open, platform]);
 
   const loadDepts = useCallback(
     async (parentId: string) => {
@@ -291,6 +297,9 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
           {/* 当前层直属成员 */}
           {currentDeptId && (
             <div>
+              <input type="search" aria-label="搜索部门成员" placeholder="搜索姓名或手机号" value={userQuery}
+                onChange={event => { setUserQuery(event.target.value); setVisibleUsers(50); }}
+                className="mb-2 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
               <div className="flex items-center justify-between mb-2">
                 <div className="text-[11px] font-bold text-slate-500 flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5" />
@@ -316,13 +325,13 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
                 <div className="flex items-center justify-center py-8 text-xs text-slate-400 gap-2">
                   <Loader2 className="w-4 h-4 animate-spin" /> 加载成员中…
                 </div>
-              ) : users.length === 0 ? (
+              ) : matchedUsers.length === 0 ? (
                 <div className="text-center py-8 text-xs text-slate-400">
-                  该部门暂无直属成员{depts.length > 0 ? '（可进入上方子部门继续选择）' : ''}
+                  {keyword ? '没有匹配的直属成员' : '该部门暂无直属成员'}
                 </div>
               ) : (
                 <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 overflow-hidden">
-                  {users.map((u) => (
+                  {matchedUsers.slice(0, visibleUsers).map((u) => (
                     <button
                       key={u.phone + u.external_id}
                       onClick={() => toggleUser(u)}
@@ -353,6 +362,10 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
                       )}
                     </button>
                   ))}
+                  {visibleUsers < matchedUsers.length && <button type="button" className="w-full py-2 text-xs font-semibold text-blue-700"
+                    onClick={() => setVisibleUsers(count => count + 50)}>
+                    加载更多（已显示 {visibleUsers} / 共 {matchedUsers.length} 人）
+                  </button>}
                 </div>
               )}
             </div>

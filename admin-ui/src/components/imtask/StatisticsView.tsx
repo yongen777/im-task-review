@@ -317,6 +317,7 @@ function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
   const searchInput = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [visibleTasks, setVisibleTasks] = useState(50);
   const [activeIndex, setActiveIndex] = useState(-1);
   const options = useMemo(() => {
     const names = tasks.map((item) => ({ id: item.template_id, name: item.name, searchName: item.name.trim().toLowerCase() }));
@@ -329,6 +330,7 @@ function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
   const matches = options.filter((item) => item.searchName.includes(keyword)
     || (item.hasDuplicateName && item.id.toLowerCase().includes(keyword)));
   const activeId = matches[activeIndex] ? `${listId}-${matches[activeIndex].id}` : undefined;
+  const shown = Math.max(visibleTasks, activeIndex + 1);
 
   useEffect(() => {
     if (open) searchInput.current?.focus();
@@ -353,6 +355,7 @@ function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
         className={fieldClass + ' flex min-w-0 items-center gap-2 text-left'} title={task.name}
         onClick={() => {
           setQuery('');
+          setVisibleTasks(50);
           setActiveIndex(-1);
           setOpen(!open);
         }}>
@@ -367,7 +370,7 @@ function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
           <input ref={searchInput} role="combobox" aria-label="搜索任务名称" aria-autocomplete="list"
             aria-expanded aria-controls={listId} aria-activedescendant={activeId}
             className={fieldClass + ' pl-8'} value={query} placeholder="输入任务名称搜索"
-            onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
+            onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); setVisibleTasks(50); }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return;
               if (event.key === 'Escape') {
@@ -385,7 +388,7 @@ function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
             }} />
         </div>
         <div id={listId} role="listbox" aria-labelledby={labelId} className="mt-1 max-h-64 overflow-y-auto">
-          {matches.map((item, index) => {
+          {matches.slice(0, shown).map((item, index) => {
             const selected = item.id === task.template_id;
             return <div key={item.id} id={`${listId}-${item.id}`} role="option" aria-selected={selected}
               onMouseDown={(event) => event.preventDefault()} onClick={() => pick(item.id)}
@@ -395,6 +398,8 @@ function StatisticsTaskPicker({ task, tasks, onChange, triggerRef }: {
             </div>;
           })}
         </div>
+        {shown < matches.length && <button type="button" className={secondaryButton + ' mt-1'}
+          onClick={() => setVisibleTasks(shown + 50)}>加载更多任务（{shown} / {matches.length}）</button>}
         {matches.length === 0 && <p role="status" className="px-3 py-2 text-slate-500">没有匹配的任务</p>}
       </div>}
       <span className="font-normal text-slate-500">{task.is_manual ? '立即推送' : <>执行周期 {execCycleText(task)}{task.remind_at && !task.is_adhoc ? ' · 执行时间 ' + task.remind_at : ''}</>}</span>

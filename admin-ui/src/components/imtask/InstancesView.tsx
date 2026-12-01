@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
 import {
   CheckCircle2,
   XCircle,
@@ -39,6 +40,8 @@ import {
 } from '../../lib/types';
 
 const PAGE_SIZE = 20;
+type TemplateOption = { template_id: string; name: string; kind: string };
+const fetchTemplateOptions = (url: string) => api.get<ListPage<TemplateOption>>(url);
 type PeriodMode = 'day' | 'week' | 'month';
 
 /* 2026-11-23 执行状态细分：全部类型下的三组（通用 / 通知提醒 / 上传任务） */
@@ -151,7 +154,9 @@ export const InstancesView: React.FC = () => {
   const [templateLabel, setTemplateLabel] = useState<string>('');
   const [tplPickerOpen, setTplPickerOpen] = useState<boolean>(false);
   const [tplKeyword, setTplKeyword] = useState<string>('');
-  const [templateOptions, setTemplateOptions] = useState<Array<{ id: string; name: string; kind: string }>>([]);
+  const templateParams = new URLSearchParams({ platform, names_only: '1', size: '40', q: tplKeyword.trim() });
+  if (isSuperAdmin && ownerFilter !== 'all') templateParams.set('owner_id', ownerFilter);
+  const templateOptions = useLoadMore(tplPickerOpen ? `/api/admin/templates?${templateParams}` : '', fetchTemplateOptions, 0, 180);
   const templateInput = useRef<HTMLInputElement>(null);
   const needsTemplate = periodMode !== 'day' && !templateFilter;
 
@@ -223,37 +228,8 @@ export const InstancesView: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [phoneFilter]);
 
-  /* 任务名称候选：进页面拉一次模板列表（含已停用的历史模板，才能查到旧实例） */
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const res = await api.get<{ ok: boolean; items: Array<{ id: number | string; name: string; kind: string }> }>(
-          '/api/admin/templates?size=200',
-        );
-        if (!alive) return;
-        const list = (res.items || []).map((t) => ({
-          id: String(t.id ?? ''),
-          name: String(t.name || ''),
-          kind: String(t.kind || ''),
-        }));
-        list.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
-        setTemplateOptions(list);
-      } catch {
-        /* 候选拉取失败不阻断主列表 */
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, []);
-
-  /* 名称下拉的内部搜索：按关键字即时过滤 */
-  const filteredTemplateOptions = useMemo(() => {
-    const kw = tplKeyword.trim().toLowerCase();
-    if (!kw) return templateOptions;
-    return templateOptions.filter((o) => o.name.toLowerCase().includes(kw));
-  }, [templateOptions, tplKeyword]);
+  useEffect(() => { setTemplateFilter(''); setTemplateLabel(''); setTplPickerOpen(false); }, [platform, ownerFilter]);
+  const filteredTemplateOptions = templateOptions.data?.items ?? [];
 
   const handlePickTemplate = (opt: { id: string; name: string } | null) => {
     const id = opt ? opt.id : '';
@@ -465,12 +441,12 @@ export const InstancesView: React.FC = () => {
                 </button>
                 {filteredTemplateOptions.map((o) => (
                   <button
-                    key={o.id}
+                    key={o.template_id}
                     type="button"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => handlePickTemplate(o)}
+                    onClick={() => handlePickTemplate({ id: o.template_id, name: o.name })}
                     className={`w-full text-left px-3 py-1.5 text-xs hover:bg-slate-50 cursor-pointer flex items-center justify-between gap-2 ${
-                      templateFilter === o.id ? 'text-blue-700 font-semibold' : 'text-slate-700'
+                      templateFilter === o.template_id ? 'text-blue-700 font-semibold' : 'text-slate-700'
                     }`}
                   >
                     <span className="truncate">{o.name}</span>
@@ -479,9 +455,14 @@ export const InstancesView: React.FC = () => {
                     </span>
                   </button>
                 ))}
-                {filteredTemplateOptions.length === 0 && (
-                  <div className="px-3 py-2 text-xs text-slate-400">没有匹配的任务名称</div>
+                {filteredTemplateOptions.length === 0 && !templateOptions.error && (
+                  <div className="px-3 py-2 text-xs text-slate-400">{templateOptions.loading ? '正在搜索…' : '没有匹配的任务名称'}</div>
                 )}
+                {templateOptions.data?.has_more && <button type="button" disabled={templateOptions.loading}
+                  onMouseDown={(event) => event.preventDefault()} onClick={templateOptions.loadMore}
+                  className="w-full px-3 py-2 text-left text-xs font-semibold text-blue-700 disabled:opacity-50">加载更多任务</button>}
+                {templateOptions.error && <button type="button" onMouseDown={(event) => event.preventDefault()}
+                  onClick={templateOptions.retry} className="w-full px-3 py-2 text-left text-xs text-red-700">{templateOptions.error} · 重试</button>}
               </div>
             )}
           </div>

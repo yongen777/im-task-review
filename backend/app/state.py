@@ -42,6 +42,11 @@ HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 FIELD_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ROLE_ID_RE = re.compile(r"r_[0-9a-fA-F]+")
+TEMPLATE_ROLE_MATCH_SQL = (
+    "(CASE WHEN JSON_VALID(t.role_ids) AND LEFT(LTRIM(t.role_ids), 1) = '[' "
+    "THEN JSON_CONTAINS(t.role_ids, JSON_QUOTE(r.role_id)) "
+    "ELSE t.role_ids REGEXP CONCAT('(^|[^0-9A-Za-z_])', r.role_id, '([^0-9A-Za-z_]|$)') END)"
+)
 
 
 def parse_role_ids(raw: Any) -> List[str]:
@@ -1127,6 +1132,9 @@ class StateStore:
     POOL_STATUS_DISABLED = "disabled"
 
     def list_member_pool(self, q: str = "", size: int = 500, platform: Optional[str] = None) -> List[Dict[str, Any]]:
+        return self.page_member_pool(q=q, size=size, platform=platform)["items"]
+
+    def page_member_pool(self, q: str = "", size: int = 20, platform: Optional[str] = None, page: int = 1) -> Dict[str, Any]:
         """按「人」去重的成员池聚合。
 
         2026-11-06 口径（用户拍板「平台视角统一」）：platform 传入时，池内只统计该平台的
@@ -1162,30 +1170,34 @@ class StateStore:
             f" WHERE m4.phone = m.phone {pf('r4')} ORDER BY m4.id ASC LIMIT 1) AS first_owner_username, "
             "(SELECT GROUP_CONCAT(DISTINCT dt.platform) FROM delivery_target dt "
             " WHERE dt.phone = m.phone AND dt.usable = 1) AS activated_platforms "
-            "FROM member m "
-            + ("JOIN role rm ON rm.role_id = m.role_id AND rm.platform = :plat " if use_plat else "")
-            + "JOIN member p ON p.id = (SELECT MAX(p2.id) FROM member p2 "
+        )
+        from_sql = "FROM member m " + ("JOIN role rm ON rm.role_id = m.role_id AND rm.platform = :plat " if use_plat else "")
+        profile_join = (
+            "JOIN member p ON p.id = (SELECT MAX(p2.id) FROM member p2 "
             + ("JOIN role pr ON pr.role_id = p2.role_id WHERE p2.phone = m.phone AND pr.platform = :plat "
                if use_plat else "WHERE p2.phone = m.phone ")
             + ") "
         )
-        params: Dict[str, Any] = {"size": int(size)}
+        page, size = _clamp_page_size(page, size)
+        params: Dict[str, Any] = {}
+        where_sql = ""
         if use_plat:
             params["plat"] = plat
         if clean_q:
             if use_plat:
-                sql += ("WHERE EXISTS (SELECT 1 FROM member x JOIN role xr ON xr.role_id = x.role_id "
+                where_sql = ("WHERE EXISTS (SELECT 1 FROM member x JOIN role xr ON xr.role_id = x.role_id "
                         "WHERE x.phone = m.phone AND xr.platform = :plat "
                         "AND (x.name LIKE :qname OR x.phone LIKE :qphone)) ")
             else:
-                sql += ("WHERE EXISTS (SELECT 1 FROM member x WHERE x.phone = m.phone "
+                where_sql = ("WHERE EXISTS (SELECT 1 FROM member x WHERE x.phone = m.phone "
                         "AND (x.name LIKE :qname OR x.phone LIKE :qphone)) ")
             params["qname"] = f"%{clean_q}%"
             params["qphone"] = f"%{clean_q}%"
-        sql += "GROUP BY m.phone ORDER BY display_name ASC, m.phone ASC LIMIT :size"
+        sql += from_sql + profile_join + where_sql + "GROUP BY m.phone ORDER BY display_name ASC, m.phone ASC LIMIT :size OFFSET :offset"
         out: List[Dict[str, Any]] = []
-        with self.lock:
-            for r in self.conn.execute(sql, params).fetchall():
+        with self.conn:
+            total = self.conn.execute("SELECT COUNT(DISTINCT m.phone) AS n " + from_sql + where_sql, params).fetchone()["n"]
+            for r in self.conn.execute(sql, {**params, "size": size, "offset": (page - 1) * size}).fetchall():
                 rows_n = int(r["row_count"] or 0)
                 enabled_n = int(r["enabled_count"] or 0)
                 status = (
@@ -1212,12 +1224,14 @@ class StateStore:
             # 与原 sqlite 的 GROUP_CONCAT(r.name || '（' || r.platform || '）', '、') 语义一致。
             if out:
                 detail_by_phone: Dict[str, List[str]] = {}
+                phones = [item["phone"] for item in out]
+                phone_params = ",".join("?" for _ in phones)
                 detail_rows = self.conn.execute(
                     "SELECT m.phone AS phone, r.name AS role_name, r.platform AS platform "
-                    "FROM member m JOIN role r ON r.role_id = m.role_id "
-                    + ("WHERE r.platform = ? " if use_plat else "")
+                    f"FROM member m JOIN role r ON r.role_id = m.role_id WHERE m.phone IN ({phone_params}) "
+                    + ("AND r.platform = ? " if use_plat else "")
                     + "ORDER BY m.id ASC",
-                    (plat,) if use_plat else (),
+                    (*phones, plat) if use_plat else tuple(phones),
                 ).fetchall()
                 for dr in detail_rows:
                     detail_by_phone.setdefault(str(dr["phone"]), []).append(
@@ -1225,7 +1239,7 @@ class StateStore:
                 for item in out:
                     parts = detail_by_phone.get(item["phone"]) or []
                     item["role_detail"] = "、".join(parts)
-        return out
+        return {"items": out, "total": total, "page": page, "size": size, "has_more": page * size < total}
 
     def _pool_require_phone(self, phone: str, platform: Optional[str] = None) -> str:
         clean = (phone or "").strip()
@@ -1594,6 +1608,11 @@ class StateStore:
     def search_global_activated(
         self, q: str = "", platform: Optional[str] = None, limit: int = 50, *, role_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
+        return self.page_global_activated(q=q, platform=platform, size=limit, role_id=role_id)["items"]
+
+    def page_global_activated(
+        self, q: str = "", platform: Optional[str] = None, size: int = 50, *, page: int = 1, role_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """全局搜索**已激活**（delivery_target 有绑定）的成员 —— 跨管理员共享，免二次激活。
 
         2026-11-09 修正（用户口径「全量池也要做办公软件隔离」）：
@@ -1611,47 +1630,35 @@ class StateStore:
             where.append("dt.platform = ?")
             params.append(plat)
         if (q or "").strip():
-            if plat:
-                # 姓名匹配收口到本平台的名册（否则密信的名字能被企微搜到）
-                where.append(
-                    "(dt.phone LIKE ? OR EXISTS (SELECT 1 FROM member m JOIN role r ON r.role_id = m.role_id "
-                    "WHERE m.phone = dt.phone AND r.platform = ? AND m.name LIKE ?))"
-                )
-                params.extend([like, plat, like])
-            else:
-                where.append("(dt.phone LIKE ? OR EXISTS (SELECT 1 FROM member m WHERE m.phone = dt.phone AND m.name LIKE ?))")
-                params.extend([like, like])
+            where.append(
+                "(dt.phone LIKE ? OR EXISTS (SELECT 1 FROM member m JOIN role r ON r.role_id = m.role_id "
+                "WHERE m.phone = dt.phone AND r.platform = dt.platform AND m.name LIKE ?))"
+            )
+            params.extend([like, like])
+        page, size = _clamp_page_size(page, size)
+        where_sql = " WHERE " + " AND ".join(where)
         select_membership = ", rm.id IS NOT NULL AS in_role" if role_id else ""
         membership_join = " LEFT JOIN member rm ON rm.role_id = ? AND rm.phone = dt.phone" if role_id else ""
-        if role_id:
-            params.insert(0, role_id)
+        page_params = [role_id, *params] if role_id else params
         sql = (
-            "SELECT dt.platform, dt.phone, dt.external_id, dt.activated_at, dt.last_event_at"
+            "SELECT dt.platform, dt.phone, dt.external_id, dt.activated_at, dt.last_event_at, p.name, p.dept"
             + select_membership + " FROM delivery_target dt" + membership_join
-            + " WHERE " + " AND ".join(where) + " ORDER BY dt.last_event_at DESC LIMIT ?"
+            + " LEFT JOIN member p ON p.id = (SELECT MAX(m.id) FROM member m JOIN role r ON r.role_id = m.role_id "
+            "WHERE m.phone = dt.phone AND r.platform = dt.platform)"
+            + where_sql + " ORDER BY dt.last_event_at DESC, dt.platform, dt.phone LIMIT ? OFFSET ?"
         )
-        with self.lock:
-            rows = self.conn.execute(sql, tuple(params + [int(limit)])).fetchall()
+        with self.conn:
+            total = self.conn.execute("SELECT COUNT(*) AS n FROM delivery_target dt" + where_sql, tuple(params)).fetchone()["n"]
+            rows = self.conn.execute(sql, (*page_params, size, (page - 1) * size)).fetchall()
             out: List[Dict[str, Any]] = []
             for r in rows:
-                if plat:
-                    # 姓名/部门取**本平台**的名册行（不串台到别的平台）
-                    m = self.conn.execute(
-                        "SELECT m.name, m.dept FROM member m JOIN role r ON r.role_id = m.role_id "
-                        "WHERE m.phone = ? AND r.platform = ? ORDER BY m.id DESC LIMIT 1",
-                        (r["phone"], plat),
-                    ).fetchone()
-                else:
-                    m = self.conn.execute(
-                        "SELECT name, dept FROM member WHERE phone = ? ORDER BY id DESC LIMIT 1", (r["phone"],)
-                    ).fetchone()
                 out.append({
                     "phone": r["phone"], "platform": r["platform"], "external_id": r["external_id"],
-                    "name": (m["name"] if m else "") or "", "dept": (m["dept"] if m else "") or "",
+                    "name": r["name"] or "", "dept": r["dept"] or "",
                     "activated_at": r["activated_at"], "last_event_at": r["last_event_at"],
                     **({"in_role": bool(r["in_role"])} if role_id else {}),
                 })
-        return out
+        return {"items": out, "total": total, "page": page, "size": size, "has_more": page * size < total}
 
     def is_phone_activated(self, phone: str, platform: Optional[str] = None) -> bool:
         """该手机号在（指定）平台是否已被激活（全局共享，跨管理员同样成立）。
@@ -3070,10 +3077,7 @@ class StateStore:
         d = dict(row)
         # 2026-11-04 多管理员分级：模板归属（owner_id）随模板一起带出，调度建实例时继承
         d["owner_id"] = int(d.get("owner_id") or 1)
-        try:
-            role_ids = json.loads(d.get("role_ids") or "[]")
-        except Exception:
-            role_ids = []
+        role_ids = parse_role_ids(d.get("role_ids"))
         schema_raw, notice_raw = d.get("schema_json"), d.get("notice_times")
         schema_json = json.loads(schema_raw) if schema_raw else None
         notice_times = json.loads(notice_raw) if notice_raw else None
@@ -3662,14 +3666,29 @@ class StateStore:
             row = self.conn.execute(sql, ((template_id or "").strip(),)).fetchone()
             return self._deserialize_template_row(row) if row else None
 
-    def list_templates(self, q: Optional[str] = None, kind: Optional[str] = None, enabled: Optional[bool] = None, page: int = 1, size: Optional[int] = 20, platform: Optional[str] = None, owner_id: Optional[int] = None, *, variable_only: bool = False) -> Dict[str, Any]:
+    def list_templates(self, q: Optional[str] = None, kind: Optional[str] = None, enabled: Optional[bool] = None, page: int = 1, size: Optional[int] = 20, platform: Optional[str] = None, owner_id: Optional[int] = None, *, variable_only: bool = False, role_id: Optional[str] = None, names_only: bool = False) -> Dict[str, Any]:
         where_clauses, params = ["t.deleted = 0"], []
         if q and q.strip():
-            where_clauses.append("t.name LIKE ?")
-            params.append(f"%{q.strip()}%")
+            query = q.strip()
+            if names_only:
+                where_clauses.append("LOCATE(?, t.name) > 0")
+                params.append(query)
+            else:
+                where_clauses.append(
+                    "(LOCATE(?, t.name) > 0 OR LOCATE(?, t.text_tpl) > 0 OR EXISTS "
+                    f"(SELECT 1 FROM role r WHERE {TEMPLATE_ROLE_MATCH_SQL} "
+                    "AND (LOCATE(?, r.name) > 0 OR LOCATE(?, r.role_id) > 0)))"
+                )
+                params.extend([query] * 4)
         if kind and kind.strip():
-            where_clauses.append("t.kind = ?")
-            params.append(kind.strip())
+            if kind.strip() == "upload":
+                where_clauses.append("t.kind IN ('form', 'image', 'file')")
+            else:
+                where_clauses.append("t.kind = ?")
+                params.append(kind.strip())
+        if role_id and role_id.strip():
+            where_clauses.append(f"EXISTS (SELECT 1 FROM role r WHERE r.role_id = ? AND {TEMPLATE_ROLE_MATCH_SQL})")
+            params.append(role_id.strip())
         if enabled is not None:
             where_clauses.append("t.enabled = ?")
             params.append(1 if enabled else 0)
@@ -3685,7 +3704,7 @@ class StateStore:
             # 任务归属平台 = 模板所选角色所属平台（角色已按平台隔离）
             where_clauses.append(
                 f"({PLATFORM_SQL} = ? OR ({PLATFORM_SQL} IS NULL AND (t.role_ids = '[]' OR EXISTS "
-                "(SELECT 1 FROM role r WHERE r.platform = ? AND instr(t.role_ids, r.role_id) > 0))))"
+                f"(SELECT 1 FROM role r WHERE r.platform = ? AND {TEMPLATE_ROLE_MATCH_SQL}))))"
             )
             params.extend((plat, plat))
         where_sql = "WHERE " + " AND ".join(where_clauses)
@@ -3694,15 +3713,23 @@ class StateStore:
             f"FROM task_template t LEFT JOIN admin_user u ON u.id = t.owner_id "
             f"{where_sql} ORDER BY t.created_at DESC, t.template_id DESC"
         )
-        with self.lock:
+        if names_only:
+            sql = ("SELECT t.template_id, t.name, t.kind FROM task_template t "
+                   f"{where_sql} ORDER BY t.name ASC, t.template_id ASC")
+        with self.conn:
             if size is None:
                 rows = self.conn.execute(sql, tuple(params)).fetchall()
-                total = len(rows)
+                total, enabled_total = len(rows), sum(bool(row.get("enabled")) for row in rows)
             else:
                 p, s = _clamp_page_size(page, size)
-                total = int(self.conn.execute(f"SELECT COUNT(1) AS cnt FROM task_template t {where_sql}", tuple(params)).fetchone()["cnt"] or 0)
+                counts = self.conn.execute(
+                    f"SELECT COUNT(*) AS n, SUM(t.enabled = 1) AS enabled FROM task_template t {where_sql}", tuple(params)
+                ).fetchone()
+                total, enabled_total = int(counts["n"]), int(counts["enabled"] or 0)
                 rows = self.conn.execute(sql + " LIMIT ? OFFSET ?", tuple(params + [s, (p - 1) * s])).fetchall()
-            return {"total": total, "items": [summarize_template(self._deserialize_template_row(r)) for r in rows]}
+            items = ([dict(r) for r in rows] if names_only else
+                     [summarize_template(self._deserialize_template_row(r)) for r in rows])
+            return {"total": total, "enabled_total": enabled_total, "items": items}
 
     def update_template(self, template_id: str, payload: Dict[str, Any], actor: str = "system", *,
                         owner_id: Optional[int] = None) -> Dict[str, Any]:
@@ -4204,7 +4231,7 @@ class StateStore:
         snap = self.get_data_snapshot(source_key, period_key)
         return dict(snap["values"]) if snap else {}
 
-    def list_data_snapshots(self, source_key: Optional[str] = None, period_key: Optional[str] = None, limit: int = 50, owner_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    def list_data_snapshots(self, source_key: Optional[str] = None, period_key: Optional[str] = None, limit: int = 50, owner_id: Optional[int] = None, *, page: int = 1) -> Dict[str, Any]:
         where_clauses, params = ["1=1"], []
         if owner_id is not None:
             # 数据快照的 source_key 即模板 id → 按模板归属过滤
@@ -4217,9 +4244,12 @@ class StateStore:
             where_clauses.append("period_key = ?")
             params.append(period_key.strip())
         where_sql = "WHERE " + " AND ".join(where_clauses)
-        with self.lock:
+        page, size = _clamp_page_size(page, limit)
+        with self.conn:
+            total = self.conn.execute(f"SELECT COUNT(*) AS n FROM data_snapshot {where_sql}", tuple(params)).fetchone()["n"]
             rows = self.conn.execute(
-                f"SELECT * FROM data_snapshot {where_sql} ORDER BY updated_at DESC LIMIT ?", tuple(params + [max(1, min(int(limit), 200))])
+                f"SELECT * FROM data_snapshot {where_sql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                (*params, size, (page - 1) * size),
             ).fetchall()
             out = []
             for row in rows:
@@ -4229,7 +4259,7 @@ class StateStore:
                 except Exception:
                     values = {}
                 out.append({"source_key": d["source_key"], "period_key": d["period_key"], "values": values, "note": d.get("note"), "updated_by": d.get("updated_by"), "updated_at": d["updated_at"]})
-            return out
+            return {"items": out, "total": total, "page": page, "size": size, "has_more": page * size < total}
 
     def issue_h5_token(self, phone: str, template_id: str, period_key: str, instance_id: Optional[int],
                        purpose: str = "submit", ttl_hours: Optional[float] = None) -> str:
@@ -5986,6 +6016,8 @@ class StateStore:
         template_id: Optional[str] = None,
         period_key: Optional[str] = None,
         red_list_limit: int = 50,
+        red_list_page: int = 1,
+        red_list_query: str = "",
     ) -> Dict[str, Any]:
         """统计看板聚合（单次取数，三段：kpis / views / red_list）。
 
@@ -6111,13 +6143,18 @@ class StateStore:
             red_where.append("i.deadline_at < ?")
             red_params.append(now_s)
             red_where.append("i.deadline_at < '9999-12-31 23:59:59'")  # 哨兵截止（不限）不进红榜
+            if red_list_query.strip():
+                red_where.append("(LOCATE(?, i.name_snap) > 0 OR LOCATE(?, i.phone) > 0 OR LOCATE(?, t.name) > 0)")
+                red_params.extend([red_list_query.strip()] * 3)
+            red_list_page, red_list_limit = _clamp_page_size(red_list_page, red_list_limit)
+            red_from = (" FROM task_instance i JOIN task_template t ON t.template_id = i.template_id "
+                        f"WHERE {' AND '.join(red_where)}")
+            red_total = self.conn.execute("SELECT COUNT(*) AS n" + red_from, tuple(red_params)).fetchone()["n"]
             red_rows = self.conn.execute(
                 f"SELECT i.phone AS phone, i.name_snap AS name, i.dept_snap AS dept, "
                 f"t.name AS template_name, i.deadline_at AS deadline_at "
-                f"FROM task_instance i JOIN task_template t ON t.template_id = i.template_id "
-                f"WHERE {' AND '.join(red_where)} "
-                f"ORDER BY i.deadline_at ASC LIMIT ?",
-                tuple(red_params + [int(red_list_limit)]),
+                + red_from + " ORDER BY i.deadline_at ASC, i.id ASC LIMIT ? OFFSET ?",
+                (*red_params, red_list_limit, (red_list_page - 1) * red_list_limit),
             ).fetchall()
             try:
                 now_dt = parse_dt(now_s)
@@ -6140,6 +6177,8 @@ class StateStore:
             "kpis": kpis,
             "views": {"numbers": numbers, "texts": texts, "files": files},
             "red_list": red_list,
+            "red_list_total": red_total,
+            "red_list_has_more": red_list_page * red_list_limit < red_total,
         }
 
     def stats_roster(

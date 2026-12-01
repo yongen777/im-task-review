@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 
 from .config import canonical_part, format_dt
-from .state import BizError, H5_LINK_EXPIRED_MESSAGE, effective_instance_deadline
+from .state import BizError, H5_LINK_EXPIRED_MESSAGE, TEMPLATE_ROLE_MATCH_SQL, effective_instance_deadline
 
 
 def _norm_dept_path(raw):
@@ -510,13 +510,16 @@ class PortalService:
             raise BizError(404, 'NOTICE_UNAVAILABLE', '通知暂不可用')
         return {'ok': True, 'url': issue_link(self.s, instance)}
 
-    def submission_history(self, ident, *, instance_id=None, adhoc_only=False, submitted_date="", offset=0, limit=31):
+    def submission_history(self, ident, *, instance_id=None, adhoc_only=False, submitted_date="", q="", offset=0, limit=31):
         match, params = [], [ident['phone'], ident['platform'], f"adhoc-{ident['platform']}-%", ident['platform']]
         if instance_id is not None:
             match.append('AND i.id=? ')
             params.append(instance_id)
         if adhoc_only:
             match.append("AND i.period_key LIKE 'adhoc-%' ")
+        if q:
+            match.append("AND LOCATE(?, COALESCE(t.name, JSON_UNQUOTE(JSON_EXTRACT(p.template_json,'$.name')))) > 0 ")
+            params.append(q)
         if submitted_date:
             match.append("HAVING DATE(submitted_at)=? ")
             params.append(submitted_date)
@@ -532,7 +535,7 @@ class PortalService:
             "AND (p.task_id IS NOT NULL OR t.kind!='notice') "
             "AND (p.platform=? OR (t.template_id IS NOT NULL AND (i.period_key LIKE ? OR "
             "(i.period_key NOT REGEXP '^adhoc-(zdxlz|wecom)-' AND EXISTS "
-            "(SELECT 1 FROM role r WHERE r.platform=? AND JSON_CONTAINS(t.role_ids,JSON_QUOTE(r.role_id))))))) "
+            f"(SELECT 1 FROM role r WHERE r.platform=? AND {TEMPLATE_ROLE_MATCH_SQL}))))) "
             + ''.join(match) + "ORDER BY submitted_at DESC, i.id DESC LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
@@ -560,7 +563,7 @@ class PortalService:
             "AND (p.task_id IS NOT NULL OR t.kind!='notice') "
             "AND (p.platform=? OR (t.template_id IS NOT NULL AND (i.period_key LIKE ? OR "
             "(i.period_key NOT REGEXP '^adhoc-(zdxlz|wecom)-' AND EXISTS "
-            "(SELECT 1 FROM role r WHERE r.platform=? AND JSON_CONTAINS(t.role_ids,JSON_QUOTE(r.role_id))))))) ",
+            f"(SELECT 1 FROM role r WHERE r.platform=? AND {TEMPLATE_ROLE_MATCH_SQL}))))) ",
             tuple(params),
         ).fetchone()
         return int((row['c'] if row else 0) or 0)
@@ -707,25 +710,32 @@ class PortalService:
             })
         return {'members': members}
 
-    def grant_candidates(self, platform, owner, query='', limit=20):
+    def grant_candidates(self, platform, owner, query='', limit=20, *, page=1):
         """可授权成员搜索：本管理员名下已启用、已激活可投递成员（按姓名/手机号过滤）。
 
         与候选唯一数据源 = PortalService.members()（enabled=1、未离职、delivery_target.usable=1），
         保证「搜得到即能授权」，与 save_grant 的名册校验同一口径。
         """
-        q = str(query or '').strip()
-        seen, out = set(), []
-        for m in sorted(self.members(platform, owner), key=lambda x: ((x.get('name') or ''), x['phone'])):
-            if m['phone'] in seen:
-                continue
-            if q and q not in str(m.get('name') or '') and q not in m['phone']:
-                continue
-            seen.add(m['phone'])
-            out.append({'phone': m['phone'], 'name': m['name'],
-                        'dept_path': _norm_dept_path(m.get('dept_path'))})
-            if len(out) >= max(1, min(int(limit or 20), 50)):
-                break
-        return {'members': out}
+        q = query.strip()
+        page, size = max(1, page), max(1, min(limit, 50))
+        params = [platform, owner]
+        roster = (
+            ' FROM member m JOIN role r ON r.role_id=m.role_id '
+            'JOIN delivery_target d ON d.phone=m.phone AND d.platform=r.platform '
+            'WHERE r.platform=? AND m.owner_id=? AND m.enabled=1 AND m.is_left_org=0 AND d.usable=1 '
+        )
+        if q:
+            roster += 'AND (LOCATE(?, m.name) > 0 OR LOCATE(?, m.phone) > 0) '
+            params.extend((q, q))
+        with self.s.conn:
+            total = self.s.conn.execute('SELECT COUNT(DISTINCT m.phone) AS n' + roster, tuple(params)).fetchone()['n']
+            rows = self.s.conn.execute(
+                'SELECT m.phone, m.name, m.dept_path FROM member m JOIN (SELECT MIN(m.id) AS id' + roster
+                + 'GROUP BY m.phone) selected ON selected.id=m.id ORDER BY m.name, m.phone LIMIT ? OFFSET ?',
+                (*params, size, (page - 1) * size),
+            ).fetchall()
+        return {'members': [{**row, 'dept_path': _norm_dept_path(row['dept_path'])} for row in rows],
+                'total': total, 'page': page, 'size': size, 'has_more': page * size < total}
 
 
     def publishers(self, platform=None, owner=None):

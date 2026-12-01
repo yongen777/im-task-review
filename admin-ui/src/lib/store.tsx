@@ -7,7 +7,6 @@ import {
   InstanceStats,
   OfficePlatform,
   RoleItem,
-  TemplateItem,
 } from './types';
 
 export type Platform = OfficePlatform;
@@ -29,7 +28,7 @@ interface AppContextType {
   ownerFilter: string;
   setOwnerFilter: (ownerId: string) => void;
   adminAccounts: AdminAccountItem[];
-  templates: TemplateItem[];
+  templateCounts: TemplateCounts;
   roles: RoleItem[];
   stats: InstanceStats | null;
   health: AdminHealth | null;
@@ -44,13 +43,14 @@ interface AppContextType {
   tabFocus: { tab: string; seq: number };
   setTabFocus: (tab: string) => void;
   refreshAll: () => Promise<void>;
-  refreshTemplates: () => Promise<void>;
+  refreshTemplateCounts: () => Promise<void>;
   refreshRoles: () => Promise<void>;
   refreshStats: () => Promise<void>;
   refreshAdminAccounts: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextType | null>(null);
+type TemplateCounts = { total: number; enabled_total: number };
 
 export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.ReactNode }> = ({
   me,
@@ -64,7 +64,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
         ? me.allowed_platforms
         : ['zdxlz'];
 
-  const [templates, setTemplates] = useState<TemplateItem[]>([]);
+  const [templateCounts, setTemplateCounts] = useState<TemplateCounts>({ total: 0, enabled_total: 0 });
   const [roles, setRoles] = useState<RoleItem[]>([]);
   const [memberDistinctTotal, setMemberDistinctTotal] = useState(0);
   const [stats, setStats] = useState<InstanceStats | null>(null);
@@ -138,12 +138,12 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
 
   const ownerQuery = isSuperAdmin && ownerFilter ? `&owner_id=${encodeURIComponent(ownerFilter)}` : '';
 
-  const refreshTemplates = useCallback(async () => {
-    const res = await api.get<{ ok: boolean; items: TemplateItem[] }>(
-      `/api/admin/templates?size=500&platform=${platform}${ownerQuery}`,
-    );
-    setTemplates(res.items || []);
-  }, [platform, ownerQuery]);
+  const templateCountUrl = `/api/admin/templates?size=1&names_only=1&platform=${platform}${ownerQuery}`;
+  const refreshTemplateCounts = useCallback(async () => {
+    const seq = refreshSeq.current;
+    const res = await api.get<TemplateCounts>(templateCountUrl);
+    if (seq === refreshSeq.current) setTemplateCounts(res);
+  }, [templateCountUrl]);
 
   const refreshRoles = useCallback(async () => {
     const res = await api.get<{ ok: boolean; items: RoleItem[]; member_distinct_total?: number }>(
@@ -178,9 +178,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
     const seq = ++refreshSeq.current;
     try {
       const [tplRes, roleRes, statRes, healthRes] = await Promise.all([
-        api.get<{ ok: boolean; items: TemplateItem[] }>(
-          `/api/admin/templates?size=500&platform=${platform}${ownerQuery}`,
-        ),
+        api.get<TemplateCounts>(templateCountUrl),
         api.get<{ ok: boolean; items: RoleItem[]; member_distinct_total?: number }>(
           `/api/admin/roles?platform=${platform}${ownerQuery}`,
         ),
@@ -188,7 +186,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
         api.get<AdminHealth>('/api/admin/health'),
       ]);
       if (seq !== refreshSeq.current) return;
-      setTemplates(tplRes.items || []);
+      setTemplateCounts(tplRes);
       setRoles(roleRes.items || []);
       setMemberDistinctTotal(Number(roleRes.member_distinct_total || 0));
       setStats(statRes);
@@ -201,7 +199,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
     } finally {
       if (seq === refreshSeq.current) setLoading(false);
     }
-  }, [platform, ownerQuery, isSuperAdmin, refreshAdminAccounts]);
+  }, [platform, ownerQuery, isSuperAdmin, refreshAdminAccounts, templateCountUrl]);
 
   useEffect(() => {
     void refreshAll();
@@ -216,7 +214,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
         ownerFilter,
         setOwnerFilter,
         adminAccounts,
-        templates,
+        templateCounts,
         roles,
         stats,
         health,
@@ -229,7 +227,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
         tabFocus,
         setTabFocus,
         refreshAll,
-        refreshTemplates,
+        refreshTemplateCounts,
         refreshRoles,
         refreshStats,
         refreshAdminAccounts,

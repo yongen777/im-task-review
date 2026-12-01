@@ -26,7 +26,7 @@ interface MainAppProps {
 }
 
 const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
-  const { loading, templates, roles, stats, platform, statsFocus, tabFocus } = useAppStore();
+  const { loading, templateCounts, roles, stats, platform, statsFocus, tabFocus } = useAppStore();
   const [activeTab, setActiveTab] = useState<TabKey>('instances');
 
   /* 2026-11-16 模板行「统计」按钮：跨面板联动切到统计页并选中该任务 */
@@ -41,7 +41,6 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
 
   const isSuperAdmin = me.role_level !== 'sub_admin';
   const submittedCount = stats?.by_status?.submitted || 0;
-  const enabledTemplatesCount = templates.filter((t) => t.enabled).length;
 
   const navItems: Array<{
     id: TabKey;
@@ -61,7 +60,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
       id: 'templates',
       label: '任务模板管理',
       icon: FileSpreadsheet,
-      badge: `${enabledTemplatesCount}/${templates.length}`,
+      badge: `${templateCounts.enabled_total}/${templateCounts.total}`,
       badgeTone: 'slate',
     },
     {

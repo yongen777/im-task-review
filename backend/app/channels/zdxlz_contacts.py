@@ -39,8 +39,12 @@ def _mask(text: str) -> str:
 DEPT_PAGE_SIZE = 32
 
 
+class DirectoryPaginationError(RuntimeError):
+    """已开始的通讯录分页读取未完成。"""
+
+
 class ZdxlzContacts:
-    """通讯录查询门面。所有方法失败一律返回 None/[]，不向业务层抛异常。"""
+    """通讯录查询门面。批量分页中断时显式报告，避免把部分结果当作全量。"""
 
     def __init__(self, cfg: Any, channel: Any, http_client: Optional[httpx.Client] = None) -> None:
         self.cfg = cfg
@@ -245,13 +249,14 @@ class ZdxlzContacts:
                          {"dept_id": str(dept_id or "").strip(), "page_num": 1, "page_size": DEPT_PAGE_SIZE})
         if not obj:
             return []
-        total_pages = max(1, int(obj.get("total_pages") or 1))
+        total_pages = max(1, int(obj.get("total_pages") or 0),
+                          (int(obj.get("total") or 0) + DEPT_PAGE_SIZE - 1) // DEPT_PAGE_SIZE)
         rows: List[Dict[str, Any]] = list(obj.get("departments") or [])
-        for page in range(2, min(total_pages, 50) + 1):
+        for page in range(2, total_pages + 1):
             more = self._call("/open/v2/dept/children",
                               {"dept_id": str(dept_id or "").strip(), "page_num": page, "page_size": DEPT_PAGE_SIZE})
             if not more:
-                break
+                raise DirectoryPaginationError(f"通讯录子部门第 {page} 页读取失败")
             rows.extend(more.get("departments") or [])
         out: List[Dict[str, Any]] = []
         for row in rows:
@@ -264,7 +269,7 @@ class ZdxlzContacts:
                 "user_count": int(row.get("count") or 0),
                 "index": int(row.get("index") or 0),
             })
-        out.sort(key=lambda d: d["index"])
+        out.sort(key=lambda d: (d["index"], d["dept_id"]))
         return out
 
     def department_parents(self, dept_id: str) -> List[Dict[str, Any]]:
@@ -283,12 +288,15 @@ class ZdxlzContacts:
             })
         return out
 
-    def dept_users_all(self, dept_id: str, page_size: int = DEPT_PAGE_SIZE, max_pages: int = 50) -> List[Dict[str, Any]]:
-        """某部门**直属**成员全量（自动翻页；失败/超页上限返回已取部分）。"""
-        all_users: List[Dict[str, Any]] = []
-        for page in range(1, max_pages + 1):
+    def dept_users_all(self, dept_id: str, page_size: int = DEPT_PAGE_SIZE) -> List[Dict[str, Any]]:
+        """按通讯录返回的总页数读取直属成员。后续页失败时不返回不完整名册。"""
+        first = self.dept_users_list(dept_id, page_size=page_size)
+        all_users = list(first.get("users") or [])
+        total_pages = max(1, int(first.get("total_pages") or 0),
+                          (int(first.get("total") or 0) + page_size - 1) // page_size)
+        for page in range(2, total_pages + 1):
             batch = self.dept_users_list(dept_id, page_num=page, page_size=page_size)
+            if not batch.get("total_pages") and not batch.get("total") and not batch.get("users"):
+                raise DirectoryPaginationError(f"通讯录成员第 {page} 页读取失败")
             all_users.extend(batch.get("users") or [])
-            if page >= max(1, int(batch.get("total_pages") or 1)):
-                break
         return all_users

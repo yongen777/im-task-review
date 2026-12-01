@@ -20,12 +20,16 @@ import {
   Loader2,
 } from 'lucide-react';
 import { api, plainError } from '../../lib/api';
+import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
+import { secondaryButton, usePanelQuery } from './StatisticsView';
 import { DepartmentTree, type DeptTreeNode } from './DepartmentTree';
 import { AdminScopeHeader } from './AdminScopeHeader';
 import { OrgPickerModal } from './OrgPickerModal';
 import { WecomBotMemberForm } from './WecomBotMemberForm';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
+
+const fetchActivatedPage = (url: string) => api.get<ListPage<GlobalActivatedMemberItem>>(url);
 
 /**
  * 手机号必填，姓名选填。支持单列手机号和两列自动识别，姓名与部门由后台核验。
@@ -212,54 +216,28 @@ export const RolesMembersView: React.FC = () => {
   const [bulkRemoving, setBulkRemoving] = useState(false);
 
   // 2026-11-05 全平台成员池（仅超管）：按人聚合的全局名册与操作状态
-  const [poolItems, setPoolItems] = useState<MemberPoolItem[]>([]);
-  const [poolLoading, setPoolLoading] = useState(false);
   const [poolKeyword, setPoolKeyword] = useState('');
+  const [poolSearch, setPoolSearch] = useState('');
+  const [poolPage, setPoolPage] = useState(1);
+  const [poolRevision, setPoolRevision] = useState(0);
   const [poolBusyPhone, setPoolBusyPhone] = useState('');
   const [poolDeleting, setPoolDeleting] = useState<MemberPoolItem | null>(null);
 
-  const loadPool = useCallback(async () => {
-    if (!isSuperAdmin) return;
-    setPoolLoading(true);
-    try {
-      /* 2026-11-06 平台口径：池内只展示当前办公软件的名册（张三案例的双平台部门分叉不再出现） */
-      const res = await api.get<{ ok: boolean; items: MemberPoolItem[] }>(
-        `/api/admin/member-pool?platform=${platform}`,
-      );
-      setPoolItems(res.items || []);
-    } catch (err) {
-      toast.error(err instanceof Error ? plainError(err.message) : '加载成员池失败');
-    } finally {
-      setPoolLoading(false);
-    }
-  }, [isSuperAdmin, platform]);
-
+  const poolParams = new URLSearchParams({ platform, q: poolSearch, page: String(poolPage), size: String(POOL_PAGE_SIZE) });
+  const poolQuery = usePanelQuery<ListPage<MemberPoolItem>>(isSuperAdmin ? `/api/admin/member-pool?${poolParams}` : '', poolRevision);
+  const poolLoading = poolQuery.loading;
+  const poolTotal = poolQuery.data?.total ?? 0;
+  const pagedPoolItems = poolQuery.data?.items ?? [];
+  const poolTotalPages = Math.max(1, Math.ceil(poolTotal / POOL_PAGE_SIZE));
+  const loadPool = () => setPoolRevision((revision) => revision + 1);
   useEffect(() => {
-    if (isSuperAdmin) void loadPool();
-  }, [isSuperAdmin, loadPool]);
-
-  const filteredPoolItems = useMemo(() => {
-    if (!poolKeyword.trim()) return poolItems;
-    const kw = poolKeyword.trim().toLowerCase();
-    return poolItems.filter(
-      (p) => p.phone.includes(kw) || (p.display_name || '').toLowerCase().includes(kw),
-    );
-  }, [poolItems, poolKeyword]);
-
-  /* 分页：搜索词/平台切换回第一页；页码超出总页数时收敛到末页 */
-  const [poolPage, setPoolPage] = useState(1);
-  useEffect(() => setPoolPage(1), [poolKeyword]);
+    const timer = window.setTimeout(() => { setPoolSearch(poolKeyword.trim()); setPoolPage(1); }, 250);
+    return () => window.clearTimeout(timer);
+  }, [poolKeyword]);
   useEffect(() => setPoolPage(1), [platform]);
-  const poolTotalPages = Math.max(1, Math.ceil(filteredPoolItems.length / POOL_PAGE_SIZE));
-  const poolCurrentPage = Math.min(poolPage, poolTotalPages);
-  const pagedPoolItems = useMemo(
-    () =>
-      filteredPoolItems.slice(
-        (poolCurrentPage - 1) * POOL_PAGE_SIZE,
-        poolCurrentPage * POOL_PAGE_SIZE,
-      ),
-    [filteredPoolItems, poolCurrentPage],
-  );
+  useEffect(() => {
+    if (poolQuery.data && poolPage > poolTotalPages) setPoolPage(poolTotalPages);
+  }, [poolQuery.data, poolPage, poolTotalPages]);
 
   const handlePoolToggleStatus = async (p: MemberPoolItem) => {
     setPoolBusyPhone(p.phone);
@@ -321,9 +299,12 @@ export const RolesMembersView: React.FC = () => {
   // 跨管理员全局搜索已激活成员弹窗（若其他管理员已激活该成员，直接复用免二次激活）
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [globalKeyword, setGlobalKeyword] = useState('');
-  const [globalList, setGlobalList] = useState<GlobalActivatedMemberItem[]>([]);
-  const [loadingGlobal, setLoadingGlobal] = useState(false);
-  const globalRequestId = useRef(0);
+  const [globalRevision, setGlobalRevision] = useState(0);
+  const globalParams = new URLSearchParams({ q: globalKeyword.trim(), platform, role_id: selectedRoleId ?? '', size: '50' });
+  const globalResults = useLoadMore(globalSearchOpen && selectedRoleId ? `/api/admin/global-activated-members?${globalParams}` : '',
+    fetchActivatedPage, globalRevision, 220);
+  const globalList = globalResults.data?.items ?? [];
+  const loadingGlobal = globalResults.loading;
   const [pullingPhone, setPullingPhone] = useState<string | null>(null);
   const [selectedGlobalPhones, setSelectedGlobalPhones] = useState<string[]>([]);
   const [batchPulling, setBatchPulling] = useState(false);
@@ -568,34 +549,11 @@ export const RolesMembersView: React.FC = () => {
     }
   };
 
-  const loadGlobalActivated = useCallback(
-    async (q = '') => {
-      if (!selectedRoleId) return;
-      const requestId = ++globalRequestId.current;
-      const isCurrent = () => requestId === globalRequestId.current
-        && rosterScope.current.roleId === selectedRoleId && rosterScope.current.platform === platform;
-      setLoadingGlobal(true);
-      try {
-        const query = new URLSearchParams({ q, platform, role_id: selectedRoleId });
-        const res = await api.get<{ ok: boolean; items: GlobalActivatedMemberItem[] }>(
-          `/api/admin/global-activated-members?${query}`,
-        );
-        if (isCurrent()) setGlobalList(res.items || []);
-      } catch (err) {
-        if (isCurrent()) toast.error(err instanceof Error ? plainError(err.message) : '全局检索已激活成员失败');
-      } finally {
-        if (isCurrent()) setLoadingGlobal(false);
-      }
-    },
-    [platform, selectedRoleId, toast],
-  );
-
   const openGlobalSearchModal = () => {
     setGlobalKeyword('');
     setSelectedGlobalPhones([]);
-    setGlobalList([]);
+    setGlobalRevision(n => n + 1);
     setGlobalSearchOpen(true);
-    void loadGlobalActivated('');
   };
 
   const toggleSelectGlobalPhone = (phone: string) => {
@@ -641,7 +599,7 @@ export const RolesMembersView: React.FC = () => {
   };
 
   const markGlobalMemberInRole = (phone: string) => {
-    setGlobalList((list) => list.map((member) => member.phone === phone ? { ...member, in_role: true } : member));
+    globalResults.updateItems((list) => list.map((member) => member.phone === phone ? { ...member, in_role: true } : member));
     setSelectedGlobalPhones((selected) => selected.filter((value) => value !== phone));
   };
 
@@ -1993,7 +1951,7 @@ export const RolesMembersView: React.FC = () => {
                   value={globalKeyword}
                   onChange={(e) => {
                     setGlobalKeyword(e.target.value);
-                    void loadGlobalActivated(e.target.value);
+                    setSelectedGlobalPhones([]);
                   }}
                   placeholder="输入手机号、姓名或部门全局搜索已激活员工…"
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-3 py-2 text-xs text-slate-800 outline-none focus:bg-white focus:border-blue-500"
@@ -2001,7 +1959,7 @@ export const RolesMembersView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => void loadGlobalActivated(globalKeyword)}
+                onClick={() => setGlobalRevision(n => n + 1)}
                 className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-xl text-xs cursor-pointer"
               >
                 检索
@@ -2009,10 +1967,12 @@ export const RolesMembersView: React.FC = () => {
             </div>
 
             <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 border border-slate-200/80 rounded-xl">
-              {loadingGlobal ? (
+              {loadingGlobal && !globalList.length ? (
                 <div className="py-10 text-center text-xs text-slate-400">
                   正在检索全平台已激活成员库…
                 </div>
+              ) : globalResults.error && !globalList.length ? (
+                <div className="p-3 text-xs text-red-700" role="alert">{globalResults.error} <button type="button" className={secondaryButton} onClick={globalResults.retry}>重试</button></div>
               ) : globalList.length === 0 ? (
                 <div className="py-10 text-center text-xs text-slate-400">
                   未检索到匹配的已激活员工，也可直接在单条添加或 CSV 导入中填入手机号。
@@ -2073,6 +2033,11 @@ export const RolesMembersView: React.FC = () => {
                   );
                 })
               )}
+              {globalResults.data?.has_more && <button type="button" className={secondaryButton + ' m-2'}
+                disabled={loadingGlobal} onClick={globalResults.loadMore}>
+                {loadingGlobal ? '加载中…' : `加载更多（已显示 ${globalList.length} / 共 ${globalResults.data.total} 人）`}
+              </button>}
+              {globalResults.error && !!globalList.length && <p className="p-2 text-xs text-red-700" role="alert">{globalResults.error}</p>}
             </div>
 
             <div className="flex items-center justify-between pt-1 text-xs">
@@ -2111,7 +2076,7 @@ export const RolesMembersView: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <h3 className="font-bold text-slate-900 text-base">成员池（{platform === 'wecom' ? '企业微信' : '量子密信'}）</h3>
                   <span className="text-xs text-slate-400 font-normal tabular-nums">
-                    · {filteredPoolItems.length} / {poolItems.length} 人（按手机号去重）
+                    · 共 {poolTotal} 人（按手机号去重）
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -2157,10 +2122,10 @@ export const RolesMembersView: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {filteredPoolItems.length === 0 && (
+                {pagedPoolItems.length === 0 && (
                   <tr>
                     <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
-                      {poolLoading ? '正在加载成员池…' : '暂无在册成员（或无匹配搜索的结果）'}
+                      {poolLoading ? '正在加载成员池…' : poolQuery.error || '暂无在册成员（或无匹配搜索的结果）'}
                     </td>
                   </tr>
                 )}
@@ -2277,26 +2242,26 @@ export const RolesMembersView: React.FC = () => {
           </div>
 
           {/* 分页（每页 10 人，2026-11-06）：只有一页时不展示，避免多余控件 */}
-          {poolTotalPages > 1 && (
+          {(poolTotalPages > 1 || poolPage > 1) && (
             <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs">
               <span className="text-slate-500">
-                共 <strong className="text-slate-800 tabular-nums">{filteredPoolItems.length}</strong> 人 · 每页 {POOL_PAGE_SIZE} 人
+                共 <strong className="text-slate-800 tabular-nums">{poolTotal}</strong> 人 · 每页 {POOL_PAGE_SIZE} 人
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={poolCurrentPage <= 1}
+                  disabled={poolLoading || poolPage <= 1}
                   onClick={() => setPoolPage((prev) => Math.max(1, prev - 1))}
                   className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                 >
                   上一页
                 </button>
                 <span className="text-slate-600 tabular-nums font-semibold">
-                  {poolCurrentPage} / {poolTotalPages} 页
+                  {poolPage} / {Math.max(poolPage, poolTotalPages)} 页
                 </span>
                 <button
                   type="button"
-                  disabled={poolCurrentPage >= poolTotalPages}
+                  disabled={poolLoading || poolPage >= poolTotalPages}
                   onClick={() => setPoolPage((prev) => Math.min(poolTotalPages, prev + 1))}
                   className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
                 >

@@ -31,6 +31,7 @@ import {
 import { api, plainError } from '../../lib/api';
 import { ApiRequestError } from '../../lib/realApi';
 import { AdminScopeHeader } from './AdminScopeHeader';
+import { secondaryButton, usePanelQuery } from './StatisticsView';
 import { DataInboxDraft, DataInboxFields, PersonalDataInboxTokenFields, VariableNoticeFields, VariableNoticeIssues, VariableNoticeValidation, normalizeVariableBody } from './VariableNoticeFields';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
@@ -509,9 +510,9 @@ const UploadFlowPhonePreview: React.FC<UploadH5PreviewProps> = ({
 
 export const TemplatesView: React.FC = () => {
   const {
-    templates,
+    templateCounts,
     roles,
-    refreshTemplates,
+    refreshTemplateCounts,
     isSuperAdmin,
     ownerFilter,
     setOwnerFilter,
@@ -525,6 +526,31 @@ export const TemplatesView: React.FC = () => {
   const [roleFilter, setRoleFilter] = useState<string>('');
   const [kindFilter, setKindFilter] = useState<string>('');
   const [keyword, setKeyword] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [templatePage, setTemplatePage] = useState(1);
+  const [templateRevision, setTemplateRevision] = useState(0);
+  const pageSize = 20;
+  const templateParams = new URLSearchParams({ platform, page: String(templatePage), size: String(pageSize) });
+  if (isSuperAdmin && ownerFilter !== 'all') templateParams.set('owner_id', ownerFilter);
+  if (roleFilter) templateParams.set('role_id', roleFilter);
+  if (kindFilter) templateParams.set('kind', kindFilter);
+  if (searchQuery) templateParams.set('q', searchQuery);
+  const templateList = usePanelQuery<{ items: TemplateItem[]; total: number }>(
+    `/api/admin/templates?${templateParams}`, templateRevision,
+  );
+  const totalPages = Math.max(1, Math.ceil((templateList.data?.total ?? 0) / pageSize));
+  useEffect(() => { setTemplatePage(1); setRoleFilter(''); }, [platform, ownerFilter]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setSearchQuery(keyword.trim()); setTemplatePage(1); }, 250);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+  useEffect(() => {
+    if (templateList.data && templatePage > totalPages) setTemplatePage(totalPages);
+  }, [templateList.data, templatePage, totalPages]);
+  const refreshTemplates = async () => {
+    setTemplateRevision((revision) => revision + 1);
+    await refreshTemplateCounts();
+  };
   const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -658,31 +684,7 @@ export const TemplatesView: React.FC = () => {
     return map;
   }, [roles]);
 
-  const filteredTemplates = useMemo(() => {
-    return templates.filter((t) => {
-      const tplRoleIds = getTemplateRoleIds(t);
-      if (roleFilter && !tplRoleIds.includes(roleFilter)) return false;
-      if (kindFilter) {
-        if (kindFilter === 'notice' && t.kind !== 'notice') return false;
-        if (kindFilter === 'upload' && t.kind === 'notice') return false;
-      }
-      if (keyword.trim()) {
-        const kw = keyword.trim().toLowerCase();
-        const roleNamesText = tplRoleIds
-          .map((rid) => roleMap[rid] || rid)
-          .join(' ')
-          .toLowerCase();
-        if (
-          !t.name.toLowerCase().includes(kw) &&
-          !roleNamesText.includes(kw) &&
-          !t.text_tpl.toLowerCase().includes(kw)
-        ) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [templates, roleFilter, kindFilter, keyword, roleMap]);
+  const filteredTemplates = templateList.data?.items ?? [];
 
   const toggleExpandRow = (id: number) => {
     setExpandedRows((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -1331,7 +1333,7 @@ export const TemplatesView: React.FC = () => {
       {/* 顶部标题与管理员视角（统一标准组件） */}
       <AdminScopeHeader
         title="任务模板管理"
-        badge={`共 ${templates.length} 项任务`}
+        badge={`共 ${templateCounts.total} 项任务`}
         description="支持「通知提醒」与「上传任务（发送提醒文本 + 专属 H5 上传链接）」两大类任务配置。"
         actions={
           !isSuperAdmin ? (
@@ -1377,7 +1379,7 @@ export const TemplatesView: React.FC = () => {
               <Users className="w-3.5 h-3.5 text-slate-400" />
               <select
                 value={roleFilter}
-                onChange={(e) => setRoleFilter(e.target.value)}
+                onChange={(e) => { setRoleFilter(e.target.value); setTemplatePage(1); }}
                 className="bg-transparent text-xs font-medium text-slate-700 outline-none cursor-pointer"
               >
                 <option value="">全部业务角色</option>
@@ -1392,7 +1394,7 @@ export const TemplatesView: React.FC = () => {
             {/* 按照任务类型选择 */}
             <select
               value={kindFilter}
-              onChange={(e) => setKindFilter(e.target.value)}
+              onChange={(e) => { setKindFilter(e.target.value); setTemplatePage(1); }}
               className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-medium text-slate-700 outline-none focus:bg-white focus:border-blue-500 cursor-pointer"
             >
               <option value="">全部任务类型</option>
@@ -1411,7 +1413,7 @@ export const TemplatesView: React.FC = () => {
           </div>
 
           <div className="text-xs text-slate-400">
-            共 <span className="font-bold text-slate-700">{filteredTemplates.length}</span> 项任务
+            共 <span className="font-bold text-slate-700">{templateList.data?.total ?? '—'}</span> 项任务
           </div>
         </div>
 
@@ -1433,7 +1435,7 @@ export const TemplatesView: React.FC = () => {
               {filteredTemplates.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-12 text-center text-slate-400">
-                    当前筛选条件下暂无任务模板。
+                    {templateList.loading ? '正在加载任务模板…' : templateList.error ? '任务模板加载失败' : '当前筛选条件下暂无任务模板。'}
                   </td>
                 </tr>
               ) : (
@@ -1714,6 +1716,16 @@ export const TemplatesView: React.FC = () => {
             </tbody>
           </table>
         </div>
+        {templateList.error && <div className="px-4 py-3 text-sm text-red-700" role="alert">
+          {templateList.error} <button type="button" className={secondaryButton} onClick={() => setTemplateRevision(n => n + 1)}>重试</button>
+        </div>}
+        {(totalPages > 1 || templatePage > 1) && <div className="flex items-center justify-end gap-3 border-t border-slate-100 px-4 py-3 text-xs text-slate-600">
+          <button type="button" className={secondaryButton} disabled={templatePage <= 1 || templateList.loading}
+            onClick={() => setTemplatePage(n => n - 1)}>上一页</button>
+          <span>第 {templatePage} / {Math.max(templatePage, totalPages)} 页</span>
+          <button type="button" className={secondaryButton} disabled={templatePage >= totalPages || templateList.loading}
+            onClick={() => setTemplatePage(n => n + 1)}>下一页</button>
+        </div>}
       </div>
 
       {/* 新建 / 编辑模板弹窗（当选择「上传任务」时自动展开右侧手机端 H5 实时预览） */}

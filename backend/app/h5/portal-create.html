@@ -1234,6 +1234,7 @@
       const departments = scope.departments || [];
       const deptIds = new Set(departments.map(dept => dept.dept_id));
       const children = new Map();
+      const memberGroups = [];
       departments.forEach(dept => {
         const parent = deptIds.has(dept.parent_id) ? dept.parent_id : '';
         if (!children.has(parent)) children.set(parent, []);
@@ -1243,6 +1244,9 @@
         return members.map(member => '<label class="choice"><input type="checkbox" data-phone="' +
           esc(member.phone) + '"><span>' + esc(member.name) + '</span><span class="member-phone">' +
           esc(member.phone.slice(0, 3) + '****' + member.phone.slice(-4)) + '</span></label>').join('');
+      }
+      function lazyMembers(members) {
+        return '<div data-member-group="' + (memberGroups.push(members) - 1) + '"></div>';
       }
       function groupToggle(members, label) {
         return '<label class="choice"><input type="checkbox" data-group="' +
@@ -1257,20 +1261,22 @@
         const members = scope.members.filter(member => member.dept_ids.some(id => ids.has(id)));
         const direct = members.filter(member => member.dept_ids.includes(dept.dept_id));
         return '<details class="branch"><summary><span class="summary-main">' + esc(dept.name) + '<span class="summary-count">' + members.length +
-          ' 人</span></span>' + CHEVRON_SVG + '</summary><div>' + groupToggle(members, '全选本部门及下级') + memberRows(direct) +
+          ' 人</span></span>' + CHEVRON_SVG + '</summary><div>' + groupToggle(members, '全选本部门及下级') + lazyMembers(direct) +
           (children.get(dept.dept_id) || []).map(departmentBranch).join('') + '</div></details>';
       }
-      box.innerHTML = (departments.length ? '<details open><summary><span class="summary-main">按部门选择</span>' + CHEVRON_SVG + '</summary>' +
+      box.innerHTML = '<label class="field">搜索可选成员<input type="search" data-scope-query placeholder="姓名或手机号"></label>' +
+        '<div data-scope-results hidden></div><div data-scope-tree>' +
+        (departments.length ? '<details open><summary><span class="summary-main">按部门选择</span>' + CHEVRON_SVG + '</summary>' +
         (children.get('') || []).map(departmentBranch).join('') + '</details>' : '') +
         ((scope.roles || []).length ? '<details class="member-section"><summary><span class="summary-main">按角色选择</span>' + CHEVRON_SVG + '</summary>' +
           scope.roles.map(role => {
             const members = scope.members.filter(member => member.role_ids.includes(role.role_id));
             return '<details class="branch"><summary><span class="summary-main">' + esc(role.name) + '<span class="summary-count">' + members.length +
-              ' 人</span></span>' + CHEVRON_SVG + '</summary><div>' + groupToggle(members, '全选本角色') + memberRows(members) + '</div></details>';
+              ' 人</span></span>' + CHEVRON_SVG + '</summary><div>' + groupToggle(members, '全选本角色') + lazyMembers(members) + '</div></details>';
           }).join('') + '</details>' : '') +
         '<details class="member-section"' + (!departments.length && !(scope.roles || []).length ? ' open' : '') +
         '><summary><span class="summary-main">全部可选成员<span class="summary-count">' + scope.members.length + ' 人</span></span>' + CHEVRON_SVG + '</summary>' +
-        memberRows(scope.members) + '</details>';
+        '<div data-scope-all></div></details></div>';
       function syncScope() {
         box.querySelectorAll('[data-phone]').forEach(input => {
           input.checked = selected.has(input.dataset.phone);
@@ -1282,6 +1288,44 @@
         });
         count.textContent = '已选 ' + selected.size + ' 人';
       }
+      function showMembers(container, members) {
+        let shown = 0;
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'secondary';
+        function appendPage() {
+          more.remove();
+          container.insertAdjacentHTML('beforeend', memberRows(members.slice(shown, shown + 50)));
+          shown = Math.min(shown + 50, members.length);
+          if (shown < members.length) {
+            more.textContent = '加载更多（已显示 ' + shown + ' / 共 ' + members.length + ' 人）';
+            container.appendChild(more);
+          }
+          syncScope();
+        }
+        container.replaceChildren();
+        more.onclick = appendPage;
+        if (members.length) appendPage();
+        else container.textContent = '没有匹配的可选成员';
+      }
+      const matches = box.querySelector('[data-scope-results]');
+      const tree = box.querySelector('[data-scope-tree]');
+      tree.querySelectorAll('[data-member-group]').forEach(container => {
+        const detail = container.closest('details');
+        detail.addEventListener('toggle', function onFirstOpen() {
+          if (!detail.open) return;
+          showMembers(container, memberGroups[Number(container.dataset.memberGroup)]);
+          detail.removeEventListener('toggle', onFirstOpen);
+        });
+      });
+      box.querySelector('[data-scope-query]').oninput = event => {
+        const q = event.target.value.trim().toLowerCase();
+        tree.hidden = !!q;
+        matches.hidden = !q;
+        if (q) showMembers(matches, scope.members.filter(member =>
+          (member.name || '').toLowerCase().includes(q) || member.phone.includes(q)));
+      };
+      showMembers(box.querySelector('[data-scope-all]'), scope.members);
       box.onchange = event => {
         const input = event.target;
         const phones = input.dataset.phone ? [input.dataset.phone] : (input.dataset.group || '').split(',').filter(Boolean);

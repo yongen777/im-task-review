@@ -107,7 +107,10 @@ def create_portal_router(state, scheduler=None, uploads_dir=None):
                 submitted_date = data.get('date', '')
                 if not isinstance(submitted_date, str) or (submitted_date and date.fromisoformat(submitted_date).isoformat() != submitted_date):
                     raise ValueError
-                rows = p.submission_history(ident, submitted_date=submitted_date, offset=offset)
+                query = data.get('q', '')
+                if not isinstance(query, str):
+                    raise ValueError
+                rows = p.submission_history(ident, submitted_date=submitted_date, q=query.strip(), offset=offset)
                 return {'ok': True, 'items': rows[:30], 'has_more': len(rows) > 30}
             if action == 'history-open':
                 return p.submission_history_link(ident, int(data.get('instance_id', 0)), edit=data.get('edit') is True)
@@ -212,7 +215,7 @@ def create_portal_admin_router(state):
             return JSONResponse({'code': exc.code, 'message': exc.message}, status_code=exc.status_code)
 
     @router.get('/portal-grant-candidates')
-    async def grant_candidate_search(request: Request, platform: str = 'zdxlz', q: str = ''):
+    async def grant_candidate_search(request: Request, platform: str = 'zdxlz', q: str = '', page: int = 1, size: int = 20):
         """可授权成员搜索：本管理员名下已启用且已激活可投递成员。"""
         sess, err = require_session(request, state)
         if err is not None:
@@ -220,7 +223,7 @@ def create_portal_admin_router(state):
         admin = _admin_profile(state, sess)
         try:
             owner = _grant_manage_guard(admin, platform)
-            return {'ok': True, **await asyncio.to_thread(p.grant_candidates, platform, owner, q)}
+            return {'ok': True, **await asyncio.to_thread(p.grant_candidates, platform, owner, q, size, page=page)}
         except BizError as exc:
             return JSONResponse({'code': exc.code, 'message': exc.message}, status_code=exc.status_code)
 

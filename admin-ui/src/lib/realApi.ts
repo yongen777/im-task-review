@@ -574,7 +574,8 @@ export async function realApi<T = any>(method: 'GET' | 'POST' | 'PUT' | 'DELETE'
     return { ok: true, total: Number(d.total ?? 0), items: (d.items || []).map(memberToMock) } as unknown as T;
   }
   if (rawPath === '/api/admin/templates' && method === 'GET') {
-    return { ok: true, items: (d.items || []).map(tplToMock) } as unknown as T;
+    if (new URLSearchParams(queryText).get('names_only') === '1') return d as T;
+    return { ...d, items: (d.items || []).map(tplToMock) } as unknown as T;
   }
   if (rawPath === '/api/admin/logs/reminders') {
     return { ok: true, total: d.total || 0, items: (d.items || []).map(remToMock) } as unknown as T;

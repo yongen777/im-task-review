@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -11,6 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import { api, plainError } from '../../lib/api';
+import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
+import { fieldClass, secondaryButton } from './StatisticsView';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
 import { PendingReviewItem } from '../../lib/types';
@@ -23,14 +25,9 @@ import { PendingReviewItem } from '../../lib/types';
  * 只保留「用户提交待审」。
  */
 
-interface PendingReviewsResponse {
-  ok: boolean;
-  days: number;
-  since: string;
-  limit: number;
-  truncated: { submitted: boolean };
-  submitted: PendingReviewItem[];
-  total: number;
+async function fetchPendingReviews(url: string): Promise<ListPage<PendingReviewItem>> {
+  const result = await api.get<Omit<ListPage<PendingReviewItem>, 'items'> & { submitted: PendingReviewItem[] }>(url);
+  return { ...result, items: result.submitted };
 }
 
 interface Props {
@@ -53,54 +50,24 @@ function fmtMD(ts?: string | null): string {
 export default function PendingReviewPanel({ refreshToken = 0, platform = '', onOpenDetail, onChanged }: Props) {
   const toast = useToast();
   const { isSuperAdmin, ownerFilter } = useAppStore();
-  const [data, setData] = useState<PendingReviewsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState('');
+  const [revision, setRevision] = useState(0);
+  const params = new URLSearchParams({ all_dates: '1', size: '30', q: query.trim() });
+  if (platform) params.set('platform', platform);
+  if (isSuperAdmin && ownerFilter !== 'all') params.set('owner_id', ownerFilter);
+  const results = useLoadMore(`/api/admin/instances/pending-reviews?${params}`, fetchPendingReviews, revision + refreshToken, 200);
+  const { data, loading } = results;
   const [collapsed, setCollapsed] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   /** 行内展开的驳回原因输入 */
   const [rejectingId, setRejectingId] = useState<number | null>(null);
   const [rejectReason, setRejectReason] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const ownerParam =
-        isSuperAdmin && ownerFilter && ownerFilter !== 'all'
-          ? `&owner_id=${encodeURIComponent(ownerFilter)}`
-          : '';
-      const res = await api.get<PendingReviewsResponse>(
-        `/api/admin/instances/pending-reviews?days=7${platform ? `&platform=${encodeURIComponent(platform)}` : ''}${ownerParam}`,
-      );
-      setData(res);
-    } catch (err) {
-      // 待办卡片是辅助信息，拉取失败不打断主流程
-      console.warn('待办拉取失败', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [platform, isSuperAdmin, ownerFilter]);
-
-  useEffect(() => {
-    void load();
-  }, [load, refreshToken]);
-
-  const removeRow = (id: number) => {
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            submitted: prev.submitted.filter((x) => x.id !== id),
-            total: Math.max(0, prev.total - 1),
-          }
-        : prev,
-    );
-  };
-
   const runAction = async (item: PendingReviewItem, fn: () => Promise<unknown>, okText: string) => {
     setBusyId(item.id);
     try {
       await fn();
-      removeRow(item.id);
+      setRevision(n => n + 1);
       setRejectingId(null);
       setRejectReason('');
       toast.success(okText, '已处理');
@@ -134,8 +101,7 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
 
   const total = data?.total ?? 0;
   // 没有待办时整卡隐藏，不占空间
-  if (!loading && total === 0) return null;
-  if (!data && loading) return null;
+  if (!loading && total === 0 && !query && !results.error) return null;
 
   const renderRow = (item: PendingReviewItem) => {
     const busy = busyId === item.id;
@@ -228,14 +194,14 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
     );
   };
 
-  const subCount = data?.submitted.length ?? 0;
+  const subCount = data?.items.length ?? 0;
 
   return (
     <div className="bg-white rounded-2xl border border-amber-200/80 shadow-2xs overflow-hidden">
       <div className="flex items-center justify-between px-4 py-2.5 bg-amber-50/60 border-b border-amber-100">
         <div className="flex items-center gap-2">
           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-          <span className="text-xs font-bold text-amber-900">审核待办（近 {data?.days ?? 7} 天）</span>
+          <span className="text-xs font-bold text-amber-900">审核待办（全部日期）</span>
           <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-white text-amber-700 border border-amber-200 tabular-nums">
             共 {total} 条
           </span>
@@ -243,7 +209,7 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
         </div>
         <div className="flex items-center gap-1.5">
           <button
-            onClick={() => void load()}
+            onClick={() => setRevision(n => n + 1)}
             disabled={loading}
             className="px-2 py-1 rounded-lg text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 hover:border-amber-300 inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
           >
@@ -262,23 +228,29 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
 
       {!collapsed && (
         <div>
+          <div className="px-3 pt-2"><input aria-label="搜索审核待办" placeholder="搜索任务、姓名或手机号"
+            value={query} onChange={(event) => setQuery(event.target.value)} className={fieldClass + ' max-w-xs'} /></div>
           {subCount > 0 && (
             <>
               <div className="px-3 pt-2 pb-1 text-[11px] font-bold text-slate-500 flex items-center gap-1.5">
                 <Clock className="w-3 h-3 text-blue-500" />
                 <span>用户提交待审</span>
-                {data?.truncated.submitted && (
-                  <span className="text-amber-600 font-semibold">（仅显示最近 {data.limit} 条）</span>
-                )}
               </div>
-              {data?.submitted.map((it) => renderRow(it))}
+              {data?.items.map((it) => renderRow(it))}
             </>
           )}
 
-          {total === 0 && (
+          {results.error && <p className="px-3 py-2 text-xs text-red-700" role="alert">
+            {results.error} <button type="button" className={secondaryButton} onClick={results.retry}>重试</button>
+          </p>}
+          {data?.has_more && <div className="px-3 py-2"><button type="button" className={secondaryButton}
+            onClick={results.loadMore} disabled={loading}>
+            {loading ? '加载中…' : `加载更多（已显示 ${subCount} / 共 ${total} 条）`}
+          </button></div>}
+          {total === 0 && !results.error && (
             <div className="px-3 py-6 text-center text-slate-400 text-xs flex items-center justify-center gap-2">
               <Inbox className="w-4 h-4" />
-              <span>近 {data?.days ?? 7} 天没有待审核的事项</span>
+              <span>{loading ? '正在搜索…' : '没有匹配的待审核事项'}</span>
             </div>
           )}
         </div>

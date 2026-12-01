@@ -43,6 +43,7 @@ from ..stats_export import build_stats_xlsx, export_filename
 from ..scheduler import canonical_period_key, period_key
 from ..state import (
     SESSION_TTL_HOURS,
+    TEMPLATE_ROLE_MATCH_SQL,
     BizError,
     StateStore,
     calc_resubmit_deadline,
@@ -1351,6 +1352,8 @@ def create_admin_router(
         q: Optional[str] = None,
         platform: Optional[str] = None,
         limit: int = 50,
+        page: int = 1,
+        size: Optional[int] = None,
         role_id: Optional[str] = None,
     ):
         """全局搜索**已激活**成员：激活关系（delivery_target）全平台共享，跨管理员免二次激活。"""
@@ -1370,10 +1373,13 @@ def create_admin_router(
             if _plat and _plat != role["platform"]:
                 return error_response(400, "VALIDATION_FAILED", "角色不属于所选办公软件")
             _plat = role["platform"]
+        if not _plat and not _is_super_admin(_admin):
+            allowed = _admin.get("allowed_platforms") or []
+            _plat = state.platform if state.platform in allowed else next(iter(allowed), state.platform)
         if not _platform_allowed(_admin, _plat):
             return error_response(403, "PLATFORM_NOT_ALLOWED", "当前账号未被授权该办公软件平台")
-        items = state.search_global_activated(q=q or "", platform=_plat or None, limit=limit, role_id=role_id)
-        return {"ok": True, "items": items}
+        return {"ok": True, **state.page_global_activated(q=q or "", platform=_plat or None,
+                                                          size=limit if size is None else size, page=page, role_id=role_id)}
 
     # ==================================================================
     # §9.2 任务模板接口
@@ -1388,6 +1394,8 @@ def create_admin_router(
         size: int = 20,
         platform: Optional[str] = None,
         owner_id: Optional[str] = None,
+        role_id: Optional[str] = None,
+        names_only: bool = False,
     ):
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:
@@ -1396,11 +1404,17 @@ def create_admin_router(
 
         enabled_bool = _parse_optional_bool(enabled)
         _admin = _admin_profile(state, sess)
+        if not platform and not _is_super_admin(_admin) and len(_admin.get("allowed_platforms") or []) == 1:
+            platform = _admin["allowed_platforms"][0]
+        if not _platform_allowed(_admin, platform):
+            return error_response(403, "PLATFORM_NOT_ALLOWED", "当前账号未被授权该办公软件平台")
         res = state.list_templates(
             q=q, kind=kind, enabled=enabled_bool, page=page, size=size, platform=platform,
-            owner_id=_owner_filter(_admin, owner_id),
+            owner_id=_owner_filter(_admin, owner_id), role_id=role_id, names_only=names_only,
         )
-        return {"ok": True, "total": res["total"], "items": res["items"]}
+        listed_page, listed_size = _clamp_page_size(page, size)
+        return {"ok": True, **res, "page": listed_page, "size": listed_size,
+                "has_more": listed_page * listed_size < res["total"]}
 
     @router.get(PERSONAL_INBOX_TOKEN_PATH)
     @router.post(PERSONAL_INBOX_TOKEN_PATH + "/rotate")
@@ -2064,7 +2078,8 @@ def create_admin_router(
 
     # ── 全平台成员池（2026-11-05）：超管按「人」管理的全局名册，操作全局同步到所有管理员名下 ──
     @router.get("/member-pool")
-    async def list_member_pool(request: Request, q: Optional[str] = None, size: int = 500, platform: Optional[str] = None):
+    async def list_member_pool(request: Request, q: Optional[str] = None, size: int = 50,
+                               platform: Optional[str] = None, page: int = 1):
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:
             return err
@@ -2072,7 +2087,7 @@ def create_admin_router(
         forbidden = _require_super(state, sess)
         if forbidden is not None:
             return forbidden
-        return {"ok": True, "items": state.list_member_pool(q=q or "", size=size, platform=platform)}
+        return {"ok": True, **state.page_member_pool(q=q or "", size=size, platform=platform, page=page)}
 
     @router.put("/member-pool/{phone}/status")
     async def member_pool_set_status(phone: str, request: Request, platform: Optional[str] = None):
@@ -2171,18 +2186,20 @@ def create_admin_router(
         source_key: Optional[str] = None,
         period_key: Optional[str] = None,
         limit: int = 50,
+        page: int = 1,
+        size: Optional[int] = None,
     ):
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:
             return err
         try:
-            items = state.list_data_snapshots(
-                source_key=source_key, period_key=period_key, limit=limit,
+            result = state.list_data_snapshots(
+                source_key=source_key, period_key=period_key, limit=limit if size is None else size, page=page,
                 owner_id=_owner_filter(_admin_profile(state, sess), None),
             )
         except BizError as exc:
             return biz_error_response(exc)
-        return {"ok": True, "total": len(items), "items": items}
+        return {"ok": True, **result}
 
     @router.post("/data-snapshots")
     async def upsert_data_snapshot(request: Request):
@@ -2540,7 +2557,11 @@ def create_admin_router(
             return {"ok": True, "platform": plat, "configured": True,
                     "items": [{"dept_id": root["dept_id"], "name": root["name"],
                                "has_children": True, "user_count": root["user_count"]}]}
-        children = zdxlz_c.department_children(parent)
+        from ..channels.zdxlz_contacts import DirectoryPaginationError
+        try:
+            children = zdxlz_c.department_children(parent)
+        except DirectoryPaginationError as exc:
+            return error_response(502, "DIRECTORY_INCOMPLETE", str(exc))
         # has_children：子部门 ≤30 个时并行探一层；超过则返回 None（前端下钻时判定）
         def _has_children(did: str) -> Optional[bool]:
             try:
@@ -2576,6 +2597,14 @@ def create_admin_router(
         dept = str(dept_id or "").strip()
         if not dept:
             return error_response(400, "VALIDATION_FAILED", "dept_id 必填")
+        if role_id:
+            role = state.get_role(role_id)
+            if not role:
+                return error_response(404, "NOT_FOUND", "角色不存在")
+            if not _is_super_admin(_admin) and role["owner_id"] != int(_admin.get("id") or 0):
+                return error_response(403, "FORBIDDEN_OWNER", "该角色分组不属于当前管理员")
+            if role["platform"] != plat:
+                return error_response(400, "VALIDATION_FAILED", "角色不属于所选办公软件")
         role_phones = state.role_member_phones(role_id) if role_id else set()
         label = str(dept_name or "").strip()
 
@@ -2598,7 +2627,11 @@ def create_admin_router(
         if zdxlz_c is None:
             return {"ok": True, "platform": plat, "configured": False, "items": [],
                     "message": "密信通讯录客户端未装配（检查通道凭证）"}
-        raw = zdxlz_c.dept_users_all(dept)
+        from ..channels.zdxlz_contacts import DirectoryPaginationError
+        try:
+            raw = zdxlz_c.dept_users_all(dept)
+        except DirectoryPaginationError as exc:
+            return error_response(502, "DIRECTORY_INCOMPLETE", str(exc))
         # 2026-11-11 部门口径：dept_path = 官方完整组织路径（dept/get.full_name，段分隔统一 "/"）；
         # 末级部门（department）用于展示，全路径用于层级统计归集（「云中台」要把直属+下级都卷进来）
         dept_info = zdxlz_c.get_department(dept) or {}
@@ -2609,7 +2642,7 @@ def create_admin_router(
                   "dept_path": dept_path,
                   "already_in_role": str(u.get("phone") or "").strip() in role_phones}
                  for u in raw]
-        items.sort(key=lambda x: str(x.get("name") or ""))
+        items.sort(key=lambda x: (str(x.get("name") or ""), str(x.get("phone") or ""), str(x.get("external_id") or "")))
         return {"ok": True, "platform": plat, "configured": True, "items": items, "total": len(items)}
 
     @router.post("/roles/{role_id}/import-from-org")
@@ -2646,7 +2679,11 @@ def create_admin_router(
                 zdxlz_c = getattr(state, "contacts", None)
                 if zdxlz_c is None:
                     return error_response(400, "NOT_CONFIGURED", "密信通讯录客户端未装配")
-                raw = zdxlz_c.dept_users_all(dept_id)
+                from ..channels.zdxlz_contacts import DirectoryPaginationError
+                try:
+                    raw = zdxlz_c.dept_users_all(dept_id)
+                except DirectoryPaginationError as exc:
+                    return error_response(502, "DIRECTORY_INCOMPLETE", str(exc))
                 dept_path = str((zdxlz_c.get_department(dept_id) or {}).get("full_name") or "").replace("|", "/")
             for u in raw:
                 users.append({"name": u.get("name"), "phone": u.get("phone"),
@@ -2812,7 +2849,9 @@ def create_admin_router(
         return {"ok": True, "total": res["total"], "page": page, "size": size, "items": res["items"]}
 
     @router.get("/instances/pending-reviews")
-    async def pending_reviews(request: Request, days: int = 7, platform: Optional[str] = None):
+    async def pending_reviews(request: Request, days: int = 7, platform: Optional[str] = None,
+                              owner_id: Optional[str] = None, page: int = 1, size: int = 100,
+                              all_dates: bool = False, q: str = ""):
         """跨日期的「待我处理」聚合：用户提交待审。
 
         为什么需要单开一个接口：实例列表的 period_key 是**单日精确匹配**，
@@ -2824,36 +2863,40 @@ def create_admin_router(
             return err
         assert sess is not None
 
-        try:
-            d = max(1, min(int(days or 7), 90))
-        except Exception:  # noqa: BLE001
-            d = 7
-        # 用户口径：自然日口径（今天往前数 d 天，含今天），不是滚动 7×24h
-        start_dt = (state.now() - timedelta(days=d - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        start_s = format_dt(start_dt)
-        limit = 100
-        plat_sql = ""
-        plat_params: List[Any] = []
-        if (platform or "").strip():
-            # 2026-11-02：审核待办按任务归属平台（模板角色平台）过滤，不再按成员绑定。
-            plat_sql = ("AND EXISTS (SELECT 1 FROM role r WHERE r.platform = ? "
-                        "AND instr(t.role_ids, r.role_id) > 0) ")
-            plat_params = [platform.strip().lower()]
-        owner_id = _owner_filter(_admin_profile(state, sess), None)
-        scope_sql, scope_params = ("AND i.owner_id = ? ", [owner_id]) if owner_id is not None else ("", [])
-        base = (
-            # name_snap 是实例表列名，前端统一叫 member_name_snap，这里直接给别名省一层换算
-            "SELECT i.*, i.name_snap AS member_name_snap, t.name AS template_name, "
-            "t.kind AS template_kind, t.need_review "
-            "FROM task_instance i JOIN task_template t ON t.template_id = i.template_id "
-            "WHERE t.enabled = 1 AND t.deleted = 0 AND t.need_review = 1 "
+        admin = _admin_profile(state, sess)
+        if not platform and not _is_super_admin(admin) and len(admin.get("allowed_platforms") or []) == 1:
+            platform = admin["allowed_platforms"][0]
+        if not _platform_allowed(admin, platform):
+            return error_response(403, "PLATFORM_NOT_ALLOWED", "当前账号未被授权该办公软件平台")
+        d = max(1, min(days or 7, 90))
+        page, size = _clamp_page_size(page, size)
+        start_s = None if all_dates else format_dt(
+            (state.now() - timedelta(days=d - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
         )
-        with state.lock:
+        filters = ["t.enabled = 1", "t.deleted = 0", "t.need_review = 1", "i.status = 'submitted'"]
+        params: List[Any] = []
+        if start_s:
+            filters.append("COALESCE(i.submitted_at, i.created_at) >= ?")
+            params.append(start_s)
+        if (platform or "").strip():
+            filters.append(f"EXISTS (SELECT 1 FROM role r WHERE r.platform = ? AND {TEMPLATE_ROLE_MATCH_SQL})")
+            params.append(platform.strip().lower())
+        scope = _owner_filter(admin, owner_id)
+        if scope is not None:
+            filters.append("i.owner_id = ?")
+            params.append(scope)
+        if q.strip():
+            filters.append("(LOCATE(?, i.name_snap) > 0 OR LOCATE(?, i.phone) > 0 OR LOCATE(?, t.name) > 0)")
+            params.extend([q.strip()] * 3)
+        base = (
+            " FROM task_instance i JOIN task_template t ON t.template_id = i.template_id WHERE " + " AND ".join(filters)
+        )
+        with state.conn:
+            total = state.conn.execute("SELECT COUNT(*) AS n" + base, tuple(params)).fetchone()["n"]
             sub_rows = state.conn.execute(
-                base + "AND i.status = 'submitted' AND COALESCE(i.submitted_at, i.created_at) >= ? "
-                       + scope_sql + plat_sql +
-                       "ORDER BY COALESCE(i.submitted_at, i.created_at) DESC, i.id DESC LIMIT ?",
-                (start_s, *scope_params, *plat_params, limit + 1),
+                "SELECT i.*, i.name_snap AS member_name_snap, t.name AS template_name, t.kind AS template_kind, t.need_review"
+                + base + " ORDER BY COALESCE(i.submitted_at, i.created_at) DESC, i.id DESC LIMIT ? OFFSET ?",
+                (*params, size, (page - 1) * size),
             ).fetchall()
 
         def _row(r):
@@ -2863,15 +2906,14 @@ def create_admin_router(
             d0["need_review"] = bool(d0.get("need_review", 0))
             return d0
 
-        subs = [_row(r) for r in sub_rows]
         return {
             "ok": True,
-            "days": d,
+            "days": None if all_dates else d,
             "since": start_s,
-            "limit": limit,
-            "truncated": {"submitted": len(subs) > limit},
-            "submitted": subs[:limit],
-            "total": min(len(subs), limit),
+            "limit": size, "size": size, "page": page, "has_more": page * size < total,
+            "truncated": {"submitted": page * size < total},
+            "submitted": [_row(r) for r in sub_rows],
+            "total": total,
         }
 
     @router.get("/instances/{instance_id}")
@@ -3360,6 +3402,9 @@ def create_admin_router(
         template_id: Optional[str] = None,
         period_key: Optional[str] = None,
         owner_id: Optional[str] = None,
+        red_list_page: int = 1,
+        red_list_size: int = 50,
+        q: str = "",
     ):
         """2026-11-13 冲刺模块三：多维自适应统计看板。
 
@@ -3378,6 +3423,7 @@ def create_admin_router(
             owner_id=effective_owner,
             template_id=(template_id or "").strip() or None,
             period_key=(period_key or "").strip() or None,
+            red_list_limit=red_list_size, red_list_page=red_list_page, red_list_query=q,
         )
         return {"ok": True, "scope_owner_id": effective_owner, **data}
 

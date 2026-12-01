@@ -1438,7 +1438,31 @@
     function shanghaiToday() {
       return new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
     }
-    let historyDate = '';
+    let historyDate = '', historyQuery = '';
+    let todoQuery = '', adhocQuery = '', publishedQuery = '';
+
+    function bindListSearch(input, items, empty, onQuery) {
+      const apply = () => {
+        const query = input.value.trim().toLowerCase();
+        onQuery(query);
+        let count = 0;
+        items.forEach(item => {
+          const title = item.dataset.searchText || item.querySelector('h3')?.textContent || '';
+          const match = title.toLowerCase().includes(query);
+          item.classList.toggle('hidden', !match);
+          if (match) count += 1;
+        });
+        empty.classList.toggle('hidden', count > 0 || !query);
+      };
+      input.oninput = apply;
+      apply();
+    }
+
+    function taskSearch(value) {
+      return '<label class="history-filter"><input type="search" data-task-search aria-label="搜索任务名称" ' +
+        'placeholder="搜索任务名称" value="' + esc(value) + '"></label>' +
+        '<div class="card empty hidden" data-no-match role="status">没有匹配的任务</div>';
+    }
     const historyCalendar = document.getElementById('history-calendar');
     const calendarYear = document.getElementById('calendar-year');
     const calendarMonth = document.getElementById('calendar-month');
@@ -1512,16 +1536,25 @@
 
     async function showHistory(offset = 0, previousItems = []) {
       const date = historyDate;
+      const q = historyQuery;
       const section = document.createElement('section');
       section.id = 'home-history';
       section.innerHTML = '<div class="row section-row"><h2>我的提交记录</h2></div>' +
         '<div class="history-filter"><span>日期</span><button type="button" class="secondary history-date-trigger" ' +
         'data-history-date aria-haspopup="dialog"><span>' + (date ? displayHistoryDate(date) : '全部日期') + '</span>' + CHEVRON_SVG +
         '</button>' + (date ? '<button type="button" class="secondary" data-history-all>清除</button>' : '') + '</div>' +
+        '<form class="history-filter" data-history-search><input type="search" aria-label="搜索提交记录的任务名称" ' +
+        'placeholder="搜索任务名称" value="' + esc(q) + '"><button type="submit" class="secondary">搜索</button></form>' +
         '<div data-history-results>' + historyCards(previousItems, true) + '<div class="card empty">正在读取提交记录…</div></div>';
       section.querySelector('[data-history-date]').onclick = openHistoryCalendar;
       const clear = section.querySelector('[data-history-all]');
       if (clear) clear.onclick = () => chooseHistoryDate('');
+      const search = section.querySelector('[data-history-search]');
+      search.onsubmit = event => {
+        event.preventDefault();
+        historyQuery = search.querySelector('input').value.trim();
+        showHistory();
+      };
       const previous = document.getElementById('home-history');
       if (previous) previous.replaceWith(section); else main.appendChild(section);
       if (jumpToHistory) {
@@ -1531,12 +1564,12 @@
       const results = section.querySelector('[data-history-results]');
       bindHistory(results);
       try {
-        const result = await api('history', date ? { offset, date } : { offset });
+        const result = await api('history', { offset, date, q });
         if (!section.isConnected) return;
         const items = result.items || [];
         const matched = [...previousItems, ...items];
         results.innerHTML = (matched.length ? historyCards(matched, true) : '<div class="card empty">' +
-          (date ? '这一天暂无提交记录' : '暂无提交记录') + '</div>') +
+          (q ? '没有匹配的提交记录' : date ? '这一天暂无提交记录' : '暂无提交记录') + '</div>') +
           (result.has_more ? '<div class="pager"><button type="button" class="secondary">加载更多</button></div>' : '');
         bindHistory(results);
         const more = results.querySelector('.pager button');
@@ -1640,9 +1673,11 @@
       if (todoView === 'todo') {
         body.id = 'home-todos';
         body.innerHTML = (info.todos?.length
-          ? info.todos.map(row => todoCard(row, true)).join('')
+          ? taskSearch(todoQuery) + info.todos.map(row => todoCard(row, true)).join('')
           : '<div class="card empty">当前暂无待办</div>');
         bindTodoCards(body, focusKey);
+        if (info.todos?.length) bindListSearch(body.querySelector('[data-task-search]'), body.querySelectorAll('article'),
+          body.querySelector('[data-no-match]'), value => { todoQuery = value; });
       }
       main.replaceChildren(head, body);
       if (todoView === 'history') showHistory();
@@ -1679,9 +1714,11 @@
       list.innerHTML =
         '<div class="row section-row"><h2>自主上报事项</h2>' +
         '<span class="section-count">' + rows.length + ' 项</span></div>' +
-        (rows.length ? rows.map(row => todoCard(row, false)).join('')
+        (rows.length ? taskSearch(adhocQuery) + rows.map(row => todoCard(row, false)).join('')
           : '<div class="card empty">当前暂无可自主上报的任务事项</div>');
       bindTodoCards(list, focusKey);
+      if (rows.length) bindListSearch(list.querySelector('[data-task-search]'), list.querySelectorAll('article'),
+        list.querySelector('[data-no-match]'), value => { adhocQuery = value; });
     }
 
     const tabs = document.querySelectorAll('[data-tab]');
@@ -1709,7 +1746,8 @@
     async function creator() {
       setPageBack(null);
       main.innerHTML = '<div class="row section-row"><h2>我发布的任务</h2>' +
-        '<button type="button" id="new" class="primary">新建并发布任务</button></div><div id="tasks"><div class="card empty">正在加载统计…</div></div>';
+        '<button type="button" id="new" class="primary">新建并发布任务</button></div>' + taskSearch(publishedQuery) +
+        '<div id="tasks"><div class="card empty">正在加载统计…</div></div>';
       /* 2026-11-23：新建任务改走独立全屏页（上传任务 / 通知提醒双模），不再嵌在统计上方。 */
       document.getElementById('new').onclick = () => {
         location.href = prefix + '/h5/portal-create#t=' + token;
@@ -1763,7 +1801,9 @@
       const capPct = progressTotal > 0 ? Math.min(100, Math.round((progressDone / progressTotal) * 100)) : 0;
       container.innerHTML = kpis + '<div class="progress-wrap"><div class="progress-head"><span>' + progressHead + '</span><span>' +
         progressDone + ' / ' + progressTotal + ' · ' + capPct + '%</span></div><progress class="progress" aria-label="' + progressHead + '" value="' +
-        progressDone + '" max="' + Math.max(progressTotal, 1) + '"></progress></div>' + period.members.map(member => {
+        progressDone + '" max="' + Math.max(progressTotal, 1) + '"></progress></div>' +
+        '<label class="history-filter"><input type="search" data-member-search aria-label="搜索统计成员" placeholder="搜索姓名或手机号"></label>' +
+        '<p class="muted hidden" data-no-match>没有匹配的成员</p>' + period.members.map(member => {
           let status, tagClass;
           if (isNotice && receiptMode) {
             status = member.replied ? '已回复' : '待回复';
@@ -1791,10 +1831,13 @@
               attachments.map((ref, index) => '<button type="button" class="secondary" data-ref="' + esc(ref) +
                 '">' + ATTACHMENT_ICON_SVG + '<span>查看附件 ' + (index + 1) + '</span></button>').join('') + '</div>' : (!submission.note ? '<p class="muted">已提交</p>' : '')) +
             '</div>' : '<div class="member-body"><p class="muted">暂无提交内容</p></div>';
-          return '<details class="member-detail" data-member="' + esc(member.id) + '"' +
+          return '<details class="member-detail" data-member="' + esc(member.id) + '" data-search-text="' +
+            esc((member.name_snap || '') + ' ' + (member.phone || '')) + '"' +
             (opened.has(String(member.id)) ? ' open' : '') + '><summary><span class="summary-main">' +
             esc(member.name_snap) + '<span class="tag ' + tagClass + '">' + status + '</span></span>' + CHEVRON_SVG + '</summary>' + content + '</details>';
         }).join('');
+      bindListSearch(container.querySelector('[data-member-search]'), container.querySelectorAll('[data-member]'),
+        container.querySelector('[data-no-match]'), () => {});
       container.querySelectorAll('[data-ref]').forEach(button => {
         button.onclick = async () => {
           button.disabled = true;
@@ -1846,6 +1889,8 @@
             '</select></label><div data-period-panel></div>' : '</h3><p class="muted" style="margin:8px 0 0;">等待首个执行周期</p>') +
           '</article>').join('') || '<div class="card empty">还没有发布任务</div>';
         const tasks = new Map(result.items.map(task => [task.task_id, task]));
+        bindListSearch(main.querySelector('[data-task-search]'), el.querySelectorAll('article'),
+          main.querySelector('[data-no-match]'), value => { publishedQuery = value; });
         el.querySelectorAll('[data-period-task]').forEach(select => {
           const task = tasks.get(select.dataset.periodTask);
           const saved = previous.get(task.task_id);
