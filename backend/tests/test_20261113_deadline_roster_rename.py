@@ -13,9 +13,6 @@
 三、H5 提交成功：绿色「✅ 提交成功！」反馈 + 900ms 后自动关窗（微信 WebView 四条路径）
     + 宿主拦截时切换全屏完成视图「✅ 提交成功，可安全关闭页面」。
 
-四、统计看板重设计数据源：GET /stats/roster 单任务当期全量「已交/未交」名单
-    （已交排前；owner 隔离与 /stats/dashboard 同口径），供 15 秒自动刷新实时进度。
-
 绝对时刻 fake clock + 内存假件，零真实网络。
 """
 from __future__ import annotations
@@ -220,80 +217,3 @@ def test_task_html_success_toast_and_detail_contract() -> None:
     ):
         assert marker in src
     assert "WeixinJSBridge.call" not in src
-
-
-# ═══════════════════ 四、统计看板 · 实时名单接口 ═══════════════════
-
-def test_stats_roster_reported_and_missing() -> None:
-    """单任务当期实时名单：已交（提交时间）在前、未交（状态/截止）在后；owner 隔离口径生效。"""
-    store, app, sa, sub, sched, ntf, tpl_id = _setup()
-    try:
-        _push(store, sched, tpl_id, datetime(2026, 11, 13, 15, 0, 0))
-        # 2026-11-20 切期改造：单执行日月度模板 → 归属月周期（period_key=2026-11）
-        inst_a = next(i for i in store.list_instances_for_period(tpl_id, "2026-11")
-                      if i["phone"] == PHONE_A)
-        raw = store.issue_h5_token(PHONE_A, tpl_id, "2026-11", inst_a["id"])
-        res = store.submit_h5_task(raw_token=raw, fields={"n": 5})
-        assert res["status"] in ("submitted", "approved"), res
-
-        r = sub.get(f"/api/admin/stats/roster?template_id={tpl_id}&period_key=2026-11")
-        assert r.status_code == 200, r.text
-        body = r.json()
-        assert body["total"] == 3, body
-        assert body["scope_owner_id"] == 2, body
-        items = body["items"]
-        assert len(items) == 3
-        # 已交排前
-        assert items[0]["phone"] == PHONE_A, items
-        assert items[0]["status"] in ("submitted", "approved"), items[0]
-        assert items[0]["submitted_at"], items[0]
-        assert items[0]["late_submit"] is False, items[0]
-        by = {i["phone"]: i for i in items}
-        for p in (PHONE_B, PHONE_C):
-            assert by[p]["status"] == "pending", by[p]
-            assert by[p]["deadline_at"] == "2026-11-30 17:00:00", by[p]
-            assert by[p]["submitted_at"] is None, by[p]
-    finally:
-        store.close()
-
-
-def test_stats_roster_status_roundtrip() -> None:
-    """状态原样回传：approved/overdue/cancelled 各自呈现（前端据此分「已交/未交/其他」三栏）。"""
-    store, app, sa, sub, sched, ntf, tpl_id = _setup()
-    try:
-        _push(store, sched, tpl_id, datetime(2026, 11, 13, 15, 0, 0))
-        with store.lock, store.conn:
-            store.conn.execute(
-                "UPDATE task_instance SET status='approved', submitted_at=? "
-                "WHERE template_id=? AND phone=?", ("2026-11-13 15:05:00", tpl_id, PHONE_A))
-            store.conn.execute(
-                "UPDATE task_instance SET status='overdue' WHERE template_id=? AND phone=?",
-                (tpl_id, PHONE_B))
-            store.conn.execute(
-                "UPDATE task_instance SET status='cancelled' WHERE template_id=? AND phone=?",
-                (tpl_id, PHONE_C))
-        r = sub.get(f"/api/admin/stats/roster?template_id={tpl_id}&period_key=2026-11")
-        body = r.json()
-        by = {i["phone"]: i for i in body["items"]}
-        assert by[PHONE_A]["status"] == "approved" and by[PHONE_A]["submitted_at"] == "2026-11-13 15:05:00"
-        assert by[PHONE_B]["status"] == "overdue"
-        assert by[PHONE_C]["status"] == "cancelled"
-        assert body["items"][0]["phone"] == PHONE_A, "已交（approved）必须排最前"
-    finally:
-        store.close()
-
-
-def test_stats_roster_requires_template_and_period_filters() -> None:
-    """未选任务 → 空名单；按 period_key 过滤只回当期实例。"""
-    store, app, sa, sub, sched, ntf, tpl_id = _setup()
-    try:
-        _push(store, sched, tpl_id, datetime(2026, 11, 13, 15, 0, 0))
-        _push(store, sched, tpl_id, datetime(2026, 11, 14, 15, 0, 0))  # 同归属月（2026-11）再推一遍
-        r0 = sub.get("/api/admin/stats/roster")
-        assert r0.status_code == 200 and r0.json()["total"] == 0, r0.text
-        r1 = sub.get(f"/api/admin/stats/roster?template_id={tpl_id}&period_key=2026-11")
-        assert r1.json()["total"] == 3, r1.text  # 月周期按人去重：两推仍是 3 人
-        r2 = sub.get(f"/api/admin/stats/roster?template_id={tpl_id}")
-        assert r2.json()["total"] == 3, r2.text
-    finally:
-        store.close()

@@ -138,9 +138,9 @@ def test_pending_reviews_and_h5_history_reach_older_rows(ctx):
     assert history(q='很早以前', date='2026-11-17')['items'] == []
 
 
-def test_data_snapshots_and_dashboard_report_complete_totals(ctx):
+def test_data_snapshots_report_complete_totals(ctx):
     store, _, _, _, owner, _, tpl, _ = ctx
-    tid, own = tpl['template_id'], tpl['owner_id']
+    tid = tpl['template_id']
     stamp = '2026-11-10 08:00:00'
     store.conn.executemany(
         "INSERT INTO data_snapshot(source_key,period_key,values_json,updated_at) VALUES (?,?,'{}',?)",
@@ -149,18 +149,19 @@ def test_data_snapshots_and_dashboard_report_complete_totals(ctx):
     api = '/api/admin/data-snapshots'
     assert len(collect(owner, api, 'items', 'period_key', 200, source_key=tid)) == 205
     assert get(owner, api, source_key='outside')['total'] == 0
-    store.conn.executemany(
-        "INSERT INTO task_instance(template_id,phone,name_snap,period_key,status,deadline_at,owner_id,created_at) "
-        "VALUES (?,?,?,?, 'overdue',?,?,?)",
-        [(tid, f'1377000{i:04d}', '末行督办' if i == 50 else '在册督办', '2026-11-10', stamp, own, stamp)
-         for i in range(51)],
-    )
-    path = '/api/admin/stats/dashboard'
-    first = get(owner, path)
-    second = get(owner, path, red_list_page=2)
-    assert len(first['red_list']) == 50 and first['red_list_has_more'] and first['red_list_total'] == 51
-    assert [r['name'] for r in second['red_list']] == ['末行督办']
-    assert get(owner, path, q='末行督办')['red_list_total'] == 1
+
+
+def test_retired_statistics_routes_return_404_and_current_panel_still_works(ctx):
+    _, _, _, admin, owner, _, tpl, instance = ctx
+    params = {'template_id': tpl['template_id'], 'period_key': instance['period_key'], 'platform': 'zdxlz'}
+    for client in (owner, admin):
+        for path in ('/api/admin/stats/dashboard', '/api/admin/stats/roster'):
+            response = client.get(path, params=params)
+            assert response.status_code == 404, response.text
+    tasks = get(owner, '/api/admin/stats-panel/tasks', platform='zdxlz')['items']
+    assert {task['template_id'] for task in tasks} == {tpl['template_id']}
+    assert get(owner, '/api/admin/stats-panel/overview', **params)['mode'] == 'periodic'
+    assert get(owner, '/api/admin/stats', **params)['stats']['total'] == 1
 
 
 @pytest.mark.parametrize('broken_page', [None, 51])
