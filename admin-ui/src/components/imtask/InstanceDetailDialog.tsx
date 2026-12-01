@@ -20,6 +20,8 @@ export interface StatusOption {
   label: string;
 }
 
+const OVERDUE_LABEL = '已逾期';
+
 export const NOTICE_STATUS_OPTIONS: StatusOption[] = [
   { value: 'push_pending', label: '待推送' },
   { value: 'sent', label: '已送达' },
@@ -36,7 +38,7 @@ export const UPLOAD_STATUS_OPTIONS: StatusOption[] = [
   { value: 'done', label: '已完成' },
   { value: 'done_admin', label: '已完成（管理员代交）' },
   { value: 'rejected', label: '已驳回（待重交）' },
-  { value: 'overdue', label: '已逾期未交' },
+  { value: 'overdue', label: OVERDUE_LABEL },
   { value: 'expired', label: '已失效' },
   { value: 'cancelled', label: '已取消' },
 ];
@@ -132,7 +134,7 @@ const REFINED_STATUS_META: Record<RefinedInstanceStatus, { label: string; classN
     icon: <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />,
   },
   overdue: {
-    label: '已逾期未交',
+    label: OVERDUE_LABEL,
     className: 'bg-amber-50 text-amber-800 border-amber-200',
     icon: <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />,
   },
@@ -786,7 +788,7 @@ export function InstanceDetailDialog({
             {/* 1. 基础信息卡片（接收人带上角色）
                 2026-11-23 顶部时间字段统一：
                 · 推送类（定时/立即上传、定时/立即通知、回执通知）→「送达时间」（未推送显示待推送）
-                  +「提交时间 / 回执确认时间」（未完成/未回复显示 —）+ 有截止则展示「截止时间」；
+                  +「提交时间 / 回执确认时间」+ 有截止则展示「截止时间」；
                 · 纯广播通知（未开启回执）→ 只显示「送达时间」，不渲染「回执确认时间」
                   （2026-11-23 审计修补：避免误显示「回执确认时间：未回复」）；
                 · 自主上报（无推送环节）→ 不显示送达时间，仅展示「提交时间」。 */}
@@ -798,6 +800,8 @@ export function InstanceDetailDialog({
               const deadlineRaw = String(inst.deadline_at || '');
               const hasDeadline = !isNotice && !isAdhoc && !!deadlineRaw && !deadlineRaw.startsWith('9999-12-31');
               const confirmAt = isNotice ? (inst.receipt_at || null) : (inst.submitted_at || null);
+              const overdue = !isNotice && refineInstanceStatus(inst) === 'overdue';
+              const missingConfirmation = isNotice ? '未回复' : overdue ? OVERDUE_LABEL : '未完成';
               const gridCols = isAdhoc
                 ? 'sm:grid-cols-3'
                 : isNotice
@@ -836,7 +840,7 @@ export function InstanceDetailDialog({
                 <div className="font-mono text-slate-700 mt-0.5">
                   {confirmAt
                     ? <span title={isNotice ? '成员完成回执确认的时间' : '成员提交任务的时间'}>{confirmAt}</span>
-                    : <span className="text-slate-400">{isNotice ? '未回复' : '未完成'}</span>}
+                    : <span className={overdue ? 'text-amber-700' : 'text-slate-400'}>{missingConfirmation}</span>}
                 </div>
               </div>}
               {hasDeadline && (

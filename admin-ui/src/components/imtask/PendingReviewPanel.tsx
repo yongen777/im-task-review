@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -52,11 +52,17 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
   const { isSuperAdmin, ownerFilter } = useAppStore();
   const [query, setQuery] = useState('');
   const [revision, setRevision] = useState(0);
-  const params = new URLSearchParams({ all_dates: '1', size: '30', q: query.trim() });
+  const search = query.trim();
+  const scope = `${platform}/${isSuperAdmin ? ownerFilter : ''}`;
+  const [populatedScope, setPopulatedScope] = useState<string | null>(null);
+  const params = new URLSearchParams({ all_dates: '1', size: '30', q: search });
   if (platform) params.set('platform', platform);
   if (isSuperAdmin && ownerFilter !== 'all') params.set('owner_id', ownerFilter);
   const results = useLoadMore(`/api/admin/instances/pending-reviews?${params}`, fetchPendingReviews, revision + refreshToken, 200);
   const { data, loading } = results;
+  useEffect(() => {
+    if (!search && data) setPopulatedScope(data.total > 0 ? scope : null);
+  }, [search, data, scope]);
   const [collapsed, setCollapsed] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   /** 行内展开的驳回原因输入 */
@@ -100,8 +106,8 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
   };
 
   const total = data?.total ?? 0;
-  // 没有待办时整卡隐藏，不占空间
-  if (!loading && total === 0 && !query && !results.error) return null;
+  const hasReviews = data ? total > 0 : populatedScope === scope;
+  if (!hasReviews && !search && !results.error) return null;
 
   const renderRow = (item: PendingReviewItem) => {
     const busy = busyId === item.id;
@@ -203,9 +209,9 @@ export default function PendingReviewPanel({ refreshToken = 0, platform = '', on
           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
           <span className="text-xs font-bold text-amber-900">审核待办（全部日期）</span>
           <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-white text-amber-700 border border-amber-200 tabular-nums">
-            共 {total} 条
+            共 {data?.total ?? '…'} 条
           </span>
-          <span className="text-[11px] text-slate-500">用户提交 {subCount}</span>
+          {data && <span className="text-[11px] text-slate-500">用户提交 {subCount}</span>}
         </div>
         <div className="flex items-center gap-1.5">
           <button
