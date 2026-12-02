@@ -5,12 +5,13 @@ import json
 
 from ..state import StateStore
 
+# 两个 utf8mb4 主键列最宽 768 字节，MySQL 5.7 的 COMPACT 行格式只允许 767。
 _CREATE_GRANTS = """
 CREATE TABLE IF NOT EXISTS kb_source_grant (
     role_id VARCHAR(64) NOT NULL,
     source_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL,
     PRIMARY KEY (role_id, source_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
 _CREATE_LOG = """
 CREATE TABLE IF NOT EXISTS kb_question_log (
@@ -31,15 +32,18 @@ class KnowledgeBotStore:
         self.state = state
 
     def init_schema(self) -> None:
-        self.state.conn.execute(_CREATE_GRANTS)
-        self.state.conn.execute(_CREATE_LOG)
+        conn = self.state.conn
+        with self.state.lock, conn:
+            conn.execute(_CREATE_GRANTS)
+            conn.execute(_CREATE_LOG)
 
     def grants(self) -> list[dict]:
-        rows = self.state.conn.execute(
-            "SELECT g.role_id, g.source_id FROM kb_source_grant g "
-            "LEFT JOIN role r ON r.role_id = g.role_id AND r.platform = 'zdxlz' "
-            "WHERE g.role_id = '' OR r.role_id IS NOT NULL ORDER BY g.role_id, g.source_id"
-        ).fetchall()
+        with self.state.lock:
+            rows = self.state.conn.execute(
+                "SELECT g.role_id, g.source_id FROM kb_source_grant g "
+                "LEFT JOIN role r ON r.role_id = g.role_id AND r.platform = 'zdxlz' "
+                "WHERE g.role_id = '' OR r.role_id IS NOT NULL ORDER BY g.role_id, g.source_id"
+            ).fetchall()
         return [{"role_id": row["role_id"] or None, "source_id": row["source_id"]} for row in rows]
 
     def replace_grants(self, role_id: str | None, source_ids: list[str], actor: str) -> None:
@@ -58,7 +62,7 @@ class KnowledgeBotStore:
 
     def access(self, user_id: str, union_id: str) -> tuple[str | None, list[str]]:
         conn = self.state.conn
-        with conn:
+        with self.state.lock, conn:
             bindings = conn.execute(
                 "SELECT DISTINCT phone FROM delivery_target "
                 "WHERE platform = 'zdxlz' AND usable = 1 AND external_id IN (?, ?) AND ("
@@ -81,24 +85,31 @@ class KnowledgeBotStore:
 
     def claim(self, event_hash: str, question_length: int) -> bool:
         # 独立事务先提交唯一键，成功后才允许问答或发送。
-        result = self.state.conn.execute(
-            "INSERT IGNORE INTO kb_question_log(event_hash, created_at, question_length, source_ids, status) "
-            "VALUES (?, ?, ?, '[]', 'processing')",
-            (event_hash, self.state.now_str(), question_length),
-        )
-        return result.rowcount == 1
+        conn = self.state.conn
+        with self.state.lock, conn:
+            result = conn.execute(
+                "INSERT IGNORE INTO kb_question_log(event_hash, created_at, question_length, source_ids, status) "
+                "VALUES (?, ?, ?, '[]', 'processing')",
+                (event_hash, self.state.now_str(), question_length),
+            )
+            conn.commit()
+            return result.rowcount == 1
 
     def finish(self, event_hash: str, status: str, elapsed_ms: int, source_ids: list[str]) -> None:
-        self.state.conn.execute(
-            "UPDATE kb_question_log SET status = ?, elapsed_ms = ?, source_ids = ? WHERE event_hash = ?",
-            (status, elapsed_ms, json.dumps(source_ids, ensure_ascii=False), event_hash),
-        )
+        conn = self.state.conn
+        with self.state.lock, conn:
+            conn.execute(
+                "UPDATE kb_question_log SET status = ?, elapsed_ms = ?, source_ids = ? WHERE event_hash = ?",
+                (status, elapsed_ms, json.dumps(source_ids, ensure_ascii=False), event_hash),
+            )
+            conn.commit()
 
     def recent(self) -> list[dict]:
-        rows = self.state.conn.execute(
-            "SELECT created_at, question_length, elapsed_ms, source_ids, status "
-            "FROM kb_question_log ORDER BY id DESC LIMIT 50"
-        ).fetchall()
+        with self.state.lock:
+            rows = self.state.conn.execute(
+                "SELECT created_at, question_length, elapsed_ms, source_ids, status "
+                "FROM kb_question_log ORDER BY id DESC LIMIT 50"
+            ).fetchall()
         return [
             {"created_at": row["created_at"], "summary": f'问题 · {row["question_length"]} 字',
              "elapsed_ms": row["elapsed_ms"], "source_ids": json.loads(row["source_ids"]), "status": row["status"]}

@@ -5,11 +5,15 @@ import hmac
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
 
 import httpx
+import pymysql
 import pytest
 from fastapi.testclient import TestClient
+from mysql_testbank import TEST_CFG_BASE
 
 from app.channels.zdxlz import SendResult, ZdxlzChannel, encrypt_event_payload
 from app.config import Config, KnowledgeBotConfig
@@ -177,6 +181,88 @@ def test_permission_scope_denies_unbound_disabled_wrong_platform_and_conflicting
                 assert repository.access(user, union)[1] == []
     finally:
         main_channel.close()
+
+
+def test_storage_locks_concurrent_calls_and_commits_before_return(store):
+    role = store.create_role("存储并发测试")
+    add_member(store, role["role_id"], "13800000001", "user-test")
+    lock = threading.RLock()
+
+    class LockedConnection:
+        """退出事务时回滚，隔离连接只能看到显式提交的数据。"""
+
+        def __init__(self, raw):
+            self.raw = raw
+            self.in_transaction = False
+
+        def __enter__(self):
+            assert lock._is_owned(), "入口未持有 state.lock"
+            assert not self.in_transaction
+            self.in_transaction = True
+            return self
+
+        def __exit__(self, *_exc):
+            assert lock._is_owned(), "退出事务前释放了 state.lock"
+            self.raw.rollback()
+            self.in_transaction = False
+
+        def execute(self, sql, params=()):
+            assert lock._is_owned(), "SQL 执行时未持有 state.lock"
+            if sql.lstrip().startswith(("CREATE", "INSERT", "UPDATE", "SELECT DISTINCT")):
+                assert self.in_transaction, "写入或多语句读取缺少事务"
+            with self.raw.cursor() as cursor:
+                cursor.execute(sql.replace("?", "%s"), params)
+                rows = cursor.fetchall()
+                result = SimpleNamespace(rowcount=cursor.rowcount, fetchall=lambda: rows)
+            if not self.in_transaction:
+                self.raw.rollback()
+            return result
+
+        def commit(self):
+            assert lock._is_owned() and self.in_transaction
+            self.raw.commit()
+
+    event_hash = hashlib.sha256(b"transaction-regression").hexdigest()
+    connect = dict(TEST_CFG_BASE, autocommit=False, cursorclass=pymysql.cursors.DictCursor)
+
+    def read_from_new_connection():
+        with pymysql.connect(**connect) as reader, reader.cursor() as cursor:
+            cursor.execute(
+                "SELECT status, elapsed_ms, source_ids FROM kb_question_log WHERE event_hash = %s",
+                (event_hash,),
+            )
+            return cursor.fetchone()
+
+    with pymysql.connect(**connect) as raw:
+        state = SimpleNamespace(conn=LockedConnection(raw), lock=lock, now_str=store.now_str)
+        repo = KnowledgeBotStore(state)
+        repo.init_schema()
+        assert repo.grants() == []
+        KnowledgeBotStore(store).replace_grants(role["role_id"], ["s1"], "test-admin")
+        assert repo.grants() == [{"role_id": role["role_id"], "source_id": "s1"}]
+        barrier = threading.Barrier(3, timeout=5)
+
+        def claim():
+            barrier.wait()
+            return repo.claim(event_hash, 8)
+
+        def access():
+            barrier.wait()
+            return repo.access("user-test", "")
+
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            claims = [workers.submit(claim), workers.submit(claim)]
+            authorization = workers.submit(access)
+            assert sorted(claim.result(timeout=5) for claim in claims) == [False, True]
+            assert authorization.result(timeout=5) == ("13800000001", ["s1"])
+            assert read_from_new_connection()["status"] == "processing"
+            workers.submit(repo.finish, event_hash, "answered", 42, ["s1"]).result(timeout=5)
+
+        row = read_from_new_connection()
+        assert row["status"] == "answered"
+        assert row["elapsed_ms"] == 42
+        assert json.loads(row["source_ids"]) == ["s1"]
+        assert repo.recent()[0]["status"] == "answered"
 
 
 def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, store, monkeypatch):
