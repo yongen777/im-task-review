@@ -235,7 +235,15 @@ def create_apps(
         notifiers=notifiers,
     )
 
-    public_app = FastAPI(title="IMTask Public Service", version="1.2.0")
+    kb_bot = None
+    if cfg.kb.enabled:
+        from .kb.bot import configure_knowledge_bot
+
+        kb_bot = configure_knowledge_bot(cfg, store, chan)
+
+    public_app = FastAPI(
+        title="IMTask Public Service", version="1.2.0", lifespan=kb_bot.lifespan if kb_bot else None,
+    )
     admin_app = FastAPI(title="IMTask Admin Service", version="1.2.0")
 
     # 2026-11-13 冲刺模块二：H5 入口纯净单行访问日志（logs/h5_access-YYYYMMDD.log 按天切割；
@@ -297,9 +305,14 @@ def create_apps(
     admin_app.include_router(
         create_admin_router(
             store, notifier=active_notifier, public_base_url=cfg.public_base_url, notifiers=notifiers,
-            require_directory=True,
+            require_directory=True, knowledge_bot_enabled=kb_bot is not None,
         )
     )
+    if kb_bot is not None:
+        from .kb.routes import create_knowledge_admin, create_knowledge_callback
+
+        public_app.include_router(create_knowledge_callback(kb_bot))
+        admin_app.include_router(create_knowledge_admin(kb_bot))
     _register_admin_spa_pages(admin_app)
 
     return public_app, admin_app, store, chan

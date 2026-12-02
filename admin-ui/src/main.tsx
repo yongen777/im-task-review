@@ -15,6 +15,7 @@ interface MeResponse {
   role_level?: 'super_admin' | 'sub_admin';
   allowed_platforms?: Array<'zdxlz' | 'wecom'>;
   must_change_password: boolean;
+  knowledge_bot_enabled?: boolean;
   csrf_token: string;
 }
 

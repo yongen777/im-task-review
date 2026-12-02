@@ -30,6 +30,7 @@ export interface AdminMe {
   role_level?: AdminRoleLevel;
   allowed_platforms?: OfficePlatform[];
   must_change_password: boolean;
+  knowledge_bot_enabled?: boolean;
   /* 2026-11-05：代登录标识 —— 后端 /me 返回（当前会话是超管 assume 出来的） */
   assumed?: boolean;
 }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -112,6 +112,34 @@ def is_valid_public_base_url(url: str) -> bool:
 
 
 @dataclass(frozen=True)
+class KnowledgeBotConfig:
+    enabled: bool = False
+    api_url: str = ""
+    sag_user: str = field(default="", repr=False)
+    app_id: str = ""
+    app_secret: str = field(default="", repr=False)
+    encrypt_key: str = field(default="", repr=False)
+    verify_token: str = field(default="", repr=False)
+    api_base: str = "https://imtwo.zdxlz.com"
+
+    @classmethod
+    def from_env(cls) -> "KnowledgeBotConfig":
+        if os.environ.get("IMT_KB_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+            return cls()
+        return cls(
+            enabled=True,
+            api_url=os.environ.get("IMT_KB_API_URL", "").strip().rstrip("/"),
+            sag_user=os.environ.get("IMT_KB_SAG_USER", ""),
+            app_id=os.environ.get("IMT_KB_ZDXLZ_APP_ID", "").strip(),
+            app_secret=os.environ.get("IMT_KB_ZDXLZ_APP_SECRET", "").strip(),
+            encrypt_key=os.environ.get("IMT_KB_ZDXLZ_ENCRYPT_KEY", "").strip(),
+            verify_token=os.environ.get("IMT_KB_ZDXLZ_VERIFY_TOKEN", "").strip(),
+            api_base=os.environ.get("IMT_KB_ZDXLZ_API_BASE", "").strip().rstrip("/")
+            or cls.api_base,
+        )
+
+
+@dataclass(frozen=True)
 class Config:
     # §16 P8：public_port / admin_port / public_base_url 不设默认值，必须由运维分配后写入 env
     public_port: int
@@ -144,6 +172,7 @@ class Config:
     # 2026-11-11 密信组织架构选择器：根部门 id（从任意部门 dept/parents 链末尾取；
     # 当前组织实测 = 中国电信股份有限公司四川分公司）。未配置时 /org/departments 返回明确提示。
     org_root_dept_id: str = ""
+    kb: KnowledgeBotConfig = field(default_factory=KnowledgeBotConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.public_port, int) or isinstance(self.public_port, bool):
@@ -243,6 +272,7 @@ class Config:
             wecom_bot_secret=os.environ.get("IMT_WECOM_BOT_SECRET", "").strip(),
             wecom_mcp_apikey=os.environ.get("IMT_WECOM_MCP_APIKEY", "").strip(),
             org_root_dept_id=os.environ.get("IMT_ORG_ROOT_DEPT_ID", "").strip(),
+            kb=KnowledgeBotConfig.from_env(),
         )
 
 

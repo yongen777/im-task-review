@@ -978,6 +978,7 @@ def _probe_channel(channel: str, payload: Dict[str, str], *, notifier: Any = Non
 def create_admin_router(
     state: StateStore, notifier: Any = None, public_base_url: str = "",
     notifiers: Optional[Dict[str, Any]] = None, *, require_directory: bool = False,
+    knowledge_bot_enabled: bool = False,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/admin")
     from .portal import create_portal_admin_router
@@ -1077,6 +1078,7 @@ def create_admin_router(
         _prof = _admin_profile(state, sess)
         return {
             "ok": True,
+            **({"knowledge_bot_enabled": True} if knowledge_bot_enabled and _is_super_admin(_prof) else {}),
             "username": sess["username"],
             "must_change": bool(sess["must_change"]),
             "csrf_token": sess["csrf"],

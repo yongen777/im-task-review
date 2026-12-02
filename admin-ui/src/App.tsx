@@ -8,6 +8,7 @@ import {
   CalendarCheck2,
   ShieldCheck,
   Radio,
+  BookOpen,
 } from 'lucide-react';
 import { AppProvider, useAppStore } from './lib/store';
 import { AdminMe, AdminUserCard } from './components/system/AdminUserCard';
@@ -17,8 +18,9 @@ import { InstancesView } from './components/imtask/InstancesView';
 import { StatisticsView } from './components/imtask/StatisticsView';
 import { AdminAccountsView } from './components/imtask/AdminAccountsView';
 import ChannelSettingsView from './components/imtask/ChannelSettingsView';
+import { KnowledgeBotView } from './components/imtask/KnowledgeBotView';
 
-type TabKey = 'instances' | 'templates' | 'roles' | 'stats' | 'variable-stats' | 'accounts' | 'channels' | 'portal';
+type TabKey = 'instances' | 'templates' | 'roles' | 'stats' | 'variable-stats' | 'accounts' | 'channels' | 'portal' | 'knowledge-bot';
 
 interface MainAppProps {
   me: AdminMe;
@@ -189,6 +191,19 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
                   <span>通道配置</span>
                 </div>
               </button>
+              {me.knowledge_bot_enabled && (
+                <button
+                  onClick={() => setActiveTab('knowledge-bot')}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
+                    activeTab === 'knowledge-bot'
+                      ? 'bg-blue-600 text-white shadow-xs font-semibold'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <BookOpen className={`w-4 h-4 ${activeTab === 'knowledge-bot' ? 'text-white' : 'text-slate-400'}`} />
+                  <span>知识库机器人</span>
+                </button>
+              )}
             </nav>
           )}
         </div>
@@ -218,6 +233,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
           {activeTab === 'variable-stats' && isSuperAdmin && <StatisticsView variableOnly />}
               {activeTab === 'accounts' && isSuperAdmin && <AdminAccountsView />}
               {activeTab === 'channels' && isSuperAdmin && <ChannelSettingsView />}
+              {activeTab === 'knowledge-bot' && isSuperAdmin && me.knowledge_bot_enabled && <KnowledgeBotView />}
             </>
           )}
         </div>

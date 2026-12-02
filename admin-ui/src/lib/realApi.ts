@@ -561,6 +561,7 @@ export async function realApi<T = any>(method: 'GET' | 'POST' | 'PUT' | 'DELETE'
       display_name: d.display_name || d.username,
       allowed_platforms: Array.isArray(d.allowed_platforms) ? d.allowed_platforms : ['zdxlz', 'wecom'],
       is_super_admin: d.role_level === 'super_admin',
+      knowledge_bot_enabled: d.knowledge_bot_enabled === true,
       assumed: !!d.assumed,
       csrf_token: getCsrfToken(),
     } as unknown as T;
