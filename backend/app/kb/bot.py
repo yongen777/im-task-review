@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,7 @@ from contextlib import asynccontextmanager
 from ..channels.zdxlz import ZdxlzChannel
 from ..config import Config, is_valid_public_base_url
 from ..state import StateStore
-from .sag import SagClient
+from .sag import SagClient, validate_citations
 from .storage import KnowledgeBotStore
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,9 @@ _DENIED = "您好，您的知识库问答权限尚未开通，请联系管理员
 _UNAVAILABLE = "知识库暂时无法完成查询，请稍后再试。"
 _NO_MATCH = "暂未在您有权限的知识库中找到相关内容。可以换个问法再试。"
 _MAX_PENDING = 64
+_CITATION_MARKER = re.compile(r"\[([0-9]{1,6})\](?!\()")
+_MARKDOWN_BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
+_MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+", re.MULTILINE)
 
 
 class KnowledgeBot:
@@ -117,75 +121,60 @@ class KnowledgeBot:
                     self._active_users.remove(active_key)
 
     def _retrieve(self, question: str, sources: list[str]) -> tuple[str, list[str]]:
-        summaries: list[str] = []
-        hits: set[str] = set()
-        evidence_by_source: dict[str, list[dict]] = {}
-        for scope, response in self.sag.iter_search(question, sources):
-            sections = response["sections"]
-            source_hits = response.get("source_hits", [])
-            # 摘要可能已合并全部片段。发现越权或无法归属的证据时丢弃整次结果。
-            if any(evidence.get("source_id") not in scope for evidence in [*sections, *source_hits]):
-                raise ValueError("SAG returned evidence outside the authorized source scope")
-            hits.update(hit["source_id"] for hit in source_hits)
-            if not sections:
-                continue
-            summary = (response.get("summary") or "").strip()
-            excerpts = (section["content"].strip() for section in sections[:3])
-            summaries.append(summary or "\n\n".join(excerpts))
-            for section in sections:
-                source_id = section["source_id"]
-                hits.add(source_id)
-                evidence_by_source.setdefault(source_id, []).append(section)
+        grounded_answers: list[str] = []
+        selected_citations: dict[int, dict] = {}
+        uncited_answer = ""
+        for scope, response in self.sag.iter_ask(question, sources):
+            if not scope or not set(sources).issuperset(scope):
+                raise ValueError("SAG Agent used an unauthorized source scope")
+            validate_citations(response["citations"], set(scope))
+            citations = {citation["n"]: citation for citation in response["citations"]}
+            if len(citations) != len(response["citations"]):
+                raise ValueError("SAG Agent returned ambiguous citation numbers")
+            output = _MARKDOWN_HEADING.sub("", _MARKDOWN_BOLD.sub(r"\1", response["output"]))
+            renumbered: dict[int, int] = {}
 
-        answer = "\n\n".join(summary for summary in summaries if summary)
-        if not answer:
-            return "", sorted(hits)
-        names: dict[str, None] = {}
+            def replace_marker(match: re.Match[str]) -> str:
+                old_number = int(match[1])
+                if old_number not in citations:
+                    return ""
+                if old_number not in renumbered:
+                    number = len(selected_citations) + 1
+                    renumbered[old_number] = number
+                    selected_citations[number] = {**citations[old_number], "n": number}
+                return f"[{renumbered[old_number]}]"
+
+            answer = _CITATION_MARKER.sub(replace_marker, output).strip()
+            if renumbered:
+                grounded_answers.append(answer)
+            elif not uncited_answer:
+                uncited_answer = answer
+
+        answer = "\n\n".join(grounded_answers) or uncited_answer
+        if len(answer) > 1400:
+            answer = re.sub(r"\[[0-9]*$", "", answer[:1400]).rstrip() + "…"
+        evidence_by_source: dict[str, list[dict]] = {}
+        visible_numbers = dict.fromkeys(int(match[1]) for match in _CITATION_MARKER.finditer(answer))
+        for number in visible_numbers:
+            citation = selected_citations[number]
+            evidence_by_source.setdefault(citation["source_id"], []).append(citation)
+
+        filenames: dict[int, str] = {}
         for source_id, evidence in evidence_by_source.items():
             try:
-                for filename in self._reference_names(source_id, evidence):
-                    clean_name = " ".join(filename.split())[:100]
-                    if clean_name:
-                        names[clean_name] = None
+                filenames.update(self.sag.citation_filenames(source_id, evidence))
             except Exception:
                 continue
-            if len(names) >= 5:
-                break
-
-        answer = answer[:1400] + ("…" if len(answer) > 1400 else "")
-        if names:
-            answer += "\n\n参考文档\n" + "\n".join(f"- {name}" for name in list(names)[:5])
-        else:
-            answer += "\n\n参考文档名称暂不可用。"
-        return answer, sorted(hits)
-
-    def _reference_names(self, source_id: str, evidence: list[dict]) -> list[str]:
-        documents = self.sag.documents(source_id)
-        if not documents:
-            return []
-        document_ids, event_ids, chunk_ids = set(), set(), set()
-        for section in evidence:
-            metadata = section.get("metadata") or {}
-            document_id = metadata.get("document_id")
-            if isinstance(document_id, str) and document_id in documents:
-                document_ids.add(document_id)
-                continue
-            event_ids.update(metadata.get("event_ids") or [])
-            if section.get("chunk_id"):
-                chunk_ids.add(section["chunk_id"])
-        if event_ids or chunk_ids:
-            try:
-                document_ids.update(self.sag.document_ids_for_evidence(source_id, event_ids, chunk_ids))
-            except Exception:
-                pass
-        if not document_ids and chunk_ids and len(documents) <= 5:
-            for document_id in documents:
-                try:
-                    if self.sag.document_contains_chunks(source_id, document_id, chunk_ids):
-                        document_ids.add(document_id)
-                except Exception:
-                    continue
-        return [documents[doc_id] for doc_id in sorted(document_ids) if doc_id in documents]
+        references: dict[str, list[str]] = {}
+        for number in visible_numbers:
+            name = " ".join(filenames.get(number, "").split())[:100]
+            if name:
+                references.setdefault(name, []).append(f"[{number}]")
+        if references:
+            answer += "\n\n参考文档\n" + "\n".join(
+                f"{' '.join(markers)} {name}" for name, markers in list(references.items())[:5]
+            )
+        return answer, sorted(evidence_by_source)
 
 
 def configure_knowledge_bot(config: Config, state: StateStore, main_channel: ZdxlzChannel) -> KnowledgeBot | None:

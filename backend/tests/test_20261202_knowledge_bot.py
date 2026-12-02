@@ -72,9 +72,9 @@ def add_member(store, role_id, phone, external_id, *, platform="zdxlz", external
 
 
 def sag_response(source_id="s1"):
-    return {"summary": "合成回答", "sections": [
-        {"source_id": source_id, "content": "合成依据", "metadata": {"document_id": "doc-1"}},
-    ], "source_hits": [{"source_id": source_id}]}
+    return {"output": "合成回答[1]", "citations": [
+        {"n": 1, "kind": "internal", "source_id": source_id, "chunk_id": "c1"},
+    ]}
 
 
 def wait_for(predicate):
@@ -98,8 +98,8 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
         sends.append((self.config.app_id, recipient, text, idem_key, receive_type))
         return SendResult(True, "sent")
 
-    monkeypatch.setattr(SagClient, "search", search)
-    monkeypatch.setattr(SagClient, "documents", lambda *_: {"doc-1": "合成参考.pdf"})
+    monkeypatch.setattr(SagClient, "ask", search)
+    monkeypatch.setattr(SagClient, "citation_filenames", lambda *_: {1: "合成参考.pdf"})
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
     monkeypatch.setenv("IMT_ALLOW_PLAIN_EVENT", "1")
     role = store.create_role("量密专属")
@@ -144,7 +144,7 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
     assert len(searches) == len(sends) == 1
     assert sends[0][:2] == ("202", "union-test")
     assert sends[0][-1] == "union_id"
-    assert "合成回答" in sends[0][2] and "参考文档\n- 合成参考.pdf" in sends[0][2]
+    assert "合成回答[1]" in sends[0][2] and "参考文档\n[1] 合成参考.pdf" in sends[0][2]
     logs = repository.recent()
     assert len(logs) == 2
     assert any(row["source_ids"] == ["s1"] for row in logs)
@@ -174,8 +174,8 @@ def test_callback_short_id_is_independent_of_send_app_id(config, store, monkeypa
         return SendResult(True, "sent")
 
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
-    monkeypatch.setattr(SagClient, "search", lambda *_: sag_response())
-    monkeypatch.setattr(SagClient, "documents", lambda *_: {})
+    monkeypatch.setattr(SagClient, "ask", lambda *_: sag_response())
+    monkeypatch.setattr(SagClient, "citation_filenames", lambda *_: {})
     role = store.create_role("短 ID 回调")
     add_member(store, role["role_id"], "13800000001", "user-test")
     public, _, _, main_channel = create_apps(replace(config, kb=kb), store)
@@ -316,7 +316,7 @@ def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, stor
         sent.append((recipient, text))
         return SendResult(True, "sent")
 
-    monkeypatch.setattr(SagClient, "search", fail_search)
+    monkeypatch.setattr(SagClient, "ask", fail_search)
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
     public, _, _, main_channel = create_apps(config, store)
     repository = KnowledgeBotStore(store)
@@ -338,30 +338,29 @@ def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, stor
     assert "稍后再试" in sent[1][1] and "内部数据" not in sent[1][1]
 
 
-def test_native_search_evidence_maps_document_names_and_denies_out_of_scope(config, store, monkeypatch):
-    def search(self, query, sources):
+def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(config, store, monkeypatch):
+    looked_up = []
+
+    def ask(self, query, sources):
+        assert sources == ["s1", "s2"]
         if query == "out of scope":
-            return sag_response("s3")
-        return {"summary": "两条合成依据", "sections": [
-            {"source_id": "s1", "chunk_id": "chunk-1", "metadata": {"event_ids": ["event-1"]}},
-            {"source_id": "s2", "chunk_id": "chunk-2", "metadata": {}},
+            return {**sag_response("s3"), "output": "未引用的越权证据也必须拦截"}
+        if query == "你好":
+            return {"output": "**您好！**", "citations": []}
+        if query == "无关问题":
+            return {**sag_response(), "output": "暂无足够依据。"}
+        return {"output": "## **两条合成依据**[2]\n\n第二段[1]", "citations": [
+            {"kind": "internal", "source_id": "s1", "chunk_id": "chunk-1", "n": 2},
+            {"kind": "internal", "source_id": "s2", "chunk_id": "chunk-2", "n": 1},
+            {"kind": "internal", "source_id": "s1", "chunk_id": "unused", "n": 3},
         ]}
 
-    def document_ids(self, source_id, events, chunks):
-        if source_id == "s1":
-            assert events == {"event-1"} and chunks == {"chunk-1"}
-            return {"doc-1"}
-        return set()
+    def filenames(self, source_id, citations):
+        looked_up.append((source_id, [citation["chunk_id"] for citation in citations]))
+        return {citations[0]["n"]: f"合成来源-{source_id}.pdf"}
 
-    def document_contains(self, source_id, document_id, chunk_ids):
-        return (source_id, document_id, chunk_ids) == ("s2", "doc-2", {"chunk-2"})
-
-    monkeypatch.setattr(SagClient, "search", search)
-    monkeypatch.setattr(SagClient, "documents", lambda *_: {
-        "doc-1": "合成来源一.pdf", "doc-2": "合成来源二.pdf",
-    })
-    monkeypatch.setattr(SagClient, "document_ids_for_evidence", document_ids)
-    monkeypatch.setattr(SagClient, "document_contains_chunks", document_contains)
+    monkeypatch.setattr(SagClient, "ask", ask)
+    monkeypatch.setattr(SagClient, "citation_filenames", filenames)
     role = store.create_role("跨两个信源")
     add_member(store, role["role_id"], "13800000001", "user-test")
     sent = []
@@ -375,11 +374,17 @@ def test_native_search_evidence_maps_document_names_and_denies_out_of_scope(conf
         with TestClient(public) as client:
             assert post_event(client, config.kb).status_code == 200
             wait_for(lambda: any(row["status"] == "answered" for row in repository.recent()))
-            assert "合成来源一.pdf" in sent[0] and "合成来源二.pdf" in sent[0]
+            assert sent[0] == "两条合成依据[1]\n\n第二段[2]\n\n参考文档\n[1] 合成来源-s1.pdf\n[2] 合成来源-s2.pdf"
             assert repository.recent()[0]["source_ids"] == ["s1", "s2"]
             assert post_event(client, config.kb, "Q2", question="out of scope").status_code == 200
-            wait_for(lambda: len(sent) == 2)
-            assert "合成回答" not in sent[1] and "稍后再试" in sent[1]
+            wait_for(lambda: any(row["status"] == "sag_error" for row in repository.recent()))
+            assert "越权证据" not in sent[1] and "稍后再试" in sent[1]
+            assert post_event(client, config.kb, "Q3", question="你好").status_code == 200
+            wait_for(lambda: len(repository.recent()) == 3 and repository.recent()[0]["status"] == "answered")
+            assert post_event(client, config.kb, "Q4", question="无关问题").status_code == 200
+            wait_for(lambda: len(sent) == 4)
+            assert sent[2:] == ["您好！", "暂无足够依据。"]
+            assert looked_up == [("s1", ["chunk-1"]), ("s2", ["chunk-2"])]
     finally:
         channel.close()
 
@@ -441,6 +446,56 @@ def test_admin_overview_grants_and_csrf(config, store, monkeypatch):
         channel.close()
 
 
+def agent_sse(scope, output="合成回答[1]", citations=None, *, actual_sources=None, web_enabled=False):
+    records = (
+        ("run.started", {
+            "source_scope": [{"id": source} for source in scope],
+            "sources": [{"id": source} for source in (scope if actual_sources is None else actual_sources)],
+            "web_enabled": web_enabled, "knowledge_only": not web_enabled, "tools": ["search_context"],
+        }),
+        ("run.completed", {"output": output, "citations": citations or []}),
+    )
+    return "".join(
+        f"event: {name}\r\ndata: {json.dumps({'type': name, 'payload': data})}\r\n\r\n"
+        for name, data in records
+    )
+
+
+def test_sag_agent_consumes_scoped_sse_and_deletes_its_thread():
+    requests = []
+
+    def respond(request):
+        path = request.url.path
+        body = json.loads(request.content) if request.content else None
+        requests.append((request.method, path, body))
+        if path.endswith("/auth/login"):
+            assert body == {"name": LOGIN}
+            return httpx.Response(200, json={"access_token": "mock-token"})
+        assert request.headers["Authorization"] == "Bearer mock-token"
+        if path.endswith("/agents/default"):
+            return httpx.Response(200, json={"id": "agent-1"})
+        if path.endswith("/threads"):
+            return httpx.Response(201, json={"id": "temporary-thread"})
+        if path.endswith("/ask"):
+            assert request.headers["Accept"] == "text/event-stream"
+            assert body == {"query": "合成两跳问题", "source_ids": ["s1", "s2"], "web_enabled": False}
+            return httpx.Response(200, text=agent_sse(
+                ["s1", "s2"], citations=[{"n": 1, "kind": "internal", "source_id": "s2", "chunk_id": "c1"}],
+            ), headers={"Content-Type": "text/event-stream; charset=utf-8"})
+        assert request.method == "DELETE" and path.endswith("/threads/temporary-thread")
+        return httpx.Response(200, json={"ok": True})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        sag = SagClient("http://sag.test:8000", LOGIN, http=http)
+        with pytest.raises(ValueError):
+            sag.ask("空授权范围", [])
+        assert not requests
+        result = sag.ask("合成两跳问题", ["s1", "s2"])
+    assert result["output"] == "合成回答[1]"
+    assert result["citations"][0]["source_id"] == "s2"
+    assert requests[-1][:2] == ("DELETE", "/api/v1/agents/agent-1/threads/temporary-thread")
+
+
 def test_sag_401_relogin_uses_exact_config_and_explicit_multi_source_scope():
     tried = []
 
@@ -452,22 +507,81 @@ def test_sag_401_relogin_uses_exact_config_and_explicit_multi_source_scope():
             assert payload == {"name": LOGIN}
             count = sum(p.endswith("/auth/login") for p, _, _ in tried)
             return httpx.Response(200, json={"access_token": f"token-{count}"})
-        if headers["Authorization"] == "Bearer token-1":
-            return httpx.Response(401)
-        return httpx.Response(200, json=sag_response())
+        if path.endswith("/ask"):
+            if headers["Authorization"] == "Bearer token-1":
+                return httpx.Response(401)
+            return httpx.Response(200, text=agent_sse(payload["source_ids"]),
+                                  headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(200, json={"id": "mock-id"})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
         sag = SagClient("http://sag.test:8000", LOGIN, http=http)
-        assert sag.search("两个信源", ["s1", "s2"])["summary"] == "合成回答"
-        assert sag.search("一个信源", ["s1"])["summary"] == "合成回答"
-        with pytest.raises(ValueError):
-            sag.search("不允许全库检索", [])
-    assert tried[1][2] == tried[3][2] == {
-        "query": "两个信源", "strategy": "multi", "top_k": 10,
-        "source_ids": ["s1", "s2"], "save_exploration": False,
-    }
-    assert tried[3][0:2] == ("/api/v1/search", "Bearer token-2")
-    assert tried[4][0:2] == ("/api/v1/sources/s1/search", "Bearer token-2")
+        assert sag.ask("两个信源", ["s1", "s2"])["output"] == "合成回答[1]"
+        assert sag.ask("一个信源", ["s1"])["output"] == "合成回答[1]"
+    asks = [(auth, body) for path, auth, body in tried if path.endswith("/ask")]
+    two_sources = {"query": "两个信源", "source_ids": ["s1", "s2"], "web_enabled": False}
+    assert asks == [
+        ("Bearer token-1", two_sources), ("Bearer token-2", two_sources),
+        ("Bearer token-2", {"query": "一个信源", "source_ids": ["s1"], "web_enabled": False}),
+    ]
+    assert sum(path.endswith("/auth/login") for path, _, _ in tried) == 2
+
+
+@pytest.mark.parametrize("stream_args", [
+    {"actual_sources": ["outside"]},
+    {"web_enabled": True},
+    {"citations": sag_response("outside")["citations"]},
+    {"citations": [{"kind": "external", "n": 1, "source_id": "s1"}]},
+])
+def test_agent_stream_rejects_scope_violations_and_cleans_up(stream_args):
+    deleted = []
+
+    def respond(request):
+        path = request.url.path
+        if path.endswith("/auth/login"):
+            return httpx.Response(200, json={"access_token": "mock-token"})
+        if path.endswith("/ask"):
+            return httpx.Response(200, text=agent_sse(["s1"], **stream_args),
+                                  headers={"Content-Type": "text/event-stream"})
+        if request.method == "DELETE":
+            deleted.append(path)
+        return httpx.Response(200, json={"id": "mock-id"})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        sag = SagClient("http://sag.test:8000", LOGIN, http=http)
+        with pytest.raises(ValueError, match="scope"):
+            sag.ask("必须拦截", ["s1"])
+    assert deleted == ["/api/v1/agents/mock-id/threads/mock-id"]
+
+
+def test_sag_maps_agent_citations_to_scoped_graph_and_outline_documents():
+    def respond(request):
+        path = request.url.path
+        if path.endswith("/auth/login"):
+            return httpx.Response(200, json={"access_token": "mock-token"})
+        assert path.startswith("/api/v1/sources/s1/")
+        if path.endswith("/documents"):
+            return httpx.Response(200, json=[
+                {"source_id": "s1", "id": "d1", "filename": "合成图谱.pdf"},
+                {"source_id": "s1", "id": "d2", "filename": "合成大纲.pdf"},
+                {"source_id": "outside", "id": "d3", "filename": "越权文件.pdf"},
+            ])
+        if path.endswith("/graph"):
+            return httpx.Response(200, json={"events": [
+                {"id": "e1", "document_id": "d1"},
+                {"id": "e3", "document_id": "d3"},
+            ]})
+        document_id = request.url.params["document_id"]
+        chunks = [{"chunk_id": "c2"}] if document_id == "d2" else []
+        return httpx.Response(200, json={"document_id": document_id, "outline": chunks})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        sag = SagClient("http://sag.test:8000", LOGIN, http=http)
+        assert sag.citation_filenames("s1", [
+            {"n": 1, "event_refs": [{"id": "e1"}]},
+            {"n": 2, "chunk_id": "c2"},
+            {"n": 3, "event_refs": [{"id": "e3"}]},
+        ]) == {1: "合成图谱.pdf", 2: "合成大纲.pdf"}
 
 
 def test_kb_configuration_is_opt_in_and_reads_only_its_own_environment(monkeypatch):
@@ -483,24 +597,24 @@ def test_kb_configuration_is_opt_in_and_reads_only_its_own_environment(monkeypat
     assert KnowledgeBotConfig.from_env().app_id == "kb-app"
 
 
-def test_sag_custom_source_limit_splits_only_the_authorized_scope():
+def test_sag_agent_limit_splits_only_the_authorized_scope():
     searched = []
 
     def respond(request):
         path = request.url.path
         if path.endswith("/auth/login"):
             return httpx.Response(200, json={"access_token": "mock-token"})
-        if path == "/api/v1/search":
-            searched.append(json.loads(request.content)["source_ids"])
-            return httpx.Response(422, json={"error": {"code": "too_many_search_sources"}})
-        source_id = path.split("/")[-2]
-        searched.append([source_id])
-        return httpx.Response(200, json=sag_response(source_id))
+        if path.endswith("/ask"):
+            scope = json.loads(request.content)["source_ids"]
+            searched.append(scope)
+            return httpx.Response(200, text=agent_sse(scope), headers={"Content-Type": "text/event-stream"})
+        return httpx.Response(200, json={"id": "mock-id"})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
         sag = SagClient("http://sag.test:8000", LOGIN, http=http)
-        assert [scope for scope, _ in sag.iter_search("自定义上限", ["s1", "s2"])] == [["s1"], ["s2"]]
-    assert searched == [["s1", "s2"], ["s1"], ["s2"]]
+        sources = [f"s{i}" for i in range(10)]
+        assert [scope for scope, _ in sag.iter_ask("超过单次上限", sources)] == [sources[:8], sources[8:]]
+    assert searched == [sources[:8], sources[8:]]
 
 
 def test_disabled_or_shared_credential_keeps_legacy_apps_and_never_initializes_kb(config, store, monkeypatch):
