@@ -5,11 +5,12 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from ..data_inbox import MAX_UPLOAD_BYTES, authorize_upload, check_size, publish_upload, source_key as validate_key
-from ..data_inbox_notice import MAX_MANIFEST_BYTES, MAX_NOTICE_ITEMS, store_notice
+from ..data_inbox_notice import MAX_MANIFEST_BYTES, MAX_NOTICE_ITEMS, store_notice, wake_source
 from ..state import BizError
 from ..variable_notice import VariableTableError
 
@@ -97,7 +98,9 @@ def create_data_inbox_router(state):
                         raise BizError(400, "INVALID_DATA_INBOX_NOTICE", "图文上传字段无效或重复")
                     files[field] = (part.filename, part.file)
                 receipt = await run_in_threadpool(store_notice, state, key, owner_id, form.get("manifest"), files)
-            return JSONResponse(receipt, status_code=201)
+            scheduler = getattr(request.app.state, "scheduler", None)
+            wake = BackgroundTask(wake_source, scheduler, key, owner_id) if scheduler is not None else None
+            return JSONResponse(receipt, status_code=201, background=wake)
         except UploadRequestTooLarge:
             return error(413, "DATA_INBOX_FILE_TOO_LARGE", "图文总包不得超过 20 MB")
         except MultiPartException:

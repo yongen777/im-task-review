@@ -80,9 +80,11 @@ export type UploadH5Module = 'fields' | 'text' | 'image' | 'file';
 export interface DataInboxRecord {
   source_key: string;
   created_at: string;
-  status: 'waiting' | 'processing' | 'queued' | 'sending' | 'media_pending' | 'media_sending' | 'success' | 'failed' | 'skipped';
+  status: 'waiting' | 'processing' | 'queued' | 'sending' | 'media_waiting' | 'media_staged'
+    | 'media_pending' | 'media_sending' | 'success' | 'failed' | 'skipped';
   row_count: number | null;
   error_msg: string | null;
+  wait_until?: string | null;
 }
 
 export interface DataInboxMedia {
@@ -101,6 +103,8 @@ export interface TemplateSpec {
   variable_notice?: { platform: string; count: number };
   data_source_key?: string;
   max_file_age_hours?: number;
+  media_wait_minutes?: number;
+  auto_push_on_stage?: boolean;
   min_rows?: number;
   // 统一上传任务配置（下发提醒文本 + 专属 H5 链接 + 上传完成反馈）
   upload_modules?: UploadH5Module[]; // 选择 H5 链接包含的上传项：字段(报数)、文本、图片、文件

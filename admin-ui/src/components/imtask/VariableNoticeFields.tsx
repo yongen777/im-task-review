@@ -115,12 +115,14 @@ export interface DataInboxDraft {
   key: string;
   maxAge: string;
   minRows: string;
+  waitMinutes: string;
+  autoPushOnStage: boolean;
 }
 
 const inboxStatus: Record<DataInboxRecord['status'], string> = {
-  waiting: '等待文件', processing: '投递中', success: '投递成功', failed: '已拦截或投递未完成', skipped: '重复文件已跳过',
+  waiting: '等待文件', processing: '投递中', success: '投递成功', failed: '已拦截或投递未完成', skipped: '已跳过',
   queued: '已排队', sending: '投递中',
-  media_pending: '已排队', media_sending: '投递中',
+  media_waiting: '等待新媒体包', media_staged: '已排队', media_pending: '已排队', media_sending: '投递中',
 };
 
 interface DataInboxTokenStatus {
@@ -296,9 +298,9 @@ export function DataInboxFields({ value, onChange, record, media, loading, loadF
   return (
     <details className="space-y-2 rounded-xl border border-slate-200 p-3 text-xs" open={open}
       onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer font-semibold">自动数据源接入（选填）</summary>
+      <summary className="cursor-pointer font-semibold">自动数据源接入{dynamic ? '（动态媒体）' : '（选填）'}</summary>
       {open && <>
-      <div className={dynamic ? 'grid gap-2 sm:grid-cols-2' : 'grid gap-2 sm:grid-cols-3'}>
+      <div className="grid gap-2 sm:grid-cols-3">
         <label>数据源键
           <input className={inputClass} value={value.key} maxLength={64} placeholder="例如 scores_01"
             onChange={event => onChange({ ...value, key: event.target.value })} />
@@ -313,10 +315,24 @@ export function DataInboxFields({ value, onChange, record, media, loading, loadF
             aria-describedby={`${helpId}-min-rows`}
             onChange={event => onChange({ ...value, minRows: event.target.value })} />
         </label>}
+        {dynamic && key && <label>定时等待窗口（分钟）
+          <input className={inputClass} type="number" min={1} max={60} step={1} value={value.waitMinutes}
+            onChange={event => onChange({ ...value, waitMinutes: event.target.value })} />
+        </label>}
       </div>
-      {dynamic ? <p id={`${helpId}-max-age`} className="text-slate-600">
-        上传只暂存媒体包。到点或点击「推送」时，按最新有效包的清单向所选角色发送导语和附件。
-      </p> : <><div className="space-y-1 text-slate-500 leading-relaxed">
+      {dynamic ? <>
+        <p id={`${helpId}-max-age`} className="text-slate-600">
+          到点没有可发送的新包时，在等待窗口内收到新包即推送。也可点击「推送」发送最新有效包。
+        </p>
+        {key && <label className="flex items-start gap-2 rounded-lg bg-slate-50 p-2.5">
+          <input type="checkbox" className="mt-0.5" checked={value.autoPushOnStage}
+            onChange={event => onChange({ ...value, autoPushOnStage: event.target.checked })} />
+          <span>
+            <span className="block font-medium text-slate-800">新媒体包入库后自动推送</span>
+            <span className="text-slate-600">开启后，新包入库即向所选角色推送。同一内容已发过时自动跳过。</span>
+          </span>
+        </label>}
+      </> : <><div className="space-y-1 text-slate-500 leading-relaxed">
         <p id={`${helpId}-max-age`}>
           <span className="font-medium text-slate-600">文件有效时长</span>
           {' · 按文件上传到正式推送的最大间隔填写，与任务周期无关。超时旧表会被拦截，本次不推送。自动定时取数建议填 12–24 小时，提前跨天手工上传可填 72–168 小时。'}
@@ -340,6 +356,7 @@ export function DataInboxFields({ value, onChange, record, media, loading, loadF
       {!loading && (record?.source_key === key ? (
         <p className="break-words text-slate-700">
           {dynamic ? '最近投递' : '最近接入'} {record.created_at} · {inboxStatus[record.status]}
+          {record.status === 'media_waiting' && record.wait_until && ` · 等待至 ${record.wait_until}`}
           {record.row_count !== null && ` · ${record.row_count} ${dynamic ? '人' : '行'}`}
           {record.error_msg && ` · ${record.error_msg}`}
         </p>

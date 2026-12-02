@@ -104,6 +104,8 @@ function describeTemplateSchedule(tpl: TemplateItem): string {
   return label.startsWith('周') ? `每周 ${label}` : label;
 }
 
+const defaultInboxDraft: DataInboxDraft = { key: '', maxAge: '24', minRows: '1', waitMinutes: '15', autoPushOnStage: false };
+
 function hasDynamicMedia(tpl: TemplateItem): boolean {
   return tpl.kind === 'notice' && Boolean(tpl.spec?.data_source_key) && !tpl.spec?.variable_notice;
 }
@@ -647,7 +649,7 @@ export const TemplatesView: React.FC = () => {
   const variableRequest = useRef(0);
   const variableEnabled = kind === 'notice' && hasVariableTable;
   const automaticVariable = variableEnabled && !isManual;
-  const [inboxDraft, setInboxDraft] = useState<DataInboxDraft>({ key: '', maxAge: '24', minRows: '1' });
+  const [inboxDraft, setInboxDraft] = useState<DataInboxDraft>(defaultInboxDraft);
   const dynamicInbox = kind === 'notice' && !variableEnabled;
   const hasDynamicSource = dynamicInbox && Boolean(inboxDraft.key.trim());
   const [inboxRecord, setInboxRecord] = useState<DataInboxRecord | null>(null);
@@ -794,6 +796,8 @@ export const TemplatesView: React.FC = () => {
       key: tpl.spec?.data_source_key || '',
       maxAge: String(tpl.spec?.max_file_age_hours ?? 24),
       minRows: String(tpl.spec?.min_rows ?? 1),
+      waitMinutes: String(tpl.spec?.media_wait_minutes ?? 15),
+      autoPushOnStage: tpl.spec?.auto_push_on_stage === true,
     });
     setEditingTpl(tpl);
     setName(tpl.name);
@@ -953,7 +957,7 @@ export const TemplatesView: React.FC = () => {
     setInboxRecord(null);
     setInboxMedia(null);
     setInboxRecordState('idle');
-    if (!enabled) setInboxDraft({ key: '', maxAge: '24', minRows: '1' });
+    if (!enabled) setInboxDraft(defaultInboxDraft);
   }
 
   async function validateVariableDraft(rawBody: string, source: File | string) {
@@ -1020,6 +1024,7 @@ export const TemplatesView: React.FC = () => {
     const sourceKey = inboxDraft.key.trim();
     const maxAge = Number(inboxDraft.maxAge);
     const minRows = Number(inboxDraft.minRows);
+    const waitMinutes = Number(inboxDraft.waitMinutes);
     if ((automaticVariable || (dynamicInbox && sourceKey)) && !/^[A-Za-z0-9_-]{2,64}$/.test(sourceKey)) {
       toast.warning('请填写 2–64 位英文字母、数字、下划线或连字符作为数据源键');
       return;
@@ -1030,6 +1035,10 @@ export const TemplatesView: React.FC = () => {
     }
     if (automaticVariable && (!Number.isSafeInteger(minRows) || minRows < 1)) {
       toast.warning('最低行数须为正整数');
+      return;
+    }
+    if (hasDynamicSource && (!Number.isInteger(waitMinutes) || waitMinutes < 1 || waitMinutes > 60)) {
+      toast.warning('媒体包等待窗口须为 1–60 分钟的整数');
       return;
     }
     const selectedRoles = variableEnabled ? [] : roleIds;
@@ -1065,7 +1074,12 @@ export const TemplatesView: React.FC = () => {
           max_file_age_hours: maxAge,
           min_rows: minRows,
         } : {}),
-        ...(hasDynamicSource ? { data_source_key: sourceKey, max_file_age_hours: maxAge } : {}),
+        ...(hasDynamicSource ? {
+          data_source_key: sourceKey,
+          max_file_age_hours: maxAge,
+          media_wait_minutes: waitMinutes,
+          auto_push_on_stage: inboxDraft.autoPushOnStage,
+        } : {}),
         notice_items: [
           ...(finalTextTpl ? [{ id: 'notice_text', format: 'text', text_content: finalTextTpl }] : []),
           ...activeNoticeItems,

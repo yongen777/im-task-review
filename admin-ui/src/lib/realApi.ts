@@ -162,6 +162,8 @@ function tplToMock(t: any): TemplateItem {
     spec.variable_notice = t.spec_json?.variable_notice;
     spec.data_source_key = t.spec_json?.data_source_key;
     spec.max_file_age_hours = t.spec_json?.max_file_age_hours;
+    spec.media_wait_minutes = t.spec_json?.media_wait_minutes;
+    spec.auto_push_on_stage = t.spec_json?.auto_push_on_stage;
     spec.min_rows = t.spec_json?.min_rows;
   } else {
     /* 2026-10-28 修复：优先从 spec_json 恢复完整前端配置，fallback schema_json */

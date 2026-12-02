@@ -3287,6 +3287,9 @@ class StateStore:
             })}
             if variable_notice:
                 _spec_payload["variable_notice"] = {"platform": platform}
+            else:
+                from .data_inbox_notice import normalize_dispatch_settings
+                _spec_payload.update(normalize_dispatch_settings(_spec_payload))
         elif variable_notice:
             if kind != "notice" or not is_manual:
                 raise BizError(400, "INVALID_VARIABLE_NOTICE_MODE", "变量表格仅用于一次性立即推送的通知提醒")
@@ -3779,7 +3782,8 @@ class StateStore:
                 raise BizError(404, "NOT_FOUND", "任务模板不存在")
             if row["owner_id"] != owner_id:
                 raise BizError(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
-            norm = self._validate_and_normalize_template_unlocked(payload, existing=self._deserialize_template_row(row))
+            existing = self._deserialize_template_row(row)
+            norm = self._validate_and_normalize_template_unlocked(payload, existing=existing)
             if norm["name"] != row["name"].strip():
                 self._check_template_name_unlocked(owner_id, norm["name"], clean_id)
             self.conn.execute(
@@ -3797,6 +3801,9 @@ class StateStore:
                     norm["enabled"], norm["is_adhoc"], norm["manual_deadline_at"], now_s, clean_id,
                 ),
             )
+            from .data_inbox_notice import close_changed_queue
+            close_changed_queue(self, clean_id, existing, {"kind": norm["kind"], "enabled": norm["enabled"],
+                                 "spec_json": json.loads(norm["spec_json"] or "null")}, now_s)
             cancelled_on_disable = self._cancel_pending_scope(clean_id) if not norm["enabled"] else 0
             old_roles = parse_role_ids(row["role_ids"])
             new_roles = parse_role_ids(norm["role_ids_json"])

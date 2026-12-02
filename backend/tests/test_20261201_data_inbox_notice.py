@@ -3,7 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
-from threading import Lock, RLock
+from threading import Barrier, Event, Lock, RLock
+from time import monotonic
 
 import pytest
 from fastapi import FastAPI
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.api.data_inbox import create_data_inbox_router
+from app.config import format_dt
 from app.data_inbox_notice import MAX_MEDIA_BYTES, cleanup_media_batches
 from app.notice_media import LIMITS, cleanup_inbox_assets, get_asset, store_asset
 from app.scheduler import SendResult
@@ -67,17 +69,17 @@ def notice_client(ctx, monkeypatch):
     root = state.data_dir / "notice-inbox"
     monkeypatch.setenv("IMT_DATA_INBOX_DIR", str(root))
     app = FastAPI()
-    # 入库入口独立于调度器。
+    app.state.scheduler = scheduler
     app.include_router(create_data_inbox_router(state))
     with TestClient(app) as client:
         yield client, recorder, root, clock
 
 
-def template(admin, roles, key=SOURCE, *, name="媒体通知示例", enabled=True, times=None, hours=24):
+def template(admin, roles, key=SOURCE, *, name="媒体通知示例", enabled=True, times=None, hours=24, **settings):
     return admin.post("/api/admin/templates", json={
         "name": name, "kind": "notice", "period": "day", "role_ids": roles, "enabled": enabled,
         "notice_times": times or ["10:00"], "text_tpl": "",
-        "spec": {"data_source_key": key, "max_file_age_hours": hours},
+        "spec": {"data_source_key": key, "max_file_age_hours": hours, **settings},
     })
 
 
@@ -179,12 +181,13 @@ def test_scheduled_sends_latest_to_roles_once_per_hash(ctx, notice_client):
         ]
         assert all(event[3] == id_kind for event in recorder.events[receiver])
     logs = timed_jobs(state, template_id)
-    assert [job["status"] for job in logs] == ["success", "skipped"]
-    assert "已定时发送" in logs[1]["error_msg"]
+    assert [job["status"] for job in logs] == ["success", "media_waiting"]
+    assert "已发送" in logs[1]["error_msg"]
     clock[0] += timedelta(minutes=1)
     new = stage(client, token, files=[("table.png", image_data("PNG")), ("new.pdf", b"%PDF-1.7\n")]).json()
-    assert scheduler.run_once()["sent"] == 6
-    assert timed_jobs(state, template_id)[2]["sha256"] == new["sha256"]
+    assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, template_id)[1]["sha256"] == new["sha256"]
+    assert timed_jobs(state, template_id)[2]["status"] == "media_waiting"
     assert len([log for log in state.list_reminder_logs(template_id=template_id) if log["result"] == "sent"]) == 12
 
 
@@ -214,26 +217,171 @@ def test_manual_push_sends_immediately_and_allows_replay(ctx, notice_client):
     jobs = state.conn.execute("SELECT * FROM data_inbox_log WHERE template_id=?", (template_id,)).fetchall()
     assert len(jobs) == 2 and all(job["sha256"] == staged["sha256"] and job["status"] == "success" for job in jobs)
     clock[0] = NOW.replace(hour=19)
-    assert scheduler.run_once()["sent"] == 3
-    assert len(timed_jobs(state, template_id)) == 1
+    assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, template_id)[0]["status"] == "media_waiting"
 
 
-def test_missing_or_expired_data_is_skipped_before_any_send(ctx, notice_client):
+def test_missing_or_expired_data_enters_waiting(ctx, notice_client):
     state, scheduler, _, _, owner, _, existing, _ = ctx
     client, recorder, _, clock = notice_client
-    template_id = template(owner, existing["role_ids"], times=["10:00", "11:01"], hours=1).json()["template_id"]
+    template_id = template(owner, existing["role_ids"], times=["10:00", "11:17"], hours=1).json()["template_id"]
     clock[0] = NOW
     assert scheduler.run_once()["sent"] == 0
-    assert "尚未入库" in timed_jobs(state, template_id)[0]["error_msg"]
-    assert stage(client, issue(owner)).status_code == 201
-    clock[0] = NOW + timedelta(hours=1, minutes=1)
+    waiting = timed_jobs(state, template_id)[0]
+    assert waiting["status"] == "media_waiting" and "尚未入库" in waiting["error_msg"]
+    assert waiting["wait_until"] == "2026-11-17 10:15:00"
+    clock[0] = NOW + timedelta(minutes=16)
+    assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, template_id)[0]["error_msg"] == "超过 15 分钟等待窗口仍未收到新媒体包"
+    token = issue(owner)
+    assert stage(client, token).status_code == 201
+    clock[0] = NOW + timedelta(hours=1, minutes=17)
     result = push(owner, template_id)
     assert result.status_code == 409 and "已超过 1 小时有效期" in result.json()["message"]
     assert scheduler.run_once()["sent"] == 0
+    stale = timed_jobs(state, template_id)[1]
+    assert stale["status"] == "media_waiting" and "有效期" in stale["error_msg"]
+    clock[0] += timedelta(minutes=16)
+    assert stage(client, token, files=[("table.png", image_data("PNG")), ("new.pdf", b"%PDF-1.7\n")]).status_code == 201
     logs = timed_jobs(state, template_id)
     assert len(logs) == 2 and all(job["status"] == "skipped" for job in logs)
-    assert "已超过 1 小时有效期" in logs[1]["error_msg"]
+    assert "等待窗口" in logs[1]["error_msg"]
     assert not recorder.events
+
+
+@pytest.mark.parametrize("setting", [{"media_wait_minutes": 0}, {"media_wait_minutes": 61},
+                                    {"media_wait_minutes": True}, {"auto_push_on_stage": "true"}])
+def test_dynamic_media_settings_validation(ctx, setting):
+    _, _, _, _, owner, _, existing, _ = ctx
+    assert template(owner, existing["role_ids"], **setting).status_code == 400
+
+
+def test_stage_wakes_waiting_template_within_a_second(ctx, notice_client):
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    client, recorder, _, clock = notice_client
+    template_id = template(owner, existing["role_ids"], media_wait_minutes=3).json()["template_id"]
+    token = issue(owner)
+    clock[0] = NOW
+    assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, template_id)[0]["wait_until"] == "2026-11-17 10:03:00"
+    clock[0] += timedelta(minutes=1)
+    started, sending = monotonic(), []
+    recorder.before_media = lambda: sending.append(monotonic())
+    staged = stage(client, token, endpoint="push-notice")
+    assert staged.status_code == 201 and sending and sending[0] - started < 1
+    assert timed_jobs(state, template_id)[0]["status"] == "success"
+    for _ in range(3):
+        clock[0] += timedelta(seconds=30)
+        assert scheduler.run_once()["sent"] == 0
+    assert len(recorder.events["test_recipient"]) == 3
+
+
+@pytest.mark.parametrize("change", [{"enabled": False}, {"spec": {"data_source_key": "other_source"}}])
+def test_template_change_closes_waiting_job(ctx, notice_client, change):
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    _, recorder, _, clock = notice_client
+    template_id = template(owner, existing["role_ids"]).json()["template_id"]
+    clock[0] = NOW
+    scheduler.run_once()
+    state.update_template(template_id, change)
+    closed = timed_jobs(state, template_id)[0]
+    assert closed["status"] == "skipped" and "模板" in closed["error_msg"]
+    assert not recorder.events
+
+
+def test_stage_and_tick_claim_same_waiting_hash_once(ctx, notice_client, monkeypatch):
+    from app import data_inbox_notice as media
+
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    client, recorder, _, clock = notice_client
+    template_id = template(owner, existing["role_ids"], auto_push_on_stage=True).json()["template_id"]
+    token = issue(owner)
+    clock[0] = NOW
+    scheduler.run_once()
+    clock[0] += timedelta(minutes=1)
+    published, claim = Event(), Barrier(2, timeout=5)
+    original_prepare = media.prepare_push
+
+    def race(*args, **kwargs):
+        if kwargs.get("resume_waiting") and format_dt(kwargs["scheduled_at"]) == format_dt(NOW):
+            published.set()
+            claim.wait()
+        return original_prepare(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "prepare_push", race)
+        with ThreadPoolExecutor(2) as pool:
+            upload = pool.submit(stage, client, token)
+            assert published.wait(5)
+            tick = pool.submit(scheduler.run_once)
+            assert upload.result(10).status_code == 201
+            tick.result(10)
+    for _ in range(3):
+        clock[0] += timedelta(seconds=30)
+        assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, template_id)[0]["status"] == "success"
+    assert len(recorder.events["test_recipient"]) == 3
+
+
+def test_tick_recovers_waiting_and_automatic_jobs_without_stage_wake(ctx, notice_client, monkeypatch):
+    from app.api import data_inbox
+
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    client, recorder, _, clock = notice_client
+    roles = existing["role_ids"]
+    waiting_id = template(owner, roles, media_wait_minutes=60).json()["template_id"]
+    automatic_id = template(owner, roles, name="入库触发", times=["19:00"],
+                            auto_push_on_stage=True).json()["template_id"]
+    monkeypatch.setattr(data_inbox, "wake_source", lambda *_: None)
+    token = issue(owner)
+    clock[0] = NOW + timedelta(minutes=31)
+    assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, waiting_id)[0]["status"] == "media_waiting"
+    assert stage(client, token).status_code == 201
+    assert not recorder.events
+    assert details(owner, automatic_id)["data_inbox_latest"]["status"] == "media_staged"
+    clock[0] += timedelta(seconds=30)
+    assert scheduler.run_once()["sent"] == 6
+    assert timed_jobs(state, waiting_id)[0]["status"] == "success"
+    assert details(owner, automatic_id)["data_inbox_latest"]["status"] == "success"
+
+
+def test_fallback_tick_can_deliver_package_received_just_before_cutoff(ctx, notice_client, monkeypatch):
+    from app.api import data_inbox
+
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    client, _, _, clock = notice_client
+    template_id = template(owner, existing["role_ids"], media_wait_minutes=1).json()["template_id"]
+    monkeypatch.setattr(data_inbox, "wake_source", lambda *_: None)
+    token = issue(owner)
+    clock[0] = NOW
+    assert scheduler.run_once()["sent"] == 0
+    clock[0] += timedelta(seconds=59)
+    assert stage(client, token).status_code == 201
+    clock[0] += timedelta(seconds=2)
+    assert scheduler.run_once()["sent"] == 3
+    assert timed_jobs(state, template_id)[0]["status"] == "success"
+
+
+def test_auto_stage_sends_only_new_hashes_and_shares_timed_history(ctx, notice_client):
+    state, scheduler, _, _, owner, _, existing, _ = ctx
+    client, recorder, _, clock = notice_client
+    template_id = template(owner, existing["role_ids"], auto_push_on_stage=True).json()["template_id"]
+    token = issue(owner)
+    first = stage(client, token).json()
+    assert len(recorder.events["test_recipient"]) == 3
+    assert stage(client, token).json()["sha256"] == first["sha256"]
+    assert len(recorder.events["test_recipient"]) == 3
+    clock[0] = NOW
+    assert scheduler.run_once()["sent"] == 0
+    assert timed_jobs(state, template_id)[0]["status"] == "media_waiting"
+    newer = stage(client, token, files=[("table.png", image_data("PNG")), ("new.pdf", b"%PDF-1.7\n")]).json()
+    assert newer["sha256"] != first["sha256"]
+    assert timed_jobs(state, template_id)[0]["sha256"] == newer["sha256"]
+    assert len(recorder.events["test_recipient"]) == 6
+    state.update_template(template_id, {"enabled": False})
+    assert stage(client, token, files=[("table.png", image_data("PNG")), ("third.pdf", b"%PDF-1.3\n")]).status_code == 201
+    assert len(recorder.events["test_recipient"]) == 6
 
 
 @pytest.mark.parametrize("failure", ["definite", "unconfirmed", None])

@@ -51,7 +51,7 @@ def _is_read_only(sql: str) -> bool:
 # 5：按数据源管理上传令牌。
 # 6：管理员个人上传令牌。
 # 7：按属主与数据源暂存动态媒体包。
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # §16 P6 台账约定：10 业务表 + 3 支撑表(admin_user/admin_session/admin_audit)
 # + 1 版本门表(schema_version) + 4 功能表(channel_config/data_snapshot/pending_member/dept_option)
@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS data_inbox_log (
   error_msg       VARCHAR(512)  DEFAULT NULL,
   created_at      VARCHAR(32)   NOT NULL,
   batch_key       VARCHAR(64)   DEFAULT NULL,
+  wait_until      VARCHAR(32)   DEFAULT NULL,
   archive_pending INTEGER       NOT NULL DEFAULT 0,
   PRIMARY KEY (template_id, planned_at),
   UNIQUE (template_id, period_key, sha256, planned_at)
@@ -818,6 +819,8 @@ def _upgrade_mysql_schema(proxy: "MySQLConnProxy") -> None:
         proxy.execute("ALTER TABLE task_template ADD COLUMN is_manual TINYINT NOT NULL DEFAULT 0")
     if not proxy.execute("SHOW COLUMNS FROM task_template LIKE 'manual_deadline_at'").fetchone():
         proxy.execute("ALTER TABLE task_template ADD COLUMN manual_deadline_at VARCHAR(32) DEFAULT NULL")
+    if not proxy.execute("SHOW COLUMNS FROM data_inbox_log LIKE 'wait_until'").fetchone():
+        proxy.execute("ALTER TABLE data_inbox_log ADD COLUMN wait_until VARCHAR(32) DEFAULT NULL")
     for column, definition in (
         ("receipt_phrase", "VARCHAR(80) DEFAULT NULL"), ("receipt_platform", "VARCHAR(16) DEFAULT NULL"),
         ("receipt_prompt_at", "VARCHAR(32) DEFAULT NULL"), ("receipt_at", "VARCHAR(32) DEFAULT NULL"),

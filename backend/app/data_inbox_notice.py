@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 MAX_NOTICE_ITEMS = 32
 MAX_MANIFEST_BYTES = 128 * 1024
+DEFAULT_WAIT_MINUTES = 15
+WAIT_FOR_MEDIA = {"DATA_INBOX_MEDIA_MISSING", "DATA_INBOX_MEDIA_STALE", "DATA_INBOX_MEDIA_ALREADY_SENT"}
 
 
 def _bad_upload(reason):
@@ -97,6 +99,16 @@ def config_for(template):
                     and spec.get("variable_notice") is None) else None
 
 
+def normalize_dispatch_settings(spec):
+    minutes = spec.get("media_wait_minutes", DEFAULT_WAIT_MINUTES)
+    if type(minutes) is not int or not 1 <= minutes <= 60:
+        raise BizError(400, "INVALID_DATA_INBOX_SETTING", "媒体等待窗口须为 1–60 分钟的整数")
+    automatic = spec.get("auto_push_on_stage", False)
+    if not isinstance(automatic, bool):
+        raise BizError(400, "INVALID_DATA_INBOX_SETTING", "入库自动推送须为布尔值")
+    return {"media_wait_minutes": minutes, "auto_push_on_stage": automatic}
+
+
 def _batch_path(state, owner_id, key, batch_id, *parts):
     if not re.fullmatch(r"[a-f0-9]{32}", batch_id):
         raise _bad_upload("媒体包编号无效")
@@ -161,6 +173,7 @@ def store_notice(state, key, owner_id, manifest, files):
                 "INSERT INTO data_inbox_media_batch(batch_id,owner_id,source_key,stored_at,sha256,manifest_json) "
                 "VALUES(?,?,?,?,?,?)", (batch_id, owner_id, key, stored_at, digest, batch["manifest_json"]),
             )
+            _enqueue_on_stage(state, owner_id, batch)
             commit_started = True
             state.conn.commit()
     except Exception:
@@ -233,13 +246,12 @@ def check_latest_media(state, template, now):
         _check_fresh(_batch(state, template["owner_id"], spec["data_source_key"]), spec, now)
 
 
-def _timed_hash_seen(state, template_id, key, sha256):
+def _media_hash_seen(state, template_id, sha256):
     return state.conn.execute(
-        "SELECT 1 FROM data_inbox_log j WHERE j.template_id=? AND BINARY j.source_key=BINARY ? AND j.sha256=? "
-        "AND CHAR_LENGTH(j.planned_at)=19 AND j.file_name LIKE 'media-%' "
-        "AND (j.status IN ('media_pending','media_sending') OR EXISTS (SELECT 1 FROM task_instance i "
+        "SELECT 1 FROM data_inbox_log j WHERE j.template_id=? AND j.sha256=? AND j.file_name LIKE 'media-%' "
+        "AND (j.status IN ('media_pending','media_sending') OR (j.row_count>0 AND EXISTS (SELECT 1 FROM task_instance i "
         "JOIN reminder_log r ON r.instance_id=i.id WHERE i.template_id=j.template_id AND i.period_key=j.batch_key "
-        "AND r.result IN ('sent','pending'))) LIMIT 1", (template_id, key, sha256),
+        "AND r.result IN ('sent','pending')))) LIMIT 1", (template_id, sha256),
     ).fetchone() is not None
 
 
@@ -249,70 +261,160 @@ def _job(state, template_id, planned_at):
 
 
 def _log_job(state, template_id, key, canonical, planned, batch, count, status, now, *,
-             batch_key=None, reason=None):
+             batch_key=None, reason=None, wait_until=None):
     state.conn.execute(
         "INSERT INTO data_inbox_log(source_key,template_id,period_key,planned_at,file_name,sha256,"
-        "row_count,status,created_at,batch_key,error_msg) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "row_count,status,created_at,batch_key,error_msg,wait_until) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (key, template_id, canonical, planned, f"media-{batch['batch_id']}.json" if batch else None,
-         batch["sha256"] if batch else None, count, status, now, batch_key, reason),
+         batch["sha256"] if batch else None, count, status, now, batch_key, reason, wait_until),
     )
 
 
-def prepare_push(scheduler, template_id, now, *, scheduled_at=None, actor="system", skip_completed=False):
+def _enqueue_on_stage(state, owner_id, batch):
+    key, stored_at = batch["source_key"], batch["stored_at"]
+    rows = state.conn.execute(
+        "SELECT * FROM task_template WHERE owner_id=? AND enabled=1 AND deleted=0 AND kind='notice' "
+        "AND BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(spec_json),spec_json,NULL),'$.data_source_key'))=BINARY ? "
+        "AND JSON_TYPE(JSON_EXTRACT(IF(JSON_VALID(spec_json),spec_json,NULL),'$.auto_push_on_stage'))='BOOLEAN'",
+        (owner_id, key),
+    ).fetchall()
+    planned = f"{stored_at}.{batch['batch_id'][:12]}"
+    for row in rows:
+        spec = config_for(state._deserialize_template_row(row))
+        if not spec or not spec.get("auto_push_on_stage"):
+            continue
+        _log_job(state, row["template_id"], key, "once" if row["is_manual"] else stored_at[:10],
+                 planned, batch, None, "media_staged", stored_at)
+
+
+def close_changed_queue(state, template_id, existing, current, now_s):
+    """与模板修改同事务提交，短时间停用再启用也不会恢复旧等待。"""
+    previous = config_for(existing)
+    if not previous:
+        return
+    spec = config_for(current) if current["enabled"] else None
+    if not spec or spec["data_source_key"] != previous["data_source_key"]:
+        condition, reason = "status IN ('media_waiting','media_staged')", "模板已停用或媒体数据源已变更"
+    elif previous.get("auto_push_on_stage") and not spec.get("auto_push_on_stage"):
+        condition, reason = "status='media_staged'", "模板已关闭新媒体包入库后自动推送"
+    else:
+        return
+    state.conn.execute(
+        f"UPDATE data_inbox_log SET status='skipped', error_msg=?, created_at=? WHERE template_id=? AND {condition}",
+        (reason, now_s, template_id),
+    )
+
+
+def _skip_job(state, job, now_s, reason):
+    state.conn.execute(
+        "UPDATE data_inbox_log SET status='skipped', error_msg=?, created_at=? WHERE template_id=? AND planned_at=?",
+        (reason, now_s, job["template_id"], job["planned_at"]),
+    )
+    state.conn.commit()
+    return {"media_skipped": True}
+
+
+def prepare_push(scheduler, template_id, now, *, scheduled_at=None, resume_waiting=False, staged_job_at=None,
+                 actor="system", skip_completed=False):
     state, now_s = scheduler.state, format_dt(now)
     timed = scheduled_at is not None
-    planned = format_dt(scheduled_at) if timed else f"{now_s}.{uuid.uuid4().hex[:12]}"
+    automatic = staged_job_at is not None
+    manual = not (timed or automatic)
+    planned = format_dt(scheduled_at) if timed else (staged_job_at or f"{now_s}.{uuid.uuid4().hex[:12]}")
     with state.lock, state.conn:
+        # 定时、入库和手推按同一模板行串行准备。哈希检查和投递占位在同一事务内。
         row = state.conn.execute("SELECT * FROM task_template WHERE template_id=? AND deleted=0 FOR UPDATE",
                                  (template_id,)).fetchone()
+        job = _job(state, template_id, planned) if not manual else None
+        if resume_waiting or automatic:
+            expected = "media_waiting" if resume_waiting else "media_staged"
+            if not job or job["status"] != expected:
+                return None
+        elif job:
+            return None
         if not row or not row["enabled"]:
-            if timed:
+            if job:
+                return _skip_job(state, job, now_s, "模板已停用或删除")
+            if not manual:
                 return None
             raise BizError(404, "NOT_FOUND", "任务模板不存在或未启用")
         template = state._deserialize_template_row(row)
         spec = config_for(template)
-        if not spec or (timed and (template["is_manual"]
-                                   or scheduled_at.strftime("%H:%M") not in (template["notice_times"] or []))):
-            if timed:
+        if not spec or (job and spec["data_source_key"] != job["source_key"]):
+            if job:
+                return _skip_job(state, job, now_s, "模板的媒体数据源已变更")
+            if not manual:
                 return None
             raise BizError(409, "DATA_INBOX_MEDIA_CHANGED", "媒体数据源配置已变更，请刷新后重试")
-        if timed and _job(state, template_id, planned):
-            return None
+        if automatic and not spec.get("auto_push_on_stage"):
+            return _skip_job(state, job, now_s, "模板已关闭新媒体包入库后自动推送")
         owner, key = template["owner_id"], spec["data_source_key"]
-        canonical = "once" if template["is_manual"] else now_s[:10]
-        batch = _batch(state, owner, key, lock=True)
+        canonical = job["period_key"] if job else ("once" if template["is_manual"] else planned[:10])
+        wait_until = None
+        if timed:
+            from .scheduler import is_template_anchor_day
+            if (template["is_manual"] or scheduled_at.strftime("%H:%M") not in (template["notice_times"] or [])
+                    or not is_template_anchor_day(template, scheduled_at)):
+                return _skip_job(state, job, now_s, "模板的定时计划已变更") if job else None
+            cutoff = parse_dt(job["wait_until"]) if job else (
+                parse_dt(planned) + timedelta(minutes=spec.get("media_wait_minutes", DEFAULT_WAIT_MINUTES)))
+            wait_until = format_dt(cutoff)
+        batch_id = job["file_name"][6:-5] if automatic else None
+        batch = _batch(state, owner, key, batch_id, lock=True)
         try:
             state.require_data_inbox_notice_owner(key, state._active_inbox_token_admin(owner))
             _check_fresh(batch, spec, now)
+            if timed and batch["stored_at"] >= wait_until:
+                raise BizError(409, "DATA_INBOX_MEDIA_MISSING", "等待窗口内尚未入库新媒体包")
+            if not manual and _media_hash_seen(state, template_id, batch["sha256"]):
+                raise BizError(409, "DATA_INBOX_MEDIA_ALREADY_SENT", "媒体包内容已发送或正在投递，等待数据源更新")
             platform = scheduler._template_platform(template)
             if platform not in state._owner_allowed_platforms(owner) or not scheduler.supports_inbox_notice(platform):
                 raise BizError(503, "PUSH_UNAVAILABLE", "当前办公软件平台的投递通道未就绪")
-            if timed and _timed_hash_seen(state, template_id, key, batch["sha256"]):
-                raise BizError(409, "DATA_INBOX_MEDIA_ALREADY_SENT", "最新媒体包内容已定时发送，等待数据源更新")
         except BizError as exc:
-            if not timed:
+            if manual:
                 raise
-            _log_job(state, template_id, key, canonical, planned, batch, 0, "skipped", now_s, reason=exc.message)
+            reason = exc.message
+            if timed and exc.code in WAIT_FOR_MEDIA:
+                if now_s < wait_until:
+                    if not job:
+                        _log_job(state, template_id, key, canonical, planned, None, None, "media_waiting", now_s,
+                                 reason=reason, wait_until=wait_until)
+                        state.conn.commit()
+                    return None
+                minutes = int((cutoff - parse_dt(planned)).total_seconds() // 60)
+                reason = f"超过 {minutes} 分钟等待窗口仍未收到新媒体包"
+            if job:
+                return _skip_job(state, job, now_s, reason)
+            _log_job(state, template_id, key, canonical, planned, None, 0, "skipped", now_s,
+                     reason=reason, wait_until=wait_until)
             state.conn.commit()
-            return {"media_planned_at": planned, "media_skipped": True}
+            return {"media_skipped": True}
         only_phones = None
         if skip_completed:
             deliverable = {member["phone"] for member in state.template_deliverable_members(template)}
             only_phones = deliverable - state.push_excluded_phones(template, canonical)
             if not only_phones:
                 raise BizError(409, "ALL_SENT", "当前没有需要补发的可投递成员")
-        if not timed:
+        if manual:
             state.check_manual_push_cooldown(template_id, actor=actor, now_dt=now)
         batch_key = scheduler._next_batch_period_key(template_id, canonical, now)
         deadline = format_dt(now + timedelta(hours=24))
         instances = state.ensure_template_instances(template_id, batch_key, deadline, now_s,
                                                    trigger_at=now_s, track_receipt=False, only_phones=only_phones)
-        _log_job(state, template_id, key, canonical, planned, batch, len(instances), "media_pending", now_s,
-                 batch_key=batch_key)
+        if job:
+            state.conn.execute(
+                "UPDATE data_inbox_log SET status='media_pending', file_name=?, sha256=?, row_count=?, "
+                "batch_key=?, error_msg=NULL WHERE template_id=? AND planned_at=?",
+                (f"media-{batch['batch_id']}.json", batch["sha256"], len(instances), batch_key, template_id, planned),
+            )
+        else:
+            _log_job(state, template_id, key, canonical, planned, batch, len(instances), "media_pending", now_s,
+                     batch_key=batch_key)
         state.conn.commit()
         return {"template_id": template_id, "media_planned_at": planned, "period_key": batch_key,
                 "pushed_at": now_s, "deadline_at": deadline, "new_batch": True,
-                "instance_count": len(instances), "skip_completed": skip_completed}
+                "instance_count": len(instances), "skip_completed": skip_completed, "auto_on_stage": automatic}
 
 
 def _fully_delivered(state, job):
@@ -357,6 +459,8 @@ def execute_push(scheduler, template_id, prep, now):
             spec = config_for(template) if template else None
             if not template or not template["enabled"] or not spec or spec["data_source_key"] != job["source_key"]:
                 raise BizError(409, "DATA_INBOX_MEDIA_CHANGED", "模板已停用或媒体数据源已变更")
+            if prep.get("auto_on_stage") and not spec.get("auto_push_on_stage"):
+                raise BizError(409, "DATA_INBOX_MEDIA_CHANGED", "模板已关闭新媒体包入库后自动推送")
             if not re.fullmatch(r"media-[a-f0-9]{32}\.json", job["file_name"] or ""):
                 raise OSError("媒体包引用无效")
             batch_id = job["file_name"][6:-5]
@@ -389,21 +493,60 @@ def execute_push(scheduler, template_id, prep, now):
     return stats
 
 
+def _deliver_prepared(scheduler, template_id, prep, now, stats):
+    if not prep:
+        return
+    if prep.get("media_skipped"):
+        stats["skipped"] += 1
+        return
+    stats["generated_instances"] += prep["instance_count"]
+    result = execute_push(scheduler, template_id, prep, now)
+    for key in ("sent", "failed", "skipped", "missed"):
+        stats[key] += result[key]
+
+
+def dispatch_queued(scheduler, now, stats, *, source_key=None, owner_id=None):
+    """主动唤醒和定时兜底都从已提交的队列恢复，优先处理定时等待。"""
+    sql = "SELECT j.template_id,j.planned_at,j.status FROM data_inbox_log j"
+    condition = " WHERE j.status IN ('media_waiting','media_staged')"
+    params = ()
+    if source_key is not None:
+        sql += " JOIN task_template t ON t.template_id=j.template_id"
+        condition += " AND BINARY j.source_key=BINARY ? AND t.owner_id=?"
+        params = (source_key, owner_id)
+    jobs = scheduler.state.conn.execute(
+        sql + condition + " ORDER BY (j.status='media_waiting') DESC, j.planned_at, j.template_id", params,
+    ).fetchall()
+    for job in jobs:
+        template_id, planned = job["template_id"], job["planned_at"]
+        try:
+            if job["status"] == "media_waiting":
+                prep = prepare_push(scheduler, template_id, now, scheduled_at=parse_dt(planned), resume_waiting=True)
+            else:
+                prep = prepare_push(scheduler, template_id, now, staged_job_at=planned)
+            _deliver_prepared(scheduler, template_id, prep, now, stats)
+        except Exception:
+            logger.exception("媒体调度队列处理失败 template=%s planned_at=%s", template_id, planned)
+
+
+def wake_source(scheduler, key, owner_id):
+    stats = dict.fromkeys(("generated_instances", "sent", "failed", "skipped", "missed"), 0)
+    try:
+        dispatch_queued(scheduler, scheduler.now(), stats, source_key=key, owner_id=owner_id)
+    except Exception:
+        logger.exception("媒体入库唤醒失败 source_key=%s", key)
+
+
 def dispatch_scheduled(scheduler, template, now, stats):
+    max_delay = max(scheduler.COMPENSATION_WINDOW_SECONDS, config_for(template).get(
+        "media_wait_minutes", DEFAULT_WAIT_MINUTES) * 60)
+    template_id = template["template_id"]
     for at in sorted(template["notice_times"] or []):
         planned = scheduler._build_planned_dt(now, at)
-        if not 0 <= (now - planned).total_seconds() <= scheduler.COMPENSATION_WINDOW_SECONDS:
+        if not 0 <= (now - planned).total_seconds() <= max_delay:
             continue
-        prep = prepare_push(scheduler, template["template_id"], now, scheduled_at=planned)
-        if not prep:
-            continue
-        if prep.get("media_skipped"):
-            stats["skipped"] += 1
-            continue
-        stats["generated_instances"] += prep["instance_count"]
-        result = execute_push(scheduler, template["template_id"], prep, now)
-        for key in ("sent", "failed", "skipped", "missed"):
-            stats[key] += result[key]
+        prep = prepare_push(scheduler, template_id, now, scheduled_at=planned)
+        _deliver_prepared(scheduler, template_id, prep, now, stats)
 
 
 def fail_interrupted_pushes(state):
@@ -427,12 +570,12 @@ def cleanup_media_batches(state):
             "AND EXISTS (SELECT 1 FROM data_inbox_media_batch newer WHERE newer.owner_id=b.owner_id "
             "AND newer.source_key=b.source_key AND newer.id>b.id) "
             "AND NOT EXISTS (SELECT 1 FROM data_inbox_log j WHERE j.file_name=CONCAT('media-',b.batch_id,'.json') "
-            "AND j.status IN ('media_pending','media_sending')) ORDER BY b.stored_at,b.id LIMIT 200 FOR UPDATE",
+            "AND j.status IN ('media_staged','media_pending','media_sending')) ORDER BY b.stored_at,b.id LIMIT 200 FOR UPDATE",
             (cutoff,),
         ).fetchall()
         # 候选查询等行锁期间可能已有准备事务提交，删除前用当前读再确认引用。
         rows = [row for row in rows if not state.conn.execute(
-            "SELECT 1 FROM data_inbox_log WHERE file_name=? AND status IN ('media_pending','media_sending') "
+            "SELECT 1 FROM data_inbox_log WHERE file_name=? AND status IN ('media_staged','media_pending','media_sending') "
             "LIMIT 1 FOR UPDATE", (f"media-{row['batch_id']}.json",),
         ).fetchone()]
         if rows:

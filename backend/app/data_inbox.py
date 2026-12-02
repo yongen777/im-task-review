@@ -150,8 +150,8 @@ def publish_upload(state, key, filename, stream):
 
 def latest_record(state, template_id, key):
     row = state.conn.execute(
-        "SELECT source_key, period_key, file_name, sha256, row_count, status, error_msg, created_at "
-        "FROM data_inbox_log WHERE template_id=? AND source_key=? "
+        "SELECT source_key, period_key, file_name, sha256, row_count, status, error_msg, created_at, wait_until "
+        "FROM data_inbox_log WHERE template_id=? AND BINARY source_key=BINARY ? "
         "ORDER BY created_at DESC, planned_at DESC LIMIT 1", (template_id, key),
     ).fetchone()
     return dict(row) if row else None

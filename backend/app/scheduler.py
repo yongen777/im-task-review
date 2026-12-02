@@ -2015,8 +2015,9 @@ class Scheduler:
         from .portal import run_portal_tasks
         run_portal_tasks(self, cur_dt)
         from .data_inbox_dispatch import dispatch, recover
-        from .data_inbox_notice import config_for as media_config, dispatch_scheduled as dispatch_media
+        from .data_inbox_notice import config_for as media_config, dispatch_queued as recover_media, dispatch_scheduled as dispatch_media
         recover(self, cur_dt)
+        recover_media(self, cur_dt, stats)
 
         for tpl in self.state.list_active_templates(include_notice=True):
             if not is_template_anchor_day(tpl, cur_dt):
