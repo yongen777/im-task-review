@@ -121,6 +121,7 @@ class KnowledgeBotConfig:
     encrypt_key: str = field(default="", repr=False)
     verify_token: str = field(default="", repr=False)
     api_base: str = "https://imtwo.zdxlz.com"
+    callback_app_id: str = ""
 
     @classmethod
     def from_env(cls) -> "KnowledgeBotConfig":
@@ -131,6 +132,7 @@ class KnowledgeBotConfig:
             api_url=os.environ.get("IMT_KB_API_URL", "").strip().rstrip("/"),
             sag_user=os.environ.get("IMT_KB_SAG_USER", ""),
             app_id=os.environ.get("IMT_KB_ZDXLZ_APP_ID", "").strip(),
+            callback_app_id=os.environ.get("IMT_KB_ZDXLZ_CALLBACK_APP_ID", "").strip(),
             app_secret=os.environ.get("IMT_KB_ZDXLZ_APP_SECRET", "").strip(),
             encrypt_key=os.environ.get("IMT_KB_ZDXLZ_ENCRYPT_KEY", "").strip(),
             verify_token=os.environ.get("IMT_KB_ZDXLZ_VERIFY_TOKEN", "").strip(),

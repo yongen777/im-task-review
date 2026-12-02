@@ -1,6 +1,9 @@
 """知识库机器人的独立回调及管理员设置。"""
 from __future__ import annotations
 
+import logging
+import re
+
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, constr
@@ -9,6 +12,8 @@ from ..api.admin import _admin_profile, _is_super_admin, error_response, require
 from ..api.events import _extract_message_text, _extract_union_id, _extract_user_id
 from ..channels.zdxlz import SignatureVerificationError, is_event_timestamp_fresh
 from .bot import KnowledgeBot
+
+logger = logging.getLogger(__name__)
 
 CALLBACK_PATH = "/api/kb/zdxlz/callback"
 ADMIN_PATH = "/api/admin/channel-config/kb"
@@ -23,8 +28,9 @@ class GrantUpdate(BaseModel):
     source_ids: list[SourceId]
 
 
-def create_knowledge_callback(bot: KnowledgeBot) -> APIRouter:
+def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "") -> APIRouter:
     router = APIRouter()
+    expected_app_id = callback_app_id or bot.channel.config.app_id
 
     @router.get(CALLBACK_PATH)
     async def verify(request: Request):
@@ -57,7 +63,10 @@ def create_knowledge_callback(bot: KnowledgeBot) -> APIRouter:
             return error_response(400, "KB_CALLBACK_INVALID", "回调报文无法解密")
 
         app_id = event.get("appId", event.get("app_id"))
-        if app_id is not None and str(app_id) != bot.channel.config.app_id:
+        received_app_id = str(app_id) if app_id is not None else None
+        if received_app_id is not None and received_app_id != expected_app_id:
+            logged_app_id = received_app_id if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", received_app_id) else "<invalid>"
+            logger.warning("知识库回调应用不匹配 appId=%s", logged_app_id)
             return error_response(401, "KB_CALLBACK_WRONG_APP", "回调应用不匹配")
         if event.get("eventType") != "callback:direct" or event.get("groupId"):
             return {"ok": True}

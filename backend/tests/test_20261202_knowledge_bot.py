@@ -152,6 +152,46 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
                for secret in ["13800009999", "合成测试", "合成回答", "union-test", "Q1"])
 
 
+def test_callback_short_id_is_independent_of_send_app_id(config, store, monkeypatch, caplog):
+    api_app_id = "00000000-0000-4000-8000-000000000202"
+    for key, value in {
+        "IMT_KB_ENABLED": "1",
+        "IMT_KB_API_URL": config.kb.api_url,
+        "IMT_KB_SAG_USER": config.kb.sag_user,
+        "IMT_KB_ZDXLZ_APP_ID": api_app_id,
+        "IMT_KB_ZDXLZ_CALLBACK_APP_ID": "73821",
+        "IMT_KB_ZDXLZ_APP_SECRET": config.kb.app_secret,
+        "IMT_KB_ZDXLZ_ENCRYPT_KEY": config.kb.encrypt_key,
+        "IMT_KB_ZDXLZ_VERIFY_TOKEN": config.kb.verify_token,
+        "IMT_KB_ZDXLZ_API_BASE": config.kb.api_base,
+    }.items():
+        monkeypatch.setenv(key, value)
+    kb = KnowledgeBotConfig.from_env()
+    sends = []
+
+    def send(self, recipient, text, idem_key, receive_type="user"):
+        sends.append((self.config.app_id, recipient))
+        return SendResult(True, "sent")
+
+    monkeypatch.setattr(ZdxlzChannel, "send_text", send)
+    monkeypatch.setattr(SagClient, "search", lambda *_: sag_response())
+    monkeypatch.setattr(SagClient, "documents", lambda *_: {})
+    role = store.create_role("短 ID 回调")
+    add_member(store, role["role_id"], "13800000001", "user-test")
+    public, _, _, main_channel = create_apps(replace(config, kb=kb), store)
+    repository = KnowledgeBotStore(store)
+    repository.replace_grants(role["role_id"], ["s1"], "test-admin")
+    try:
+        with TestClient(public) as client:
+            assert post_event(client, kb, app_id=73821).status_code == 200
+            assert post_event(client, kb, "wrong-app", app_id=73822).status_code == 401
+            wait_for(lambda: bool(sends))
+    finally:
+        main_channel.close()
+    assert sends == [(api_app_id, "user-test")]
+    assert any("appId=73822" in message for message in caplog.messages)
+
+
 def test_permission_scope_denies_unbound_disabled_wrong_platform_and_conflicting_ids(config, store):
     public, _, _, main_channel = create_apps(config, store)
     repository = KnowledgeBotStore(store)
