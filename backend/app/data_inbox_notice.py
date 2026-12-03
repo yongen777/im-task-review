@@ -465,7 +465,8 @@ def execute_push(scheduler, template_id, prep, now):
                 raise OSError("媒体包引用无效")
             batch_id = job["file_name"][6:-5]
             owner, key = template["owner_id"], job["source_key"]
-            batch = _batch(state, owner, key, batch_id)
+            with state.lock:
+                batch = _batch(state, owner, key, batch_id)
             _check_fresh(batch, spec, now)
             if batch["sha256"] != job["sha256"]:
                 raise OSError("媒体包与投递记录不一致")
@@ -514,9 +515,10 @@ def dispatch_queued(scheduler, now, stats, *, source_key=None, owner_id=None):
         sql += " JOIN task_template t ON t.template_id=j.template_id"
         condition += " AND BINARY j.source_key=BINARY ? AND t.owner_id=?"
         params = (source_key, owner_id)
-    jobs = scheduler.state.conn.execute(
-        sql + condition + " ORDER BY (j.status='media_waiting') DESC, j.planned_at, j.template_id", params,
-    ).fetchall()
+    with scheduler.state.lock:
+        jobs = scheduler.state.conn.execute(
+            sql + condition + " ORDER BY (j.status='media_waiting') DESC, j.planned_at, j.template_id", params,
+        ).fetchall()
     for job in jobs:
         template_id, planned = job["template_id"], job["planned_at"]
         try:

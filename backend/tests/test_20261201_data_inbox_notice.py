@@ -5,6 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from threading import Barrier, Event, Lock, RLock
 from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -23,6 +24,47 @@ from test_20261127_data_inbox_personal_token import issue
 SOURCE = "demo_notice"
 SECOND = "13900009402"
 UNACTIVATED = "13900009403"
+
+
+@pytest.mark.parametrize("source_key", [None, SOURCE])
+def test_dispatch_queued_locks_fetch_only(monkeypatch, source_key):
+    from app import data_inbox_notice
+
+    lock = Lock()
+    calls = []
+    jobs = [
+        {"template_id": "waiting", "planned_at": format_dt(NOW), "status": "media_waiting"},
+        {"template_id": "staged", "planned_at": format_dt(NOW), "status": "media_staged"},
+    ]
+
+    def fetchall():
+        assert lock.locked()
+        calls.append("fetch")
+        return jobs
+
+    def execute(sql, params):
+        assert lock.locked()
+        assert params == (() if source_key is None else (SOURCE, 7))
+        calls.append("query")
+        return SimpleNamespace(fetchall=fetchall)
+
+    def prepare(scheduler, template_id, now, **kwargs):
+        assert not lock.locked()
+        calls.append(("prepare", template_id))
+        return {"template_id": template_id}
+
+    def deliver(scheduler, template_id, prep, now, stats):
+        assert not lock.locked()
+        assert prep["template_id"] == template_id
+        calls.append(("deliver", template_id))
+
+    scheduler = SimpleNamespace(state=SimpleNamespace(lock=lock, conn=SimpleNamespace(execute=execute)))
+    monkeypatch.setattr(data_inbox_notice, "prepare_push", prepare)
+    monkeypatch.setattr(data_inbox_notice, "_deliver_prepared", deliver)
+    data_inbox_notice.dispatch_queued(scheduler, NOW, {}, source_key=source_key, owner_id=7)
+    assert calls == ["query", "fetch", ("prepare", "waiting"), ("deliver", "waiting"),
+                     ("prepare", "staged"), ("deliver", "staged")]
+    assert not lock.locked()
 
 
 def image_data(format_name):
