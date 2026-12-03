@@ -235,11 +235,19 @@ def create_apps(
         notifiers=notifiers,
     )
 
-    kb_bot = None
-    if cfg.kb.enabled:
-        from .kb.bot import configure_knowledge_bot
+    from .kb.bot import configure_knowledge_bot
+    from .kb.routes import create_knowledge_admin, create_knowledge_callback
+    from .kb.settings import KnowledgeSettings
+    from .kb.storage import KnowledgeBotStore
 
-        kb_bot = configure_knowledge_bot(cfg, store, chan)
+    kb_settings = KnowledgeSettings(store, cfg, chan)
+    kb_repository = KnowledgeBotStore(store)
+    try:
+        kb_config = kb_settings.read()
+    except Exception:
+        logger.warning("读取知识库机器人配置失败，回退环境变量")
+        kb_config = cfg.kb
+    kb_bot = configure_knowledge_bot(kb_settings, kb_config, kb_repository) if kb_config.enabled else None
 
     public_app = FastAPI(
         title="IMTask Public Service", version="1.2.0", lifespan=kb_bot.lifespan if kb_bot else None,
@@ -305,14 +313,12 @@ def create_apps(
     admin_app.include_router(
         create_admin_router(
             store, notifier=active_notifier, public_base_url=cfg.public_base_url, notifiers=notifiers,
-            require_directory=True, knowledge_bot_enabled=kb_bot is not None,
+            require_directory=True, knowledge_bot_enabled=True,
         )
     )
     if kb_bot is not None:
-        from .kb.routes import create_knowledge_admin, create_knowledge_callback
-
-        public_app.include_router(create_knowledge_callback(kb_bot, callback_app_id=cfg.kb.callback_app_id))
-        admin_app.include_router(create_knowledge_admin(kb_bot))
+        public_app.include_router(create_knowledge_callback(kb_bot, callback_app_id=kb_config.callback_app_id))
+    admin_app.include_router(create_knowledge_admin(kb_settings, kb_repository, kb_bot, kb_config))
     _register_admin_spa_pages(admin_app)
 
     return public_app, admin_app, store, chan

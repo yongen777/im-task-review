@@ -11,17 +11,19 @@ from contextlib import asynccontextmanager
 
 from ..channels.plain_text import render_markdown
 from ..channels.zdxlz import ZdxlzChannel
-from ..config import Config, is_valid_public_base_url
-from ..state import StateStore
+from ..config import KnowledgeBotConfig
 from .sag import CitationDocument, SagClient, validate_citations
-from .storage import KnowledgeBotStore
+from .settings import KnowledgeSettings, channel_config, valid_api_url
+from .storage import KnowledgeBotStore, MemberScope
 
 logger = logging.getLogger(__name__)
 _DENIED = "您好，您的知识库问答权限尚未开通，请联系管理员。"
 _UNAVAILABLE = "知识库暂时无法完成查询，请稍后再试。"
 _NO_MATCH = "暂未在您有权限的知识库中找到相关内容。可以换个问法再试。"
+_RATE_LIMITED = "上一条问题正在查询中，请稍候片刻再发新问题。"
 _MAX_PENDING = 64
 _ANSWER_LIMIT = 1400
+_SOURCE_CACHE_SECONDS = 30
 
 
 def _visible_answer(answer: str, allowed: set[int] | None = None) -> tuple[str, list[int]]:
@@ -55,6 +57,9 @@ class KnowledgeBot:
         self._queued: set[str] = set()
         self._active_users: set[str] = set()
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="imtask-kb")
+        self._source_lock = threading.Lock()
+        self._source_ids: list[str] = []
+        self._sources_expire_at = 0.0
 
     @asynccontextmanager
     async def lifespan(self, _app):
@@ -82,48 +87,40 @@ class KnowledgeBot:
         return True
 
     def _run(self, event_hash: str, user_id: str, union_id: str, question: str) -> None:
-        started = time.monotonic()
         try:
-            if not self.repository.claim(event_hash, len(question)):
-                return
-            status, hits = self._answer_and_send(event_hash, user_id, union_id, question)
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            self.repository.finish(event_hash, status, elapsed_ms, hits)
+            if self.repository.claim(event_hash):
+                self._answer_and_send(event_hash, user_id, union_id, question)
         except Exception:
-            logger.warning("知识库问答记录读写失败")
+            logger.warning("知识库消息处理失败")
         finally:
             with self._lock:
                 self._queued.remove(event_hash)
 
-    def _answer_and_send(
-        self, event_hash: str, user_id: str, union_id: str, question: str,
-    ) -> tuple[str, list[str]]:
+    def _catalog(self) -> list[str]:
+        with self._source_lock:
+            if time.monotonic() >= self._sources_expire_at:
+                self._source_ids = list(dict.fromkeys(
+                    source["id"] for source in self.sag.sources()
+                    if isinstance(source["id"], str) and 1 <= len(source["id"]) <= 128
+                ))
+                self._sources_expire_at = time.monotonic() + _SOURCE_CACHE_SECONDS
+            return self._source_ids
+
+    def _answer_and_send(self, event_hash: str, user_id: str, union_id: str, question: str) -> None:
         active_key = None
-        hits: list[str] = []
         try:
             try:
-                phone, sources = self.repository.access(user_id, union_id)
+                member = self.repository.member(user_id, union_id)
                 # 同一在册成员可能分别用 userId 和 union_id 触发回调。
-                key = f"member:{phone}" if phone else f"event:{union_id or user_id}"
-                with self._lock:
-                    if key in self._active_users:
-                        return "rate_limited", []
-                    self._active_users.add(key)
-                    active_key = key
-                if not sources:
-                    reply, status = _DENIED, "denied"
-                elif len(question) > 4000:
-                    reply, status = "问题过长，请缩短到 4000 字以内再试。", "invalid_query"
-                else:
-                    reply, hits = self._retrieve(question, sources)
-                    status = "answered" if reply else "no_match"
-                    reply = reply or _NO_MATCH
-                    # 检索期间可能撤权或重绑，发送前重新检查授权范围。
-                    current_phone, current_sources = self.repository.access(user_id, union_id)
-                    if current_phone != phone or not set(sources).issubset(current_sources):
-                        reply, status, hits = _DENIED, "denied", []
+                reply = _DENIED
+                if member is not None:
+                    with self._lock:
+                        if member.phone not in self._active_users:
+                            active_key = member.phone
+                            self._active_users.add(active_key)
+                    reply = self._reply(member, user_id, union_id, question) if active_key else _RATE_LIMITED
             except Exception:
-                reply, status, hits = _UNAVAILABLE, "sag_error", []
+                reply = _UNAVAILABLE
 
             try:
                 result = self.channel.send_text(
@@ -131,14 +128,26 @@ class KnowledgeBot:
                     receive_type="user" if user_id else "union_id",
                 )
                 if not result.ok:
-                    status = "send_error"
+                    logger.warning("知识库机器人回复发送失败")
             except Exception:
-                status = "send_error"
-            return status, hits
+                logger.warning("知识库机器人回复发送失败")
         finally:
             if active_key is not None:
                 with self._lock:
                     self._active_users.remove(active_key)
+
+    def _reply(self, member: MemberScope, user_id: str, union_id: str, question: str) -> str:
+        sources = self.repository.allowed_sources(member, self._catalog())
+        if not sources:
+            return _DENIED
+        if len(question) > 4000:
+            return "问题过长，请缩短到 4000 字以内再试。"
+        reply, _ = self._retrieve(question, sources)
+        # 检索期间可能撤权或重绑，发送前重新检查本轮实际使用的信源。
+        current = self.repository.member(user_id, union_id)
+        if current is None or current.phone != member.phone or self.repository.allowed_sources(current, sources) != sources:
+            return _DENIED
+        return reply or _NO_MATCH
 
     def _retrieve(self, question: str, sources: list[str]) -> tuple[str, list[str]]:
         grounded_answers: list[str] = []
@@ -201,30 +210,23 @@ class KnowledgeBot:
         return answer, sorted(evidence_by_source)
 
 
-def configure_knowledge_bot(config: Config, state: StateStore, main_channel: ZdxlzChannel) -> KnowledgeBot | None:
-    kb = config.kb
+def configure_knowledge_bot(
+    settings: KnowledgeSettings, kb: KnowledgeBotConfig, repository: KnowledgeBotStore,
+) -> KnowledgeBot | None:
     if not (
-        kb.sag_user.strip() and is_valid_public_base_url(kb.api_url)
-        and is_valid_public_base_url(kb.api_base)
+        kb.sag_user.strip() and valid_api_url(kb.api_url) and valid_api_url(kb.api_base)
         and all((kb.app_id, kb.app_secret, kb.encrypt_key, kb.verify_token))
     ):
         logger.warning("知识库机器人配置不完整，入口未启用")
         return None
-    if any(getattr(kb, key) == getattr(current, key)
-           for current in (config, main_channel.config)
-           for key in ("app_id", "app_secret", "encrypt_key", "verify_token")):
+    if settings.conflicts_with_main(kb):
         logger.warning("知识库机器人凭证与任务机器人冲突，入口未启用")
         return None
 
-    repository = KnowledgeBotStore(state)
     try:
         repository.init_schema()
     except Exception:
         logger.error("知识库机器人数据库初始化失败，入口未启用")
         return None
-    channel = ZdxlzChannel(Config(
-        public_port=config.public_port, admin_port=config.admin_port, public_base_url=config.public_base_url,
-        app_id=kb.app_id, app_secret=kb.app_secret, encrypt_key=kb.encrypt_key,
-        verify_token=kb.verify_token, api_base=kb.api_base,
-    ))
+    channel = ZdxlzChannel(channel_config(settings.config, kb))
     return KnowledgeBot(channel, SagClient(kb.api_url, kb.sag_user), repository)

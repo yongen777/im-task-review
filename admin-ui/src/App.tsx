@@ -191,7 +191,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
                   <span>通道配置</span>
                 </div>
               </button>
-              {me.knowledge_bot_enabled && (
+              {me.role_level === 'super_admin' && (
                 <button
                   onClick={() => setActiveTab('knowledge-bot')}
                   className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
@@ -233,7 +233,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
           {activeTab === 'variable-stats' && isSuperAdmin && <StatisticsView variableOnly />}
               {activeTab === 'accounts' && isSuperAdmin && <AdminAccountsView />}
               {activeTab === 'channels' && isSuperAdmin && <ChannelSettingsView />}
-              {activeTab === 'knowledge-bot' && isSuperAdmin && me.knowledge_bot_enabled && <KnowledgeBotView />}
+              {activeTab === 'knowledge-bot' && me.role_level === 'super_admin' && <KnowledgeBotView />}
             </>
           )}
         </div>

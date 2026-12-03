@@ -3,15 +3,23 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import contextmanager
+from typing import Literal
 
 from fastapi import APIRouter, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, constr
+from starlette.concurrency import run_in_threadpool
 
 from ..api.admin import _admin_profile, _is_super_admin, error_response, require_session
 from ..api.events import _extract_message_text, _extract_union_id, _extract_user_id
 from ..channels.zdxlz import SignatureVerificationError, is_event_timestamp_fresh
+from ..config import KnowledgeBotConfig
+from ..state import is_valid_phone
 from .bot import KnowledgeBot
+from .sag import SagClient
+from .settings import KnowledgeSettings, valid_api_url
+from .storage import KnowledgeBotStore, department_path
 
 logger = logging.getLogger(__name__)
 
@@ -20,12 +28,30 @@ ADMIN_PATH = "/api/admin/channel-config/kb"
 _MAX_CALLBACK_BYTES = 65536
 
 SourceId = constr(strict=True, min_length=1, max_length=128)
-RoleId = constr(strict=True, min_length=1, max_length=64)
+DepartmentId = constr(strict=True, min_length=1, max_length=128)
 
 
-class GrantUpdate(BaseModel):
-    role_id: RoleId | None = Field(...)
-    source_ids: list[SourceId]
+class MemberSelection(BaseModel):
+    phone: constr(strict=True, min_length=11, max_length=11)
+    name: constr(strict=True, max_length=128) = ""
+
+
+class ScopeUpdate(BaseModel):
+    source_id: SourceId
+    mode: Literal["all_except", "allow_only"]
+    department_ids: list[DepartmentId] = Field(default_factory=list, max_length=5000)
+    members: list[MemberSelection] = Field(default_factory=list, max_length=5000)
+
+
+async def _config_body(request: Request) -> tuple[dict[str, str], bool | None]:
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError
+    payload, enabled = body.get("payload", {}), body.get("enabled")
+    if (not isinstance(payload, dict) or any(not isinstance(val, str) or len(val) > 2048 for val in payload.values())
+            or (enabled is not None and not isinstance(enabled, bool))):
+        raise ValueError
+    return payload, enabled
 
 
 def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "") -> APIRouter:
@@ -90,9 +116,12 @@ def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "") -
     return router
 
 
-def create_knowledge_admin(bot: KnowledgeBot) -> APIRouter:
+def create_knowledge_admin(
+    settings: KnowledgeSettings, repository: KnowledgeBotStore,
+    bot: KnowledgeBot | None, startup: KnowledgeBotConfig,
+) -> APIRouter:
     router = APIRouter()
-    state = bot.repository.state
+    state = repository.state
 
     def authorize(request: Request, *, write: bool = False):
         session, error = require_session(request, state, check_csrf=write)
@@ -100,48 +129,104 @@ def create_knowledge_admin(bot: KnowledgeBot) -> APIRouter:
             error = error_response(403, "FORBIDDEN", "知识库机器人设置仅超级管理员可访问")
         return session, error
 
+    @contextmanager
+    def sag_for(kb: KnowledgeBotConfig):
+        if bot is not None and (kb.api_url, kb.sag_user) == (startup.api_url, startup.sag_user):
+            yield bot.sag
+        else:
+            sag = SagClient(kb.api_url, kb.sag_user)
+            try:
+                yield sag
+            finally:
+                sag.close()
+
     @router.get(ADMIN_PATH)
     def overview(request: Request):
         _, error = authorize(request)
         if error is not None:
             return error
-        try:
-            sources = bot.sag.sources()
-            sag_status = "connected"
-        except Exception:
-            sources, sag_status = [], "unavailable"
-        roles = [
-            {"id": item["role_id"], "name": item["name"],
-             "owner": item["owner_display_name"] or item["owner_username"]}
-            for item in state.list_roles(platform="zdxlz")
-        ]
-        return {
-            "sag_status": sag_status, "sources": sources, "roles": roles,
-            "grants": bot.repository.grants(), "recent": bot.repository.recent(),
-        }
+        kb = settings.read()
+        sources, scopes, sag_status = [], {}, "unconfigured"
+        if kb.sag_user.strip() and valid_api_url(kb.api_url):
+            try:
+                with sag_for(kb) as sag:
+                    sources = sag.sources()
+            except Exception:
+                sag_status = "unavailable"
+            else:
+                sag_status = "connected"
+                if sources:
+                    scopes = repository.scopes()
+        return JSONResponse({
+            "config": settings.view(kb, startup, bot is not None),
+            "callback_url": settings.config.public_base_url.rstrip("/") + CALLBACK_PATH,
+            "sag_status": sag_status, "sources": sources, "scopes": scopes,
+        }, headers={"Cache-Control": "no-store"})
 
-    @router.put(ADMIN_PATH)
-    def update_grants(request: Request, update: GrantUpdate):
+    @router.post(f"{ADMIN_PATH}/config")
+    async def save_config(request: Request):
         session, error = authorize(request, write=True)
         if error is not None:
             return error
-        if len(update.source_ids) > 256:
-            return error_response(400, "KB_TOO_MANY_SOURCES", "单个授权对象最多选择 256 个信源")
-        if update.role_id is not None:
-            role = state.get_role(update.role_id)
-            if not role or role["role_id"] != update.role_id or role["platform"] != "zdxlz":
-                return error_response(404, "KB_ROLE_NOT_FOUND", "指定的量子密信角色不存在")
-        # 清空授权始终可用。涉及新增授权时核验信源确实存在。
-        existing = {grant["source_id"] for grant in bot.repository.grants() if grant["role_id"] == update.role_id}
-        added = set(update.source_ids) - existing
-        if added:
+        try:
+            payload, enabled = await _config_body(request)
+        except ValueError:
+            return error_response(400, "VALIDATION_FAILED", "配置格式有误")
+        try:
+            saved = await run_in_threadpool(settings.save, payload, enabled, session["username"])
+        except ValueError as exc:
+            return error_response(400, "VALIDATION_FAILED", str(exc))
+        except Exception:
+            logger.exception("保存知识库机器人配置失败")
+            return error_response(500, "SAVE_FAILED", "知识库机器人配置保存失败")
+        return {"ok": True, "config": settings.view(saved, startup, bot is not None), "restart_required": True}
+
+    @router.post(f"{ADMIN_PATH}/test")
+    async def test_connection(request: Request):
+        _, error = authorize(request, write=True)
+        if error is not None:
+            return error
+        try:
+            payload, _ = await _config_body(request)
+        except ValueError:
+            return error_response(400, "VALIDATION_FAILED", "配置格式有误")
+        try:
+            checks = await run_in_threadpool(settings.probe, payload)
+        except ValueError as exc:
+            return error_response(400, "VALIDATION_FAILED", str(exc))
+        return {"connected": all(checks.values()), "checks": checks}
+
+    @router.put(f"{ADMIN_PATH}/scope")
+    def update_scope(request: Request, update: ScopeUpdate):
+        session, error = authorize(request, write=True)
+        if error is not None:
+            return error
+        if update.source_id != update.source_id.strip() or any(not is_valid_phone(m.phone) for m in update.members):
+            return error_response(400, "VALIDATION_FAILED", "信源或成员标识有误")
+        kb = settings.read()
+        if not kb.sag_user.strip() or not valid_api_url(kb.api_url):
+            return error_response(400, "VALIDATION_FAILED", "请先配置 SAG API 地址和登录名")
+        try:
+            with sag_for(kb) as sag:
+                available = {source["id"] for source in sag.sources()}
+        except Exception:
+            return error_response(503, "KB_SAG_UNAVAILABLE", "SAG 暂不可用，无法核验信源")
+        if update.source_id not in available:
+            return error_response(404, "KB_SOURCE_NOT_FOUND", "所选信源不存在，请刷新后重试")
+
+        departments = []
+        contacts = getattr(state, "contacts", None)
+        for dept_id in dict.fromkeys(update.department_ids):
             try:
-                available = {source["id"] for source in bot.sag.sources()}
+                department = contacts.get_department(dept_id) if contacts is not None else None
             except Exception:
-                return error_response(503, "KB_SAG_UNAVAILABLE", "SAG 暂不可用，无法核验新增信源")
-            if not added.issubset(available):
-                return error_response(400, "KB_SOURCE_NOT_FOUND", "选中的信源已不存在，请刷新后重试")
-        bot.repository.replace_grants(update.role_id, update.source_ids, session["username"])
-        return {"ok": True}
+                department = None
+            path = department_path((department or {}).get("full_name") or "")
+            if not path or department.get("dept_id") != dept_id:
+                return error_response(400, "KB_DEPARTMENT_UNAVAILABLE", "无法核验所选量子密信部门，请重新选择")
+            departments.append({"dept_id": dept_id, "name": department.get("name") or path[-1], "path": "/".join(path)})
+        members = list({m.phone: {"phone": m.phone, "name": m.name.strip()} for m in update.members}.values())
+        repository.replace_scope(update.source_id, update.mode, departments, members, session["username"])
+        return {"ok": True, "scope": {"mode": update.mode, "departments": departments, "members": members}}
 
     return router

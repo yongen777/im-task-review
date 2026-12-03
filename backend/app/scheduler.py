@@ -88,6 +88,14 @@ async def run_upload_cleanup_loop(state: StateStore, stop_event: asyncio.Event) 
             await asyncio.to_thread(cleanup_media_batches, state)
         except Exception:
             logger.exception("动态媒体历史批次清理失败")
+        try:
+            from .kb.storage import KnowledgeBotStore
+
+            removed = await asyncio.to_thread(KnowledgeBotStore(state).cleanup_replays)
+            if removed:
+                logger.info("知识库去重记录清理完成，移除 %d 条", removed)
+        except Exception:
+            logger.exception("知识库去重记录清理失败")
 
 
 def _to_date(value: DateLike) -> date:

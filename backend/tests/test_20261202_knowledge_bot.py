@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
@@ -15,8 +16,9 @@ import pytest
 from fastapi.testclient import TestClient
 from mysql_testbank import TEST_CFG_BASE
 
+from app.channel_config import ChannelConfigStore, decrypt_json
 from app.channels.zdxlz import SendResult, ZdxlzChannel, encrypt_event_payload
-from app.config import Config, KnowledgeBotConfig
+from app.config import Config, KnowledgeBotConfig, format_dt
 from app.channels.plain_text import render_markdown
 from app.kb.bot import KnowledgeBot
 from app.kb.sag import CitationDocument, SagClient
@@ -27,6 +29,20 @@ from app.state import StateStore
 CALLBACK = "/api/kb/zdxlz/callback"
 ADMIN = "/api/admin/channel-config/kb"
 LOGIN = "SAG 固定联调账号"
+
+
+def test_disabled_bot_keeps_super_admin_settings_available(config, store):
+    session = store.create_admin_session(store.upsert_admin_user("admin", "Test-Password-2026"))
+    public, admin, _, channel = create_apps(replace(config, kb=KnowledgeBotConfig()), store)
+    try:
+        with TestClient(public) as web, TestClient(admin) as client:
+            client.cookies.set("sid", session["sid"])
+            assert web.get(CALLBACK).status_code == 404
+            response = client.get(ADMIN)
+            assert response.status_code == 200
+            assert response.json()["config"]["enabled"] is False
+    finally:
+        channel.close()
 
 
 @pytest.fixture
@@ -73,6 +89,14 @@ def add_member(store, role_id, phone, external_id, *, platform="zdxlz", external
     store.upsert_delivery_target(phone, external_id, platform=platform, external_type=external_type)
 
 
+def sources(*ids):
+    return [{"id": source_id, "name": source_id, "document_count": 2, "status": "ready"} for source_id in ids]
+
+
+def replay_hashes(store):
+    return {row["event_hash"] for row in store.conn.execute("SELECT event_hash FROM kb_question_log").fetchall()}
+
+
 def sag_response(source_id="s1"):
     return {"output": "合成回答[1]", "citations": [
         {"n": 1, "kind": "internal", "source_id": source_id, "chunk_id": "c1"},
@@ -100,6 +124,7 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
         sends.append((self.config.app_id, recipient, text, idem_key, receive_type))
         return SendResult(True, "sent")
 
+    monkeypatch.setattr(SagClient, "sources", lambda _: sources("s1"))
     monkeypatch.setattr(SagClient, "ask", search)
     monkeypatch.setattr(SagClient, "citation_documents", lambda *_: {1: CitationDocument("d1", "合成参考.pdf")})
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
@@ -108,8 +133,6 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
     add_member(store, role["role_id"], "13800000001", "union-test", external_type="union_id")
 
     public, admin, _, main_channel = create_apps(config, store)
-    repository = KnowledgeBotStore(store)
-    repository.replace_grants(role["role_id"], ["s1"], "test-admin")
     try:
         with TestClient(public) as client, TestClient(admin) as admin_client:
             assert client.get(f"{CALLBACK}?echostr=probe").text == "probe"
@@ -127,11 +150,13 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
                 assert not sends
                 assert post_event(client, config.kb, user="", union="union-test").status_code == 200
                 assert post_event(client, config.kb, "Q2", user="", union="union-test").status_code == 200
-                wait_for(lambda: any(row["status"] == "rate_limited" for row in repository.recent()))
+                wait_for(lambda: len(sends) == 1)
+                assert sends[0][2] == "上一条问题正在查询中，请稍候片刻再发新问题。"
+                assert post_event(client, config.kb, "Q2", user="", union="union-test").status_code == 200
                 assert len(searches) == 1
             finally:
                 release.set()
-            wait_for(lambda: any(row["status"] == "answered" for row in repository.recent()))
+            wait_for(lambda: len(sends) == 2)
             for _ in range(3):
                 assert post_event(client, config.kb, user="", union="union-test").status_code == 200
         # 重新创建应用后依然由 MySQL 唯一键挡住同一消息。
@@ -143,15 +168,14 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
             other_main.close()
     finally:
         main_channel.close()
-    assert len(searches) == len(sends) == 1
-    assert sends[0][:2] == ("202", "union-test")
-    assert sends[0][-1] == "union_id"
-    assert "合成回答[1]" in sends[0][2] and "参考文档\n[1] 合成参考.pdf" in sends[0][2]
-    logs = repository.recent()
-    assert len(logs) == 2
-    assert any(row["source_ids"] == ["s1"] for row in logs)
-    assert all(secret not in json.dumps(logs, ensure_ascii=False)
-               for secret in ["13800009999", "合成测试", "合成回答", "union-test", "Q1"])
+    assert len(searches) == 1
+    assert len(sends) == 2
+    assert sends[1][:2] == ("202", "union-test")
+    assert sends[1][-1] == "union_id"
+    assert "合成回答[1]" in sends[1][2] and "参考文档\n[1] 合成参考.pdf" in sends[1][2]
+    assert replay_hashes(store) == {
+        hashlib.sha256(f"202\0{event_id}".encode()).hexdigest() for event_id in ("Q1", "Q2")
+    }
 
 
 def test_callback_short_id_is_independent_of_send_app_id(config, store, monkeypatch, caplog):
@@ -176,13 +200,12 @@ def test_callback_short_id_is_independent_of_send_app_id(config, store, monkeypa
         return SendResult(True, "sent")
 
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
+    monkeypatch.setattr(SagClient, "sources", lambda _: sources("s1"))
     monkeypatch.setattr(SagClient, "ask", lambda *_: sag_response())
     monkeypatch.setattr(SagClient, "citation_documents", lambda *_: {})
     role = store.create_role("短 ID 回调")
     add_member(store, role["role_id"], "13800000001", "user-test")
     public, _, _, main_channel = create_apps(replace(config, kb=kb), store)
-    repository = KnowledgeBotStore(store)
-    repository.replace_grants(role["role_id"], ["s1"], "test-admin")
     try:
         with TestClient(public) as client:
             assert post_event(client, kb, app_id=73821).status_code == 200
@@ -208,19 +231,17 @@ def test_permission_scope_denies_unbound_disabled_wrong_platform_and_conflicting
     add_member(store, main_role["role_id"], "13800000005", "departed-user")
     store.conn.execute("UPDATE member SET is_left_org = 1 WHERE phone = ?", ("13800000005",))
     store.upsert_delivery_target("13800000003", "wecom-only", platform="zdxlz")
-    repository.replace_grants(other_role["role_id"], ["s2"], "test-admin")
-    repository.replace_grants(wecom_role["role_id"], ["ignored"], "test-admin")
+    store.upsert_delivery_target("13800000006", "binding-only", platform="zdxlz")
+    add_member(store, main_role["role_id"], "13800000007", "unusable")
+    store.conn.execute("UPDATE delivery_target SET usable = 0 WHERE phone = ?", ("13800000007",))
     try:
         with TestClient(public):
-            assert repository.access("user-test", "") == ("13800000001", [])
-            assert repository.access("", "other-union") == ("13800000002", ["s2"])
-            repository.replace_grants(None, ["common"], "test-admin")
-            repository.replace_grants(main_role["role_id"], ["s1", "common"], "test-admin")
-            assert repository.access("user-test", "") == ("13800000001", ["common", "s1"])
-            assert repository.access("", "other-union") == ("13800000002", ["common", "s2"])
+            assert repository.member("user-test", "").phone == "13800000001"
+            assert repository.member("", "other-union").phone == "13800000002"
             for user, union in [("unbound", ""), ("wecom-only", ""), ("disabled-user", ""),
-                                ("user-test", "other-union"), ("other-union", ""), ("departed-user", "")]:
-                assert repository.access(user, union)[1] == []
+                                ("user-test", "other-union"), ("other-union", ""), ("departed-user", ""),
+                                ("binding-only", ""), ("unusable", "")]:
+                assert repository.member(user, union) is None
     finally:
         main_channel.close()
 
@@ -255,7 +276,8 @@ def test_storage_locks_concurrent_calls_and_commits_before_return(store):
             with self.raw.cursor() as cursor:
                 cursor.execute(sql.replace("?", "%s"), params)
                 rows = cursor.fetchall()
-                result = SimpleNamespace(rowcount=cursor.rowcount, fetchall=lambda: rows)
+                result = SimpleNamespace(rowcount=cursor.rowcount, fetchall=lambda: rows,
+                                         fetchone=lambda: rows[0] if rows else None)
             if not self.in_transaction:
                 self.raw.rollback()
             return result
@@ -270,7 +292,7 @@ def test_storage_locks_concurrent_calls_and_commits_before_return(store):
     def read_from_new_connection():
         with pymysql.connect(**connect) as reader, reader.cursor() as cursor:
             cursor.execute(
-                "SELECT status, elapsed_ms, source_ids FROM kb_question_log WHERE event_hash = %s",
+                "SELECT event_hash, created_at FROM kb_question_log WHERE event_hash = %s",
                 (event_hash,),
             )
             return cursor.fetchone()
@@ -279,32 +301,27 @@ def test_storage_locks_concurrent_calls_and_commits_before_return(store):
         state = SimpleNamespace(conn=LockedConnection(raw), lock=lock, now_str=store.now_str)
         repo = KnowledgeBotStore(state)
         repo.init_schema()
-        assert repo.grants() == []
-        KnowledgeBotStore(store).replace_grants(role["role_id"], ["s1"], "test-admin")
-        assert repo.grants() == [{"role_id": role["role_id"], "source_id": "s1"}]
+        assert repo.scopes() == {}
+        KnowledgeBotStore(store).replace_scope("s1", "allow_only", [], [
+            {"phone": "13800000001", "name": "测试成员"},
+        ], "test-admin")
         barrier = threading.Barrier(3, timeout=5)
 
         def claim():
             barrier.wait()
-            return repo.claim(event_hash, 8)
+            return repo.claim(event_hash)
 
         def access():
             barrier.wait()
-            return repo.access("user-test", "")
+            member = repo.member("user-test", "")
+            return repo.allowed_sources(member, ["s1", "new"])
 
         with ThreadPoolExecutor(max_workers=3) as workers:
             claims = [workers.submit(claim), workers.submit(claim)]
             authorization = workers.submit(access)
             assert sorted(claim.result(timeout=5) for claim in claims) == [False, True]
-            assert authorization.result(timeout=5) == ("13800000001", ["s1"])
-            assert read_from_new_connection()["status"] == "processing"
-            workers.submit(repo.finish, event_hash, "answered", 42, ["s1"]).result(timeout=5)
-
-        row = read_from_new_connection()
-        assert row["status"] == "answered"
-        assert row["elapsed_ms"] == 42
-        assert json.loads(row["source_ids"]) == ["s1"]
-        assert repo.recent()[0]["status"] == "answered"
+            assert authorization.result(timeout=5) == ["s1", "new"]
+            assert read_from_new_connection()["event_hash"] == event_hash
 
 
 def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, store, monkeypatch):
@@ -318,13 +335,12 @@ def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, stor
         sent.append((recipient, text))
         return SendResult(True, "sent")
 
+    monkeypatch.setattr(SagClient, "sources", lambda _: sources("s1"))
     monkeypatch.setattr(SagClient, "ask", fail_search)
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
     public, _, _, main_channel = create_apps(config, store)
-    repository = KnowledgeBotStore(store)
     role = store.create_role("已授权")
     add_member(store, role["role_id"], "13800000001", "user-test")
-    repository.replace_grants(role["role_id"], ["s1"], "test-admin")
     try:
         with TestClient(public) as client:
             assert post_event(client, config.kb, "deny", user="unknown").status_code == 200
@@ -335,7 +351,6 @@ def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, stor
     finally:
         main_channel.close()
     assert queries == [["s1"]]
-    assert [row["status"] for row in repository.recent()] == ["sag_error", "denied"]
     assert "尚未开通" in sent[0][1]
     assert "稍后再试" in sent[1][1] and "内部数据" not in sent[1][1]
 
@@ -361,6 +376,7 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
         looked_up.append((source_id, [citation["chunk_id"] for citation in citations]))
         return {citations[0]["n"]: CitationDocument("d1", f"合成来源-{source_id}.pdf")}
 
+    monkeypatch.setattr(SagClient, "sources", lambda _: sources("s1", "s2"))
     monkeypatch.setattr(SagClient, "ask", ask)
     monkeypatch.setattr(SagClient, "citation_documents", filenames)
     role = store.create_role("跨两个信源")
@@ -370,19 +386,16 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
         sent.append(text) or SendResult(True, "sent")
     ))
     public, _, _, channel = create_apps(config, store)
-    repository = KnowledgeBotStore(store)
-    repository.replace_grants(role["role_id"], ["s1", "s2"], "test-admin")
     try:
         with TestClient(public) as client:
             assert post_event(client, config.kb).status_code == 200
-            wait_for(lambda: any(row["status"] == "answered" for row in repository.recent()))
+            wait_for(lambda: len(sent) == 1)
             assert sent[0] == "两条合成依据[1]\n\n第二段[2]\n\n参考文档\n[1] 合成来源-s1.pdf\n[2] 合成来源-s2.pdf"
-            assert repository.recent()[0]["source_ids"] == ["s1", "s2"]
             assert post_event(client, config.kb, "Q2", question="out of scope").status_code == 200
-            wait_for(lambda: any(row["status"] == "sag_error" for row in repository.recent()))
+            wait_for(lambda: len(sent) == 2)
             assert "越权证据" not in sent[1] and "稍后再试" in sent[1]
             assert post_event(client, config.kb, "Q3", question="你好").status_code == 200
-            wait_for(lambda: len(repository.recent()) == 3 and repository.recent()[0]["status"] == "answered")
+            wait_for(lambda: len(sent) == 3)
             assert post_event(client, config.kb, "Q4", question="无关问题").status_code == 200
             wait_for(lambda: len(sent) == 4)
             assert sent[2:] == ["您好！", "暂无足够依据。"]
@@ -479,61 +492,267 @@ def test_identically_named_documents_keep_distinct_attribution(monkeypatch):
     assert answer.endswith("参考文档\n[1] Policy.pdf\n[2] Policy.pdf")
 
 
-def test_admin_overview_grants_and_csrf(config, store, monkeypatch):
+def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
     password = "Test-Password-2026"
     super_session = store.create_admin_session(store.upsert_admin_user("admin", password))
     sub_session = store.create_admin_session(store.upsert_admin_user("kb-test-sub", password))
-    role = store.create_role("量密角色")
-    wrong_role = store.create_role("企微角色", platform="wecom")
-    monkeypatch.setattr(SagClient, "sources", lambda _: [
-        {"id": "s1", "name": "已就绪信源", "document_count": 2, "status": "ready"},
-    ])
+    monkeypatch.setattr(SagClient, "sources", lambda _: sources("s1", "private", "deny-all", "untouched"))
     public, admin, _, channel = create_apps(config, store)
+    repo = KnowledgeBotStore(store)
+    role = store.create_role("量密角色")
+    for phone, user, path in (
+        ("13800000001", "child", "公司/办公组/下级"),
+        ("13800000002", "direct", "公司/办公组"),
+        ("13800000003", "similar", "公司/办公组二"),
+        ("13800000004", "picked", "公司/其他组"),
+        ("13800000005", "same-name", "另一公司/办公组"),
+    ):
+        add_member(store, role["role_id"], phone, user)
+        store.conn.execute("UPDATE member SET dept_path = ? WHERE phone = ?", (path, phone))
+
+    store.contacts = SimpleNamespace(get_department=lambda dept_id: {
+        "dept_id": dept_id, "name": "办公组", "full_name": "公司|办公组",
+    } if dept_id == "dept-1" else None)
+    common = {"department_ids": ["dept-1"], "members": [{"phone": "13800000004", "name": "选中成员"}]}
+
+    def allowed(user):
+        return repo.allowed_sources(repo.member(user, ""), ["s1", "private", "deny-all", "untouched"])
     try:
         with TestClient(public), TestClient(admin) as client:
             assert client.get(ADMIN).status_code == 401
             client.cookies.set("sid", sub_session["sid"])
-            assert client.get(ADMIN).status_code == 403
-            assert client.put(ADMIN, json={"role_id": None, "source_ids": ["s1"]}).status_code == 403
+            headers = {"X-CSRF-Token": sub_session["csrf"]}
+            for verb, tail in (("GET", ""), ("POST", "/config"), ("POST", "/test"), ("PUT", "/scope")):
+                assert client.request(verb, ADMIN + tail, headers=headers, json={}).status_code == 403
             assert "knowledge_bot_enabled" not in client.get("/api/admin/me").json()
             client.cookies.set("sid", super_session["sid"])
             assert client.get("/api/admin/me").json()["knowledge_bot_enabled"] is True
-            data = client.get(ADMIN).json()
+            response = client.get(ADMIN)
+            data = response.json()
+            assert response.headers["Cache-Control"] == "no-store"
             assert data["sag_status"] == "connected"
             assert data["sources"][0]["document_count"] == 2
-            assert [entry["id"] for entry in data["roles"]] == [role["role_id"]]
-            assert client.put(ADMIN, json={"role_id": None, "source_ids": ["s1"]}).status_code == 403
+            assert data["scopes"] == {}
+            assert "recent" not in data and "grants" not in data
+            assert allowed("child") == ["s1", "private", "deny-all", "untouched"]
+            assert client.put(ADMIN + "/scope", json={"source_id": "s1", "mode": "allow_only"}).status_code == 403
+            assert client.post(ADMIN + "/config", json={"enabled": False}).status_code == 403
+            assert client.post(ADMIN + "/test", json={}).status_code == 403
             headers = {"X-CSRF-Token": super_session["csrf"]}
-            assert client.put(ADMIN, headers=headers, json={"source_ids": ["s1"]}).status_code == 422
-            assert client.put(ADMIN, headers=headers, json={
-                "role_id": None, "source_ids": ["s1"] * 257,
-            }).status_code == 400
-            assert client.put(ADMIN, headers=headers, json={
-                "role_id": wrong_role["role_id"], "source_ids": ["s1"],
+            assert client.put(ADMIN + "/scope", headers=headers, json={
+                "source_id": "unknown", "mode": "allow_only",
             }).status_code == 404
-            assert client.put(ADMIN, headers=headers, json={
-                "role_id": role["role_id"], "source_ids": ["unknown"],
+            assert client.put(ADMIN + "/scope", headers=headers, json={
+                "source_id": "s1", "mode": "all_except", "department_ids": ["missing"],
             }).status_code == 400
-            for scope in (None, role["role_id"]):
-                assert client.put(ADMIN, headers=headers, json={
-                    "role_id": scope, "source_ids": ["s1"],
-                }).status_code == 200
-            assert client.get(ADMIN).json()["grants"] == [
-                {"role_id": None, "source_id": "s1"}, {"role_id": role["role_id"], "source_id": "s1"},
+            for source, mode, selected in (
+                ("s1", "all_except", common), ("private", "allow_only", common), ("deny-all", "allow_only", {}),
+            ):
+                response = client.put(ADMIN + "/scope", headers=headers, json={
+                    "source_id": source, "mode": mode, **selected,
+                })
+                assert response.status_code == 200, response.text
+            assert client.get(ADMIN).json()["scopes"]["s1"]["departments"] == [
+                {"dept_id": "dept-1", "name": "办公组", "path": "公司/办公组"},
             ]
-
-            def unreachable(_):
-                raise httpx.ConnectError("SAG test unavailable")
-
-            monkeypatch.setattr(SagClient, "sources", unreachable)
-            assert client.get(ADMIN).json()["sag_status"] == "unavailable"
-            assert client.put(ADMIN, headers=headers, json={
-                "role_id": None, "source_ids": [],
-            }).status_code == 200
-            assert client.get(ADMIN).json()["grants"] == [{"role_id": role["role_id"], "source_id": "s1"}]
-            assert any(row["action"] == "kb.grants.replace" for row in store.list_audit_logs())
+            store.contacts = None
+            for user in ("direct", "child", "picked"):
+                assert allowed(user) == ["private", "untouched"]
+            for user in ("similar", "same-name"):
+                assert allowed(user) == ["s1", "untouched"]
+            assert any(row["action"] == "kb.scope.replace" for row in store.list_audit_logs())
     finally:
         channel.close()
+
+
+def test_new_catalog_source_is_accessible_and_revocation_applies_before_reply(config, store, monkeypatch):
+    role = store.create_role("普通成员")
+    add_member(store, role["role_id"], "13800000001", "user-test")
+    catalog, searched, replies = ["initial"], [], []
+    repo = KnowledgeBotStore(store)
+    monkeypatch.setattr("app.kb.bot._SOURCE_CACHE_SECONDS", 0)
+    monkeypatch.setattr(SagClient, "sources", lambda _: sources(*catalog))
+
+    def ask(_self, question, source_ids):
+        searched.append(source_ids)
+        if question == "撤权":
+            repo.replace_scope("future", "allow_only", [], [], "admin")
+        return {"output": "合成问答", "citations": []}
+
+    def send(_self, _recipient, reply, _event, **_kwargs):
+        replies.append(reply)
+        return SendResult(True, "sent")
+
+    monkeypatch.setattr(SagClient, "ask", ask)
+    monkeypatch.setattr(ZdxlzChannel, "send_text", send)
+    public, _, _, channel = create_apps(config, store)
+    try:
+        with TestClient(public) as web:
+            assert post_event(web, config.kb).status_code == 200
+            wait_for(lambda: len(replies) == 1)
+            catalog.append("future")
+            assert post_event(web, config.kb, "Q2").status_code == 200
+            wait_for(lambda: len(replies) == 2)
+            assert repo.scopes() == {}
+            assert post_event(web, config.kb, "Q3", question="撤权").status_code == 200
+            wait_for(lambda: len(replies) == 3)
+            assert searched == [["initial"], ["initial", "future"], ["initial", "future"]]
+            assert replies[:2] == ["合成问答", "合成问答"]
+            assert "尚未开通" in replies[2]
+    finally:
+        channel.close()
+
+
+def test_config_encryption_probe_and_restart(config, store, monkeypatch):
+    kb = replace(config.kb, enabled=False, callback_app_id="73821")
+    config = replace(config, kb=kb)
+    pending_main_id = "pending-main-id"
+    calls = []
+
+    def token_probe(self):
+        calls.append(("token", self.config.app_id, self.config.app_secret, self.config.api_base))
+        return "mock-channel-token"
+
+    def sag_probe(self):
+        calls.append(("sag", self._base, self._user))
+        return []
+
+    monkeypatch.setattr(ZdxlzChannel, "get_access_token", token_probe)
+    monkeypatch.setattr(SagClient, "sources", sag_probe)
+
+    def no_send(*_args, **_kwargs):
+        pytest.fail("测试连接不能发送消息")
+
+    monkeypatch.setattr(ZdxlzChannel, "send_text", no_send)
+    session = store.create_admin_session(store.upsert_admin_user("admin", "Test-Password-2026"))
+    headers = {"X-CSRF-Token": session["csrf"]}
+    cc = ChannelConfigStore(store.conn, store.lock, config.data_dir)
+    cc.save("zdxlz", {"app_id": pending_main_id, "app_secret": "pending-main-secret",
+                     "encrypt_key": "pending-main-key", "verify_token": "pending-main-token"},
+            now_str=store.now_str())
+    public, admin, _, channel = create_apps(config, store)
+    try:
+        with TestClient(public) as web, TestClient(admin) as client:
+            client.cookies.set("sid", session["sid"])
+            overview = client.get(ADMIN).json()
+            assert overview["callback_url"] == config.public_base_url + CALLBACK
+            assert overview["config"]["values"]["app_secret"] == "****"
+            calls.clear()
+            response = client.post(ADMIN + "/test", headers=headers, json={
+                "payload": {"app_secret": "draft-probe-secret", "api_url": "http://draft.test"},
+            })
+            assert response.json() == {"connected": True, "checks": {"zdxlz": True, "sag": True}}
+            assert calls == [
+                ("token", kb.app_id, "draft-probe-secret", kb.api_base),
+                ("sag", "http://draft.test/api/v1", LOGIN),
+            ]
+            assert cc.read("kb") is None
+            assert not any(row["action"] == "kb.config.save" for row in store.list_audit_logs())
+            for key, value in (("app_id", config.app_id), ("callback_app_id", config.app_id),
+                               ("app_secret", config.app_secret), ("verify_token", config.verify_token),
+                               ("encrypt_key", config.encrypt_key), ("app_id", pending_main_id)):
+                response = client.post(ADMIN + "/config", headers=headers, json={
+                    "enabled": True, "payload": {key: value},
+                })
+                assert response.status_code == 400, response.text
+                assert "冲突" in response.text
+            assert cc.read("kb") is None
+            response = client.post(ADMIN + "/config", headers=headers, json={
+                "enabled": True, "payload": {"app_secret": "synthetic-secret-new", "sag_user": "SAG 联调新账号"},
+            })
+            assert response.status_code == 200, response.text
+            saved = response.json()
+            assert saved["restart_required"] and saved["config"]["restart_required"]
+            assert saved["config"]["values"]["app_secret"] == "synt****-new"
+            assert "synthetic-secret-new" not in response.text
+            assert web.get(CALLBACK).status_code == 404
+            row = store.conn.execute("SELECT payload FROM channel_config WHERE channel = 'kb'").fetchone()
+            blob = row["payload"]
+            assert blob.startswith("v1:") and "synthetic-secret-new" not in blob
+            assert decrypt_json(cc.key, blob, aad="kb")["app_secret"] == "synthetic-secret-new"
+            with pytest.raises(ValueError):
+                decrypt_json(cc.key, blob, aad="zdxlz")
+            assert client.post(ADMIN + "/config", headers=headers, json={
+                "payload": {"app_secret": "  ", "verify_token": "", "api_url": ""},
+            }).status_code == 200
+            assert cc.read("kb")["app_secret"] == "synthetic-secret-new"
+            assert cc.read("kb")["verify_token"] == kb.verify_token
+            assert cc.read("kb")["api_url"] == kb.api_url
+            assert cc.read_active_channel() is None
+            audit = next(row for row in store.list_audit_logs() if row["action"] == "kb.config.save")
+            assert audit["username"] == "admin" and audit["target_id"] == "kb"
+            assert "synthetic-secret-new" not in audit["detail"] and kb.verify_token not in audit["detail"]
+
+        # 以空的知识库环境配置重建，验证凭据、回调和启用开关均从库读回。
+        public, admin, _, restarted = create_apps(replace(config, kb=KnowledgeBotConfig()), store)
+        try:
+            with TestClient(public) as web, TestClient(admin) as client:
+                client.cookies.set("sid", session["sid"])
+                assert client.get(ADMIN).json()["config"]["running"] is True
+                assert web.get(CALLBACK + "?echostr=probe").text == "probe"
+                assert post_event(web, kb, app_id=202).status_code == 401
+                assert post_event(web, kb, app_id=73821, event_type="callback:group").status_code == 200
+                assert client.post(ADMIN + "/config", headers=headers, json={"enabled": False}).status_code == 200
+                assert web.get(CALLBACK).status_code == 200
+        finally:
+            restarted.close()
+        disabled, _, _, restarted = create_apps(replace(config, kb=replace(kb, enabled=True)), store)
+        try:
+            with TestClient(disabled) as web:
+                assert web.get(CALLBACK).status_code == 404
+        finally:
+            restarted.close()
+    finally:
+        channel.close()
+
+
+def test_replay_cleanup_keeps_seven_day_window_and_recent_duplicates(store, monkeypatch):
+    now = store.now()
+    monkeypatch.setattr(store, "_now_fn", lambda: now)
+    repo = KnowledgeBotStore(store)
+    repo.init_schema()
+    for event, age in (("old", timedelta(days=7, seconds=1)), ("boundary", timedelta(days=7)),
+                       ("fresh", timedelta(days=1))):
+        event_hash = hashlib.sha256(event.encode()).hexdigest()
+        store.conn.execute("INSERT INTO kb_question_log(event_hash, created_at) VALUES (?, ?)",
+                           (event_hash, format_dt(store.now() - age)))
+    assert repo.cleanup_replays() == 1
+    assert replay_hashes(store) == {hashlib.sha256(event.encode()).hexdigest() for event in ("boundary", "fresh")}
+    assert not repo.claim(hashlib.sha256(b"fresh").hexdigest())
+    assert repo.claim(hashlib.sha256(b"old").hexdigest())
+
+
+def test_legacy_grants_and_replay_schema_migrate_without_losing_deduplication(store):
+    role = store.create_role("原有信源授权角色")
+    add_member(store, role["role_id"], "13800000001", "legacy-user")
+    repo = KnowledgeBotStore(store)
+    repo.init_schema()
+    store.conn.execute(
+        "CREATE TABLE IF NOT EXISTS kb_source_grant (role_id VARCHAR(64) NOT NULL, "
+        "source_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL, PRIMARY KEY (role_id, source_id)) "
+        "ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4"
+    )
+    store.conn.executemany("INSERT INTO kb_source_grant(role_id, source_id) VALUES (?, ?)", [
+        (role["role_id"], "legacy-private"), ("", "legacy-global"), ("deleted", "legacy-empty"),
+    ])
+    store.conn.execute(
+        "ALTER TABLE kb_question_log DROP INDEX ix_kb_event_created_at, "
+        "ADD COLUMN question_length SMALLINT UNSIGNED NOT NULL, ADD COLUMN elapsed_ms INT NOT NULL DEFAULT 0, "
+        "ADD COLUMN source_ids JSON NOT NULL, ADD COLUMN status VARCHAR(24) NOT NULL"
+    )
+    event_hash = hashlib.sha256(b"legacy-replay").hexdigest()
+    store.conn.execute("INSERT INTO kb_question_log(event_hash, created_at, question_length, source_ids, status) "
+                       "VALUES (?, ?, 5, '[]', 'answered')", (event_hash, store.now_str()))
+    repo = KnowledgeBotStore(store)
+    repo.init_schema()
+    assert repo.scopes()["legacy-private"]["members"][0]["phone"] == "13800000001"
+    assert repo.scopes()["legacy-global"]["mode"] == "all_except"
+    assert repo.scopes()["legacy-empty"] == {"mode": "allow_only", "departments": [], "members": []}
+    assert not repo.claim(event_hash)
+    columns = store.conn.execute("SHOW COLUMNS FROM kb_question_log").fetchall()
+    assert {row["Field"] for row in columns} == {"id", "created_at", "event_hash"}
+    repo.replace_scope("legacy-private", "all_except", [], [], "test-admin")
+    assert KnowledgeBotStore(store).scopes()["legacy-private"]["mode"] == "all_except"
 
 
 def agent_sse(scope, output="合成回答[1]", citations=None, *, actual_sources=None, web_enabled=False):
@@ -739,7 +958,11 @@ def test_kb_configuration_is_opt_in_and_reads_only_its_own_environment(monkeypat
     monkeypatch.setenv("IMT_KB_SAG_USER", " 固定账号 ")
     monkeypatch.setenv("IMT_APP_ID", "legacy-app")
     monkeypatch.delenv("IMT_KB_ZDXLZ_APP_ID", raising=False)
-    assert KnowledgeBotConfig.from_env() == KnowledgeBotConfig()
+    disabled = KnowledgeBotConfig.from_env()
+    assert disabled.enabled is False
+    assert disabled.api_url == "http://127.0.0.1:8000"
+    assert disabled.sag_user == " 固定账号 "
+    assert disabled.app_id == ""
     monkeypatch.setenv("IMT_KB_ENABLED", "1")
     assert KnowledgeBotConfig.from_env().app_id == ""
     assert KnowledgeBotConfig.from_env().sag_user == " 固定账号 "
@@ -774,6 +997,7 @@ def test_disabled_or_shared_credential_keeps_legacy_apps_and_never_initializes_k
         pytest.fail("关闭或凭证冲突时不能初始化知识库")
 
     monkeypatch.setattr(KnowledgeBotStore, "init_schema", forbidden)
+    monkeypatch.setattr(SagClient, "sources", lambda _: [])
     session = store.create_admin_session(store.upsert_admin_user("admin", "Test-Password-2026"))
     for kb in (replace(config.kb, enabled=False), replace(config.kb, sag_user=""),
                replace(config.kb, app_id=config.app_id), replace(config.kb, verify_token=config.verify_token)):
@@ -786,7 +1010,7 @@ def test_disabled_or_shared_credential_keeps_legacy_apps_and_never_initializes_k
                 assert set(client.get("/healthz").json()) == {"status", "db", "channel", "crypto"}
             with TestClient(admin) as client:
                 client.cookies.set("sid", session["sid"])
-                assert client.get(ADMIN).status_code == 404
-                assert "knowledge_bot_enabled" not in client.get("/api/admin/me").json()
+                assert client.get(ADMIN).json()["config"]["running"] is False
+                assert client.get("/api/admin/me").json()["knowledge_bot_enabled"] is True
         finally:
             main_channel.close()

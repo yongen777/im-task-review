@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { X, Building2, Users, ChevronRight, Home, RefreshCw, CheckSquare, Square, UserCheck, Loader2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { X, Building2, Users, ChevronRight, Home, CheckSquare, Square, UserCheck, Loader2 } from 'lucide-react';
 import { api, plainError } from '../../lib/api';
 import { useToast } from '../../lib/toast';
 
@@ -37,16 +37,31 @@ interface Crumb {
   name: string;
 }
 
-interface Props {
+export type SelectedDepartment = Pick<OrgDept, 'dept_id' | 'name'>;
+export type SelectedMember = Pick<OrgUser, 'phone' | 'name'>;
+
+type Props = {
   open: boolean;
-  roleId: string;
-  roleName: string;
   platform: string;
   onClose: () => void;
+} & ({
+  roleId: string;
+  roleName: string;
   onImported: (summary: { added: number; activated: number; skipped: number }) => void;
-}
+  scope?: undefined;
+} | {
+  scope: {
+    title: string;
+    departments: SelectedDepartment[];
+    members: SelectedMember[];
+    onSelected: (departments: SelectedDepartment[], members: SelectedMember[]) => void;
+  };
+  roleId?: undefined;
+  roleName?: undefined;
+});
 
-export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platform, onClose, onImported }) => {
+export const OrgPickerModal: React.FC<Props> = (props) => {
+  const { open, roleId, roleName, platform, onClose, scope } = props;
   const toast = useToast();
   const [crumbs, setCrumbs] = useState<Crumb[]>([]);
   const [depts, setDepts] = useState<OrgDept[]>([]);
@@ -55,96 +70,93 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
   const [visibleUsers, setVisibleUsers] = useState(50);
   const [loading, setLoading] = useState(false);
   const [loadingUsers, setLoadingUsers] = useState(false);
-  const [selected, setSelected] = useState<Record<string, OrgUser>>({});
+  const [selected, setSelected] = useState<Record<string, SelectedMember & Partial<OrgUser>>>({});
+  const [selectedDepartments, setSelectedDepartments] = useState<Record<string, SelectedDepartment>>({});
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState('');
-  const [configured, setConfigured] = useState(true);
+  const selectAllDept = useRef('');
 
-  const currentDeptId = crumbs.length ? crumbs[crumbs.length - 1].dept_id : '';
+  const currentDept = crumbs.at(-1);
+  const currentDeptId = currentDept?.dept_id ?? '';
+  const currentDeptName = currentDept?.name ?? '';
   const keyword = userQuery.trim().toLowerCase();
   const matchedUsers = users.filter(user => (user.name || '').toLowerCase().includes(keyword)
     || (user.phone || '').includes(keyword));
-  useEffect(() => { setUserQuery(''); setVisibleUsers(50); }, [currentDeptId, open, platform]);
-
-  const loadDepts = useCallback(
-    async (parentId: string) => {
-      setLoading(true);
-      setNotice('');
-      try {
-        const res = await api.get<{ ok: boolean; configured?: boolean; items: OrgDept[]; message?: string }>(
-          `/api/admin/org/departments?platform=${encodeURIComponent(platform)}${parentId ? `&parent_id=${encodeURIComponent(parentId)}` : ''}`,
-        );
-        setDepts(res.items || []);
-        setConfigured(res.configured !== false);
-        if (res.configured === false || (res.message && !(res.items || []).length)) {
-          setNotice(res.message || '');
-        }
-      } catch (err) {
-        toast.error(err instanceof Error ? plainError(err.message) : '加载部门失败');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [platform, toast],
-  );
-
-  const loadUsers = useCallback(
-    async (deptId: string, deptName: string) => {
-      if (!deptId) return;
-      setLoadingUsers(true);
-      try {
-        const res = await api.get<{ ok: boolean; items: OrgUser[]; configured?: boolean }>(
-          `/api/admin/org/department-users?platform=${encodeURIComponent(platform)}&dept_id=${encodeURIComponent(deptId)}` +
-            `&dept_name=${encodeURIComponent(deptName)}&role_id=${encodeURIComponent(roleId)}`,
-        );
-        setUsers(res.items || []);
-      } catch (err) {
-        toast.error(err instanceof Error ? plainError(err.message) : '加载部门成员失败');
-      } finally {
-        setLoadingUsers(false);
-      }
-    },
-    [platform, roleId, toast],
-  );
-
-  // 打开时重置到根
   useEffect(() => {
     if (open) {
       setCrumbs([]);
-      setUsers([]);
-      setSelected({});
-      setNotice('');
-      void loadDepts('');
+      selectAllDept.current = '';
+      setSelected(Object.fromEntries((scope?.members ?? []).map(member => [member.phone, member])));
+      setSelectedDepartments(Object.fromEntries((scope?.departments ?? []).map(dept => [dept.dept_id, dept])));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, platform]);
 
-  // 切层时：根层不拉成员；进入某层 → 该部门直属成员 + 子部门
   useEffect(() => {
     if (!open) return;
-    if (currentDeptId && crumbs.length) {
-      const name = crumbs[crumbs.length - 1].name;
-      void loadDepts(currentDeptId);
-      void loadUsers(currentDeptId, name);
+    let active = true;
+    setDepts([]);
+    setUsers([]);
+    setNotice('');
+    setUserQuery('');
+    setVisibleUsers(50);
+    setLoading(true);
+    setLoadingUsers(Boolean(currentDeptId));
+    const params = new URLSearchParams({ platform });
+    if (currentDeptId) params.set('parent_id', currentDeptId);
+    void api.get<{ configured?: boolean; items: OrgDept[]; message?: string }>(`/api/admin/org/departments?${params}`)
+      .then(res => {
+        if (!active) return;
+        setDepts(res.items || []);
+        if (res.configured === false || !res.items?.length) setNotice(res.message || '');
+      })
+      .catch(err => { if (active) toast.error(plainError(err.message)); })
+      .finally(() => { if (active) setLoading(false); });
+    if (currentDeptId) {
+      const memberParams = new URLSearchParams({ platform, dept_id: currentDeptId, dept_name: currentDeptName });
+      if (roleId) memberParams.set('role_id', roleId);
+      void api.get<{ items: OrgUser[] }>(`/api/admin/org/department-users?${memberParams}`)
+        .then(res => {
+          if (!active) return;
+          const items = res.items || [];
+          setUsers(items);
+          if (selectAllDept.current === currentDeptId) {
+            selectAllDept.current = '';
+            setSelected(Object.fromEntries(items.filter(u => u.phone && !u.already_in_role).map(u => [u.phone, u])));
+          }
+        })
+        .catch(err => { if (active) toast.error(plainError(err.message)); })
+        .finally(() => { if (active) setLoadingUsers(false); });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentDeptId]);
+    return () => { active = false; };
+  }, [open, currentDeptId, currentDeptName, platform, roleId, toast]);
 
-  const enterDept = (d: OrgDept) => {
+  const enterDept = (d: OrgDept, selectAll = false) => {
+    selectAllDept.current = selectAll ? d.dept_id : '';
     setCrumbs((prev) => [...prev, { dept_id: d.dept_id, name: d.name }]);
-    setSelected({});
+    if (!scope) setSelected({});
   };
 
   const jumpTo = (idx: number) => {
+    if (idx === crumbs.length - 1) return;
+    selectAllDept.current = '';
     setCrumbs((prev) => prev.slice(0, idx + 1));
-    setSelected({});
+    if (!scope) setSelected({});
   };
 
   const selectable = useMemo(() => users.filter((u) => !u.already_in_role && u.phone), [users]);
   const allSelected = selectable.length > 0 && selectable.every((u) => selected[u.phone]);
-  const selectedCount = Object.keys(selected).filter((p) => !users.find((u) => u.phone === p)?.already_in_role).length
-    // 跨层已选（面包屑回退后保留的选择）
-    + Object.keys(selected).filter((p) => !users.find((u) => u.phone === p)).length;
+  const selectedCount = Object.keys(selected).length;
+  const departmentCount = Object.keys(selectedDepartments).length;
+
+  const toggleDepartment = ({ dept_id, name }: SelectedDepartment) => {
+    setSelectedDepartments(prev => {
+      const next = { ...prev };
+      if (next[dept_id]) delete next[dept_id];
+      else next[dept_id] = { dept_id, name };
+      return next;
+    });
+  };
 
   const toggleUser = (u: OrgUser) => {
     if (u.already_in_role) return;
@@ -168,19 +180,13 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
     });
   };
 
-  const selectWholeDept = () => {
-    // 「直接选择该部门全员」：勾满当前层可选项（跨层选择保留）
-    if (!selectable.length) return;
-    setSelected((prev) => {
-      const next = { ...prev };
-      selectable.forEach((u) => { next[u.phone] = u; });
-      return next;
-    });
-    toast.success(`已勾选「${crumbs[crumbs.length - 1]?.name || ''}」直属成员 ${selectable.length} 人`, '已全选该部门');
-  };
-
   const submit = async () => {
     const usersToImport = Object.values(selected);
+    if (scope) {
+      scope.onSelected(Object.values(selectedDepartments), usersToImport.map(({ phone, name }) => ({ phone, name })));
+      onClose();
+      return;
+    }
     if (!usersToImport.length) {
       toast.warning('请先勾选成员');
       return;
@@ -197,7 +203,7 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
             dept_path: u.dept_path || '',
           })) },
       );
-      onImported({ added: res.added, activated: res.activated, skipped: res.skipped });
+      props.onImported({ added: res.added, activated: res.activated, skipped: res.skipped });
       onClose();
     } catch (err) {
       toast.error(err instanceof Error ? plainError(err.message) : '导入未成功');
@@ -216,10 +222,11 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
           <div>
             <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
               <Building2 className="w-4.5 h-4.5 text-blue-600" />
-              从组织架构添加成员至「{roleName}」
+              {scope ? scope.title : `从组织架构添加成员至「${roleName}」`}
             </h3>
             <p className="text-[11px] text-slate-400">
-              按部门下钻选人，确认后同步入册并自动激活（{platform === 'wecom' ? '企业微信' : '量子密信'}）
+              {scope ? '量子密信组织架构，选择部门会覆盖其全部下级部门' :
+                `按部门下钻选人，确认后同步入册并自动激活（${platform === 'wecom' ? '企业微信' : '量子密信'}）`}
             </p>
           </div>
           <button onClick={onClose} className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 cursor-pointer">
@@ -230,7 +237,7 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
         {/* 面包屑 */}
         <div className="px-5 py-2.5 bg-slate-50/70 border-b border-slate-100 flex items-center gap-1 text-xs overflow-x-auto shrink-0">
           <button
-            onClick={() => { setCrumbs([]); setSelected({}); }}
+            onClick={() => jumpTo(-1)}
             className={`flex items-center gap-1 shrink-0 cursor-pointer ${crumbs.length === 0 ? 'text-blue-600 font-bold' : 'text-slate-500 hover:text-blue-600'}`}
           >
             <Home className="w-3.5 h-3.5" />
@@ -283,11 +290,12 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
                     </span>
                   </button>
                   <button
-                    onClick={() => { enterDept(d); setTimeout(selectWholeDept, 350); }}
+                    onClick={() => scope ? toggleDepartment(d) : enterDept(d, true)}
+                    aria-pressed={scope ? Boolean(selectedDepartments[d.dept_id]) : undefined}
                     className="shrink-0 text-[10px] font-semibold text-blue-600 hover:text-white bg-blue-50 hover:bg-blue-600 border border-blue-200/70 rounded-lg px-2 py-1 cursor-pointer transition-colors"
-                    title="进入该部门并勾选全部直属成员"
+                    title={scope ? '选择该部门及其下级部门' : '进入该部门并勾选全部直属成员'}
                   >
-                    选全员
+                    {scope ? (selectedDepartments[d.dept_id] ? '已选部门' : '选择部门') : '选全员'}
                   </button>
                 </div>
               ))}
@@ -335,7 +343,7 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
                     <button
                       key={u.phone + u.external_id}
                       onClick={() => toggleUser(u)}
-                      disabled={u.already_in_role}
+                      disabled={u.already_in_role || !u.phone}
                       className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors ${
                         u.already_in_role
                           ? 'bg-slate-50 cursor-not-allowed opacity-70'
@@ -380,7 +388,7 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
         <div className="border-t border-slate-100 px-5 py-3.5 flex items-center justify-between shrink-0 bg-white rounded-b-2xl">
           <div className="text-xs text-slate-500">
             已选择 <span className="font-bold text-blue-600 text-sm">{selectedCount}</span> 人
-            <span className="text-[10px] text-slate-400">（跨层勾选会保留，回退不丢失）</span>
+            {scope && <span>、{departmentCount} 个部门</span>}
           </div>
           <div className="flex items-center gap-2.5">
             <button
@@ -391,11 +399,11 @@ export const OrgPickerModal: React.FC<Props> = ({ open, roleId, roleName, platfo
             </button>
             <button
               onClick={submit}
-              disabled={submitting || selectedCount === 0}
+              disabled={submitting || (!scope && selectedCount === 0)}
               className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserCheck className="w-3.5 h-3.5" />}
-              确认加入当前角色
+              {scope ? '确认选择' : '确认加入当前角色'}
             </button>
           </div>
         </div>

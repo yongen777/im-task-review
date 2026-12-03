@@ -114,7 +114,7 @@ def is_valid_public_base_url(url: str) -> bool:
 @dataclass(frozen=True)
 class KnowledgeBotConfig:
     enabled: bool = False
-    api_url: str = ""
+    api_url: str = "http://127.0.0.1:8000"
     sag_user: str = field(default="", repr=False)
     app_id: str = ""
     app_secret: str = field(default="", repr=False)
@@ -125,11 +125,9 @@ class KnowledgeBotConfig:
 
     @classmethod
     def from_env(cls) -> "KnowledgeBotConfig":
-        if os.environ.get("IMT_KB_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
-            return cls()
         return cls(
-            enabled=True,
-            api_url=os.environ.get("IMT_KB_API_URL", "").strip().rstrip("/"),
+            enabled=os.environ.get("IMT_KB_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"},
+            api_url=os.environ.get("IMT_KB_API_URL", "").strip().rstrip("/") or cls.api_url,
             sag_user=os.environ.get("IMT_KB_SAG_USER", ""),
             app_id=os.environ.get("IMT_KB_ZDXLZ_APP_ID", "").strip(),
             callback_app_id=os.environ.get("IMT_KB_ZDXLZ_CALLBACK_APP_ID", "").strip(),

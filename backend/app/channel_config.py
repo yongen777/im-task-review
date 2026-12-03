@@ -21,6 +21,7 @@ import logging
 import os
 import secrets
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from Crypto.Cipher import AES
@@ -33,6 +34,7 @@ KEY_ENV = "IMT_ENC_KEY"
 KEY_FILENAME = "config_key.hex"
 BLOB_PREFIX = "v1:"
 META_CHANNEL = "__meta__"  # 保留行：存当前启用通道等非凭证元数据
+_KEY_LOCK = Lock()
 
 # 每个通道的字段定义：前台按这个渲染表单，后台按这个校验必填、决定哪些要打码。
 # secret=True 的字段：接口只回掩码，⛔ 永不回完整值。
@@ -282,19 +284,22 @@ class ChannelConfigStore:
     @property
     def key(self) -> bytes:
         if self._key is None:
-            self._key = load_or_create_key(self.data_dir)
+            with _KEY_LOCK:
+                if self._key is None:
+                    self._key = load_or_create_key(self.data_dir)
         return self._key
 
-    def _row(self, channel: str):
+    def _row(self, channel: str, *, for_update: bool = False):
         with self.lock:
             return self.conn.execute(
-                "SELECT channel, payload, updated_at FROM channel_config WHERE channel = ?",
+                "SELECT channel, payload, updated_at FROM channel_config WHERE channel = ?"
+                + (" FOR UPDATE" if for_update else ""),
                 (channel,),
             ).fetchone()
 
-    def read(self, channel: str) -> Optional[Dict[str, str]]:
+    def read(self, channel: str, *, for_update: bool = False) -> Optional[Dict[str, str]]:
         """解出一条通道的凭证；不存在或解不开都返回 None（调用方退回 env）。"""
-        row = self._row(channel)
+        row = self._row(channel, for_update=for_update)
         if row is None:
             return None
         try:
@@ -321,16 +326,21 @@ class ChannelConfigStore:
         err = validate_payload(channel, merged)
         if err:
             raise ValueError(err)
-        blob = encrypt_json(self.key, merged, aad=channel)
+        with self.lock, self.conn:
+            self.write_payload(channel, merged, now_str=now_str)
+            self.conn.commit()
+        return merged
+
+    def write_payload(self, channel: str, payload: Dict[str, str], *, now_str: str) -> None:
+        """加密写入已校验的配置，由调用方管理事务和提交。"""
         with self.lock:
+            blob = encrypt_json(self.key, payload, aad=channel)
             self.conn.execute(
                 "INSERT INTO channel_config(channel, payload, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(channel) DO UPDATE SET payload = excluded.payload, "
                 "updated_at = excluded.updated_at",
                 (channel, blob, now_str),
             )
-            self.conn.commit()
-        return merged
 
     # ── 元数据行（不含凭证）：当前启用通道 + 多通道启用列表 ────────
     def _read_meta(self) -> Dict[str, Any]:
