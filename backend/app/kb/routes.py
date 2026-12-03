@@ -19,7 +19,6 @@ from .bot import KnowledgeBot
 from .management import KnowledgeManagement, MAX_BATCH_FILES, MAX_FILE_BYTES, UPLOAD_EXTENSIONS
 from .management_routes import create_management_routes
 from .settings import valid_api_url
-from .storage import department_path
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +27,7 @@ ADMIN_PATH = "/api/admin/channel-config/kb"
 _MAX_CALLBACK_BYTES = 65536
 
 SourceId = constr(strict=True, min_length=1, max_length=128)
-DepartmentId = constr(strict=True, min_length=1, max_length=128)
+DepartmentId = constr(strict=True, min_length=1, max_length=1024)
 
 
 class MemberSelection(BaseModel):
@@ -54,9 +53,13 @@ async def _config_body(request: Request) -> tuple[dict[str, str], bool | None]:
     return payload, enabled
 
 
-def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "") -> APIRouter:
+def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "", main_app_id: str = "") -> APIRouter:
     router = APIRouter()
-    expected_app_id = callback_app_id or bot.channel.config.app_id
+    send_app_id = bot.channel.config.app_id
+    expected_app_id = callback_app_id or send_app_id
+    accepts_short_id = not callback_app_id and bool(
+        re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", send_app_id)
+    )
 
     @router.get(CALLBACK_PATH)
     async def verify(request: Request):
@@ -90,7 +93,12 @@ def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "") -
 
         app_id = event.get("appId", event.get("app_id"))
         received_app_id = str(app_id) if app_id is not None else None
-        if received_app_id is not None and received_app_id != expected_app_id:
+        # 只有独立 Token 验签和 EncryptKey 解密均通过后，才兼容量密回调中的数字 appId。
+        if received_app_id is not None and (received_app_id == main_app_id or (
+            received_app_id != expected_app_id and not (
+                accepts_short_id and re.fullmatch(r"[0-9]{1,32}", received_app_id)
+            )
+        )):
             logged_app_id = received_app_id if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", received_app_id) else "<invalid>"
             logger.warning("知识库回调应用不匹配 appId=%s", logged_app_id)
             return error_response(401, "KB_CALLBACK_WRONG_APP", "回调应用不匹配")
@@ -194,18 +202,23 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
             return error
         if update.source_id != update.source_id.strip() or any(not is_valid_phone(m.phone) for m in update.members):
             return error_response(400, "VALIDATION_FAILED", "信源或成员标识有误")
-        departments = []
-        contacts = getattr(state, "contacts", None)
-        for dept_id in dict.fromkeys(update.department_ids):
-            try:
-                department = contacts.get_department(dept_id) if contacts is not None else None
-            except Exception:
-                department = None
-            path = department_path((department or {}).get("full_name") or "")
-            if not path or department.get("dept_id") != dept_id:
-                return error_response(400, "KB_DEPARTMENT_UNAVAILABLE", "无法核验所选量子密信部门，请重新选择")
-            departments.append({"dept_id": dept_id, "name": department.get("name") or path[-1], "path": "/".join(path)})
-        members = list({m.phone: {"phone": m.phone, "name": m.name.strip()} for m in update.members}.values())
+        current = repository.scope(update.source_id)
+        options = repository.scope_options()
+        department_choices = {dept["dept_id"]: dept for dept in current["departments"]}
+        pending = list(options["departments"])
+        while pending:
+            branch = pending.pop()
+            path = branch["path"]
+            department_choices.setdefault(path, {"dept_id": path, "path": path, "name": branch["name"]})
+            pending.extend(branch["children"])
+        if any(dept_id not in department_choices for dept_id in update.department_ids):
+            return error_response(400, "KB_DEPARTMENT_UNAVAILABLE", "所选部门不在已激活成员覆盖范围内，请重新选择")
+        departments = list({department_choices[dept_id]["path"]: department_choices[dept_id]
+                            for dept_id in update.department_ids}.values())
+        member_choices = {member["phone"]: member["name"] for member in [*current["members"], *options["members"]]}
+        if any(member.phone not in member_choices for member in update.members):
+            return error_response(400, "KB_MEMBER_UNAVAILABLE", "所选成员未激活或已停用，请重新选择")
+        members = [{"phone": phone, "name": member_choices[phone]} for phone in dict.fromkeys(m.phone for m in update.members)]
         try:
             manager.save_scope(update.source_id, update.mode, departments, members, session["username"])
         except BizError as exc:
@@ -213,6 +226,13 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
         except (httpx.HTTPError, ValueError, KeyError):
             return error_response(503, "KB_SAG_UNAVAILABLE", "SAG 暂不可用，无法核验信源")
         return {"ok": True, "scope": {"mode": update.mode, "departments": departments, "members": members}}
+
+    @router.get(f"{ADMIN_PATH}/scope-options")
+    def scope_options(request: Request):
+        _, error = authorize(request)
+        if error is not None:
+            return error
+        return JSONResponse(repository.scope_options(), headers={"Cache-Control": "no-store"})
 
     router.include_router(create_management_routes(ADMIN_PATH, manager, authorize))
     return router

@@ -320,7 +320,9 @@ def create_apps(
         )
     )
     if kb_bot is not None:
-        public_app.include_router(create_knowledge_callback(kb_bot, callback_app_id=kb_config.callback_app_id))
+        public_app.include_router(create_knowledge_callback(
+            kb_bot, callback_app_id=kb_config.callback_app_id, main_app_id=chan.config.app_id,
+        ))
     admin_app.include_router(create_knowledge_admin(kb_management))
     _register_admin_spa_pages(admin_app)
 

@@ -12,16 +12,16 @@ from ..state import StateStore
 from .sag import SagClient
 
 CONFIG_KEY = "kb"
+_CALLBACK_WITHOUT_OVERRIDE = "signed"
 FIELDS = [
     {"key": "app_id", "label": "发信 AppID", "secret": True, "required": True},
     {"key": "app_secret", "label": "发信 AppSecret", "secret": True, "required": True},
-    {"key": "callback_app_id", "label": "回调应用短 ID", "secret": True, "required": True},
     {"key": "verify_token", "label": "回调 Token", "secret": True, "required": True},
     {"key": "encrypt_key", "label": "回调 EncryptKey", "secret": True, "required": True},
-    {"key": "api_base", "label": "量子密信 API 地址", "secret": False, "required": False},
-    {"key": "api_url", "label": "SAG API 地址", "secret": False, "required": True},
+    {"key": "api_url", "label": "SAG API 地址", "secret": False, "required": False},
     {"key": "sag_user", "label": "SAG 固定登录名", "secret": False, "required": True},
 ]
+_CONFIG_KEYS = {field["key"] for field in FIELDS} | {"callback_app_id", "api_base"}
 
 
 def valid_api_url(value: str) -> bool:
@@ -62,7 +62,9 @@ class KnowledgeSettings:
 
     def read(self, *, for_update: bool = False) -> KnowledgeBotConfig:
         saved = self.store.read(CONFIG_KEY, for_update=for_update) or {}
-        changes = {field["key"]: saved[field["key"]] for field in FIELDS if field["key"] in saved}
+        changes = {key: saved[key] for key in _CONFIG_KEYS if key in saved}
+        if changes.get("callback_app_id") == _CALLBACK_WITHOUT_OVERRIDE:
+            changes["callback_app_id"] = ""
         if saved.get("enabled") in {"0", "1"}:
             changes["enabled"] = saved["enabled"] == "1"
         return replace(self.config.kb, **changes)
@@ -86,12 +88,13 @@ class KnowledgeSettings:
 
     def candidate(self, existing: KnowledgeBotConfig, changes: dict[str, str], enabled: bool | None,
                   *, probe: bool = False) -> KnowledgeBotConfig:
-        keys = {field["key"] for field in FIELDS}
-        updates = {key: value.strip() for key, value in changes.items() if key in keys and value.strip()}
+        updates = {key: value.strip() for key, value in changes.items() if key in _CONFIG_KEYS and value.strip()}
         for key in ("api_url", "api_base"):
             if key in updates:
                 updates[key] = updates[key].rstrip("/")
         kb = replace(existing, **updates)
+        if kb.app_id != existing.app_id and "callback_app_id" not in updates:
+            kb = replace(kb, callback_app_id="")
         if enabled is not None:
             kb = replace(kb, enabled=enabled)
         if self.conflicts_with_main(kb, include_saved=True):
@@ -100,7 +103,7 @@ class KnowledgeSettings:
             if not valid_api_url(getattr(kb, key)):
                 raise ValueError(f"{label}必须是有效的 HTTP 或 HTTPS 地址")
         for field in FIELDS:
-            required = field["required"] and (kb.enabled or probe) and not (probe and field["key"] == "callback_app_id")
+            required = field["required"] and (kb.enabled or probe)
             if required and not getattr(kb, field["key"]).strip():
                 raise ValueError(f"缺少必填项：{field['label']}")
         return kb
@@ -110,7 +113,8 @@ class KnowledgeSettings:
         with self._save_lock, self.state.lock, conn:
             existing = self.read(for_update=True)
             kb = self.candidate(existing, changes, enabled)
-            payload = {field["key"]: getattr(kb, field["key"]) for field in FIELDS if getattr(kb, field["key"])}
+            payload = {key: getattr(kb, key) for key in _CONFIG_KEYS if getattr(kb, key)}
+            payload["callback_app_id"] = kb.callback_app_id or _CALLBACK_WITHOUT_OVERRIDE
             payload["enabled"] = "1" if kb.enabled else "0"
             self.store.write_payload(CONFIG_KEY, payload, now_str=self.state.now_str())
             self.state._insert_audit_unlocked(

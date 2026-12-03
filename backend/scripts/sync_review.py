@@ -239,19 +239,13 @@ def push_review() -> int:
     print(f"✓ 已推送评审库 main，完整提交哈希 {commit}")
     print(f"Commit URL {commit_url}")
     print(f"Patch URL {commit_url}.patch")
-    try:
-        path = export_review_patch(commit, REVIEW_PATCH_PATH)
-    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
-        print(f"✗ 推送已成功，桌面源码 diff 导出失败（{exc}）")
-        return 1
-    print(f"本地源码 Diff {path}")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", help="同步后创建提交并使用该消息")
-    ap.add_argument("--push", action="store_true", help="推送评审库 main、打印验收链接并导出桌面源码 diff")
+    ap.add_argument("--push", action="store_true", help="推送评审库 main 并打印验收链接")
     ap.add_argument("--skip-build", action="store_true", help="跳过前端构建（产物未变时省时间）")
     ap.add_argument("--commit-paths", nargs="+", metavar="PATH",
                     help="限制本次提交范围；目录须以 / 结尾")

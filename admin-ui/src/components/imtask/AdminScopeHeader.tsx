@@ -7,6 +7,7 @@ interface AdminScopeHeaderProps {
   badge?: string;
   description: React.ReactNode;
   actions?: React.ReactNode;
+  showOwnerFilter?: boolean;
 }
 
 export const AdminScopeHeader: React.FC<AdminScopeHeaderProps> = ({
@@ -14,6 +15,7 @@ export const AdminScopeHeader: React.FC<AdminScopeHeaderProps> = ({
   badge,
   description,
   actions,
+  showOwnerFilter = true,
 }) => {
   const { isSuperAdmin, ownerFilter, setOwnerFilter, adminAccounts } = useAppStore();
 
@@ -38,7 +40,7 @@ export const AdminScopeHeader: React.FC<AdminScopeHeaderProps> = ({
 
       <div className="flex flex-wrap items-center gap-2.5 shrink-0">
         {/* 仅超级管理员可见的视角切换器（严格遵守用户要求：绝对没有「全部管理员」，选项仅有「超级管理员」与各「分级管理员」） */}
-        {isSuperAdmin && (
+        {isSuperAdmin && showOwnerFilter && (
           <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/90 rounded-xl px-3 py-1.5 text-xs shadow-2xs">
             <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
             <span className="text-slate-600 font-semibold shrink-0">管理员视角：</span>

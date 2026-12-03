@@ -4108,6 +4108,11 @@ class StateStore:
             "SELECT DISTINCT m.phone, m.dept_path FROM member m JOIN role r ON r.role_id = m.role_id "
             "WHERE " + " AND ".join(filters), tuple(params),
         ).fetchall()
+        return self.dept_tree_from_members(rows)
+
+    @staticmethod
+    def dept_tree_from_members(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """从名册行生成部门树，部门及其下级按手机号去重。"""
         # 手机号 -> 该名下全部 dept_path 的段前缀集合（跨行合并去重，保人数口径）
         phone_prefixes: Dict[str, set] = {}
         for r in rows:

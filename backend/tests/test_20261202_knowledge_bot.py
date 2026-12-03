@@ -240,6 +240,35 @@ def test_callback_short_id_is_independent_of_send_app_id(config, store, monkeypa
     assert any("appId=73822" in message for message in caplog.messages)
 
 
+def test_knowledge_robot_can_enable_and_validate_callbacks_without_manual_short_id(config, store, monkeypatch):
+    kb = replace(config.kb, enabled=False, callback_app_id="73821")
+    config = replace(config, kb=kb)
+    new_app_id = "00000000-0000-4000-8000-000000000303"
+    session = store.create_admin_session(store.upsert_admin_user("admin", "Test-Password-2026"))
+    monkeypatch.setattr(SagClient, "sources", lambda _: [])
+    _, admin, _, channel = create_apps(config, store)
+    try:
+        with TestClient(admin) as client:
+            client.cookies.set("sid", session["sid"])
+            response = client.post(ADMIN + "/config", headers={"X-CSRF-Token": session["csrf"]},
+                                   json={"enabled": True, "payload": {"app_id": new_app_id}})
+            assert response.status_code == 200, response.text
+            assert not {"callback_app_id", "api_base"} & response.json()["config"]["values"].keys()
+    finally:
+        channel.close()
+
+    public, _, _, channel = create_apps(config, store)
+    try:
+        with TestClient(public) as web:
+            for app_id in (74222, new_app_id):
+                assert post_event(web, kb, app_id=app_id, event_type="callback:group").status_code == 200
+            for app_id in (config.app_id, "00000000-0000-4000-8000-000000000404"):
+                assert post_event(web, kb, app_id=app_id, event_type="callback:group").status_code == 401
+            assert post_event(web, config, app_id=74222, event_type="callback:group").status_code == 401
+    finally:
+        channel.close()
+
+
 def test_permission_scope_denies_unbound_disabled_wrong_platform_and_conflicting_ids(config, store):
     public, _, _, main_channel = create_apps(config, store)
     repository = KnowledgeBotStore(store)
@@ -533,10 +562,22 @@ def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
         add_member(store, role["role_id"], phone, user)
         store.conn.execute("UPDATE member SET dept_path = ? WHERE phone = ?", (path, phone))
 
-    store.contacts = SimpleNamespace(get_department=lambda dept_id: {
-        "dept_id": dept_id, "name": "办公组", "full_name": "公司|办公组",
-    } if dept_id == "dept-1" else None)
-    common = {"department_ids": ["dept-1"], "members": [{"phone": "13800000004", "name": "选中成员"}]}
+    # 部门候选取本地可用量密绑定，排除未绑、停用、离职和仅企业微信激活的名册行。
+    for index, branch in enumerate(("未激活", "停用", "离职", "企微绑定"), start=6):
+        phone = f"138000000{index:02d}"
+        store.add_role_member(role["role_id"], phone, branch)
+        store.conn.execute("UPDATE member SET dept_path = ? WHERE phone = ?", (f"公司/{branch}", phone))
+        if branch != "未激活":
+            store.upsert_delivery_target(phone, f"user-{index}", platform="wecom" if branch == "企微绑定" else "zdxlz")
+        if branch == "停用":
+            store.conn.execute("UPDATE member SET enabled = 0 WHERE phone = ?", (phone,))
+        if branch == "离职":
+            store.conn.execute("UPDATE member SET is_left_org = 1 WHERE phone = ?", (phone,))
+
+    # 已保存的官方部门 ID 与同路径规则在编辑时继续可用。
+    repo.replace_scope("private", "allow_only", [{"dept_id": "dept-1", "name": "办公组", "path": "公司/办公组"}],
+                       [], "admin")
+    common = {"department_ids": ["公司/办公组"], "members": [{"phone": "13800000004", "name": "选中成员"}]}
 
     def allowed(user):
         return repo.allowed_sources(repo.member(user, ""), ["s1", "private", "deny-all", "untouched"])
@@ -545,7 +586,8 @@ def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
             assert client.get(ADMIN).status_code == 401
             client.cookies.set("sid", sub_session["sid"])
             headers = {"X-CSRF-Token": sub_session["csrf"]}
-            for verb, tail in (("GET", ""), ("POST", "/config"), ("POST", "/test"), ("PUT", "/scope")):
+            for verb, tail in (("GET", ""), ("GET", "/scope-options"), ("POST", "/config"),
+                               ("POST", "/test"), ("PUT", "/scope")):
                 assert client.request(verb, ADMIN + tail, headers=headers, json={}).status_code == 403
             assert "knowledge_bot_enabled" not in client.get("/api/admin/me").json()
             client.cookies.set("sid", super_session["sid"])
@@ -555,8 +597,16 @@ def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
             assert response.headers["Cache-Control"] == "no-store"
             assert data["sag_status"] == "connected"
             assert data["sources"][0]["document_count"] == 2
-            assert data["scopes"] == {}
+            assert set(data["scopes"]) == {"private"}
             assert "recent" not in data and "grants" not in data
+            options = client.get(ADMIN + "/scope-options")
+            assert options.headers["Cache-Control"] == "no-store"
+            assert {m["phone"] for m in options.json()["members"]} == {f"1380000000{i}" for i in range(1, 6)}
+            company = next(node for node in options.json()["departments"] if node["path"] == "公司")
+            assert company["count"] == 4
+            assert {node["name"] for node in company["children"]} == {"办公组", "办公组二", "其他组"}
+            assert next(node for node in company["children"] if node["name"] == "办公组")["count"] == 2
+            assert repo.allowed_sources(repo.member("picked", ""), ["private"]) == []
             assert allowed("child") == ["s1", "private", "deny-all", "untouched"]
             assert client.put(ADMIN + "/scope", json={"source_id": "s1", "mode": "allow_only"}).status_code == 403
             assert client.post(ADMIN + "/config", json={"enabled": False}).status_code == 403
@@ -568,17 +618,21 @@ def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
             assert client.put(ADMIN + "/scope", headers=headers, json={
                 "source_id": "s1", "mode": "all_except", "department_ids": ["missing"],
             }).status_code == 400
+            assert client.put(ADMIN + "/scope", headers=headers, json={
+                "source_id": "s1", "mode": "all_except", "members": [{"phone": "13800000006"}],
+            }).status_code == 400
             for source, mode, selected in (
-                ("s1", "all_except", common), ("private", "allow_only", common), ("deny-all", "allow_only", {}),
+                ("s1", "all_except", common), ("private", "allow_only", {**common, "department_ids": ["dept-1"]}),
+                ("deny-all", "allow_only", {}),
             ):
                 response = client.put(ADMIN + "/scope", headers=headers, json={
                     "source_id": source, "mode": mode, **selected,
                 })
                 assert response.status_code == 200, response.text
             assert client.get(ADMIN).json()["scopes"]["s1"]["departments"] == [
-                {"dept_id": "dept-1", "name": "办公组", "path": "公司/办公组"},
+                {"dept_id": "公司/办公组", "name": "办公组", "path": "公司/办公组"},
             ]
-            store.contacts = None
+            assert repo.scope("private")["departments"][0]["dept_id"] == "dept-1"
             for user in ("direct", "child", "picked"):
                 assert allowed(user) == ["private", "untouched"]
             for user in ("similar", "same-name"):

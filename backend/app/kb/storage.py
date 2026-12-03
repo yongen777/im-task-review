@@ -132,6 +132,41 @@ class KnowledgeBotStore:
             })
             conn.commit()
 
+    def scope(self, source_id: str) -> dict:
+        self.init_schema()
+        conn = self.state.conn
+        with self.state.lock, conn:
+            row = conn.execute(
+                "SELECT mode, departments, members FROM kb_source_scope WHERE source_id = ?", (source_id,),
+            ).fetchone()
+            conn.commit()
+        return _decode_scope(row) if row else _default_scope()
+
+    def scope_options(self) -> dict:
+        conn = self.state.conn
+        with self.state.lock, conn:
+            rows = conn.execute(
+                "SELECT m.phone, m.name, m.dept_path FROM member m "
+                "JOIN role r ON r.role_id = m.role_id AND r.owner_id = m.owner_id "
+                "JOIN delivery_target d ON d.phone = m.phone AND d.platform = r.platform AND d.usable = 1 "
+                "WHERE r.platform = 'zdxlz' AND m.enabled = 1 AND m.is_left_org = 0 "
+                "ORDER BY m.id DESC"
+            ).fetchall()
+            conn.commit()
+        members: dict[str, dict] = {}
+        tree_rows = []
+        for row in rows:
+            phone = row["phone"]
+            path = "/".join(department_path(row["dept_path"] or ""))
+            member = members.setdefault(phone, {"phone": phone, "name": row["name"], "department_paths": []})
+            if path and path not in member["department_paths"]:
+                member["department_paths"].append(path)
+                tree_rows.append({"phone": phone, "dept_path": path})
+        return {
+            "departments": self.state.dept_tree_from_members(tree_rows),
+            "members": sorted(members.values(), key=lambda member: (member["name"], member["phone"])),
+        }
+
     def member(self, user_id: str, union_id: str) -> MemberScope | None:
         conn = self.state.conn
         with self.state.lock, conn:

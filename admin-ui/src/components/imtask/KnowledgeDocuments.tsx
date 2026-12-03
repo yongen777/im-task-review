@@ -185,7 +185,7 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
   }
 
   return (
-    <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+    <section className="min-w-0 space-y-4 rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xs">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="font-semibold text-slate-900">文档管理</h3>
@@ -229,7 +229,7 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
       </label>
       {loading ? <p role="status" className="text-sm text-slate-500">正在读取文档…</p> : visible.length ? (
         <div className="overflow-x-auto rounded-lg border border-slate-200">
-          <table className="w-full min-w-[700px] text-left text-sm">
+          <table className="w-full min-w-[600px] text-left text-sm">
             <thead className="bg-slate-50 text-xs text-slate-500">
               <tr>
                 <th scope="col" className="px-3 py-2">文件名</th>
