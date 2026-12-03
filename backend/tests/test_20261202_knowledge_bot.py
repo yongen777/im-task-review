@@ -253,7 +253,7 @@ def test_knowledge_robot_can_enable_and_validate_callbacks_without_manual_short_
             response = client.post(ADMIN + "/config", headers={"X-CSRF-Token": session["csrf"]},
                                    json={"enabled": True, "payload": {"app_id": new_app_id}})
             assert response.status_code == 200, response.text
-            assert not {"callback_app_id", "api_base"} & response.json()["config"]["values"].keys()
+            assert not {"callback_app_id", "api_base", "api_url"} & response.json()["config"]["values"].keys()
     finally:
         channel.close()
 

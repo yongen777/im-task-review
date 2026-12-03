@@ -18,10 +18,9 @@ FIELDS = [
     {"key": "app_secret", "label": "发信 AppSecret", "secret": True, "required": True},
     {"key": "verify_token", "label": "回调 Token", "secret": True, "required": True},
     {"key": "encrypt_key", "label": "回调 EncryptKey", "secret": True, "required": True},
-    {"key": "api_url", "label": "SAG API 地址", "secret": False, "required": False},
     {"key": "sag_user", "label": "SAG 固定登录名", "secret": False, "required": True},
 ]
-_CONFIG_KEYS = {field["key"] for field in FIELDS} | {"callback_app_id", "api_base"}
+_CONFIG_KEYS = {field["key"] for field in FIELDS} | {"callback_app_id", "api_base", "api_url"}
 
 
 def valid_api_url(value: str) -> bool:

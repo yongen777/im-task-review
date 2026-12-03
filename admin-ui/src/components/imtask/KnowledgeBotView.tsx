@@ -256,8 +256,6 @@ export function KnowledgeBotView() {
     );
   }
 
-  const sagAddress = config?.fields.find(field => field.key === 'api_url');
-
   return (
     <div className="min-w-0 space-y-4">
       <AdminScopeHeader title="知识库机器人" showOwnerFilter={false}
@@ -294,12 +292,8 @@ export function KnowledgeBotView() {
                   onChange={event => setEnabled(event.target.checked)} />启用知识库机器人
               </label>
               <div className="grid gap-3 sm:grid-cols-2">
-                {config.fields.filter(field => field.key !== 'api_url').map(configField)}
+                {config.fields.map(configField)}
               </div>
-              {sagAddress && <details className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
-                <summary className="cursor-pointer text-xs font-semibold text-slate-700">自定义 SAG 地址</summary>
-                <div className="mt-3 max-w-xl">{configField(sagAddress)}</div>
-              </details>}
               <div className="flex flex-wrap items-end gap-2">
                 <label className="min-w-0 flex-1 space-y-1 text-sm font-medium text-slate-700">
                   <span>公网回调地址</span>
