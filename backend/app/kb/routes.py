@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import logging
 import re
-from contextlib import contextmanager
 from typing import Literal
 
+import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, constr
@@ -14,12 +14,12 @@ from starlette.concurrency import run_in_threadpool
 from ..api.admin import _admin_profile, _is_super_admin, error_response, require_session
 from ..api.events import _extract_message_text, _extract_union_id, _extract_user_id
 from ..channels.zdxlz import SignatureVerificationError, is_event_timestamp_fresh
-from ..config import KnowledgeBotConfig
-from ..state import is_valid_phone
+from ..state import BizError, is_valid_phone
 from .bot import KnowledgeBot
-from .sag import SagClient
-from .settings import KnowledgeSettings, valid_api_url
-from .storage import KnowledgeBotStore, department_path
+from .management import KnowledgeManagement, MAX_BATCH_FILES, MAX_FILE_BYTES, UPLOAD_EXTENSIONS
+from .management_routes import create_management_routes
+from .settings import valid_api_url
+from .storage import department_path
 
 logger = logging.getLogger(__name__)
 
@@ -116,11 +116,10 @@ def create_knowledge_callback(bot: KnowledgeBot, *, callback_app_id: str = "") -
     return router
 
 
-def create_knowledge_admin(
-    settings: KnowledgeSettings, repository: KnowledgeBotStore,
-    bot: KnowledgeBot | None, startup: KnowledgeBotConfig,
-) -> APIRouter:
+def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
     router = APIRouter()
+    settings, repository = manager.settings, manager.repository
+    bot, startup = manager.bot, manager.startup
     state = repository.state
 
     def authorize(request: Request, *, write: bool = False):
@@ -129,27 +128,17 @@ def create_knowledge_admin(
             error = error_response(403, "FORBIDDEN", "知识库机器人设置仅超级管理员可访问")
         return session, error
 
-    @contextmanager
-    def sag_for(kb: KnowledgeBotConfig):
-        if bot is not None and (kb.api_url, kb.sag_user) == (startup.api_url, startup.sag_user):
-            yield bot.sag
-        else:
-            sag = SagClient(kb.api_url, kb.sag_user)
-            try:
-                yield sag
-            finally:
-                sag.close()
-
     @router.get(ADMIN_PATH)
     def overview(request: Request):
         _, error = authorize(request)
         if error is not None:
             return error
         kb = settings.read()
+        catalog_config = manager.config(kb)
         sources, scopes, sag_status = [], {}, "unconfigured"
-        if kb.sag_user.strip() and valid_api_url(kb.api_url):
+        if catalog_config.sag_user.strip() and valid_api_url(catalog_config.api_url):
             try:
-                with sag_for(kb) as sag:
+                with manager.sag_for(catalog_config) as sag:
                     sources = sag.sources()
             except Exception:
                 sag_status = "unavailable"
@@ -161,6 +150,8 @@ def create_knowledge_admin(
             "config": settings.view(kb, startup, bot is not None),
             "callback_url": settings.config.public_base_url.rstrip("/") + CALLBACK_PATH,
             "sag_status": sag_status, "sources": sources, "scopes": scopes,
+            "sag_restart_required": (kb.api_url, kb.sag_user) != (catalog_config.api_url, catalog_config.sag_user),
+            "upload": {"extensions": UPLOAD_EXTENSIONS, "max_file_bytes": MAX_FILE_BYTES, "max_batch_files": MAX_BATCH_FILES},
         }, headers={"Cache-Control": "no-store"})
 
     @router.post(f"{ADMIN_PATH}/config")
@@ -203,17 +194,6 @@ def create_knowledge_admin(
             return error
         if update.source_id != update.source_id.strip() or any(not is_valid_phone(m.phone) for m in update.members):
             return error_response(400, "VALIDATION_FAILED", "信源或成员标识有误")
-        kb = settings.read()
-        if not kb.sag_user.strip() or not valid_api_url(kb.api_url):
-            return error_response(400, "VALIDATION_FAILED", "请先配置 SAG API 地址和登录名")
-        try:
-            with sag_for(kb) as sag:
-                available = {source["id"] for source in sag.sources()}
-        except Exception:
-            return error_response(503, "KB_SAG_UNAVAILABLE", "SAG 暂不可用，无法核验信源")
-        if update.source_id not in available:
-            return error_response(404, "KB_SOURCE_NOT_FOUND", "所选信源不存在，请刷新后重试")
-
         departments = []
         contacts = getattr(state, "contacts", None)
         for dept_id in dict.fromkeys(update.department_ids):
@@ -226,7 +206,13 @@ def create_knowledge_admin(
                 return error_response(400, "KB_DEPARTMENT_UNAVAILABLE", "无法核验所选量子密信部门，请重新选择")
             departments.append({"dept_id": dept_id, "name": department.get("name") or path[-1], "path": "/".join(path)})
         members = list({m.phone: {"phone": m.phone, "name": m.name.strip()} for m in update.members}.values())
-        repository.replace_scope(update.source_id, update.mode, departments, members, session["username"])
+        try:
+            manager.save_scope(update.source_id, update.mode, departments, members, session["username"])
+        except BizError as exc:
+            return error_response(exc.status_code, exc.code, exc.message)
+        except (httpx.HTTPError, ValueError, KeyError):
+            return error_response(503, "KB_SAG_UNAVAILABLE", "SAG 暂不可用，无法核验信源")
         return {"ok": True, "scope": {"mode": update.mode, "departments": departments, "members": members}}
 
+    router.include_router(create_management_routes(ADMIN_PATH, manager, authorize))
     return router

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Copy, Plug, RefreshCw, Save, Users, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronDown, Copy, Plus, Plug, RefreshCw, Save, Users, X } from 'lucide-react';
 import { api, plainError } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import { useToast } from '../../lib/toast';
 import { OrgPickerModal, type SelectedDepartment, type SelectedMember } from './OrgPickerModal';
+import { KnowledgeDocuments, type KnowledgeUploadLimits } from './KnowledgeDocuments';
 
 const endpoint = '/api/admin/channel-config/kb';
 
@@ -27,8 +28,19 @@ interface Overview {
   config: BotConfig;
   callback_url: string;
   sag_status: 'connected' | 'unavailable' | 'unconfigured';
-  sources: Array<{ id: string; name: string; document_count: number | null }>;
+  sag_restart_required: boolean;
+  sources: KnowledgeSource[];
   scopes: Record<string, SourceScope>;
+  upload: KnowledgeUploadLimits;
+}
+
+interface KnowledgeSource {
+  id: string;
+  name: string;
+  description?: string;
+  document_count: number;
+  status: string;
+  deletion_job?: { id: string; status: string; error: string | null } | null;
 }
 
 const defaultScope: SourceScope = { mode: 'all_except', departments: [], members: [] };
@@ -36,6 +48,8 @@ const input = 'w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 disabled:opacity-50';
 const primary = 'inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50';
 const scopeNames: Record<ScopeMode, string> = { all_except: '默认全员可查', allow_only: '仅所选对象可查' };
+const unavailableSource = new Set(['deleting', 'delete_failed']);
+const sourceStatuses: Record<string, string> = { paused: '已暂停', error: '异常', deleting: '删除中', delete_failed: '删除失败' };
 
 function maskPhone(phone: string) {
   return phone.slice(0, 3) + '****' + phone.slice(-4);
@@ -57,24 +71,52 @@ export function KnowledgeBotView() {
   const [scopeSaving, setScopeSaving] = useState(false);
   const [scopeError, setScopeError] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [editor, setEditor] = useState<{ id?: string; name: string; description: string } | null>(null);
+  const [sourceSaving, setSourceSaving] = useState(false);
+  const [sourceError, setSourceError] = useState('');
+  const requests = useRef(0);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    setError('');
+  const refresh = useCallback(async (resetConfig = true, preferred?: string) => {
+    const request = ++requests.current;
+    if (resetConfig) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const overview = await api.get<Overview>(endpoint);
-      setData(overview);
-      setEnabled(overview.config.enabled);
-      setPayload({});
-      setSourceId(current => overview.sources.some(source => source.id === current) ? current : '');
+      if (request !== requests.current) return;
+      if (overview.sag_status !== 'connected') {
+        setData(current => current && !resetConfig
+          ? { ...current, sag_status: overview.sag_status, sag_restart_required: overview.sag_restart_required }
+          : overview);
+      } else {
+        setData(overview);
+        setSourceId(current => {
+          const selected = preferred || current;
+          return overview.sources.some(source => source.id === selected && !unavailableSource.has(source.status))
+            ? selected : overview.sources.find(source => !unavailableSource.has(source.status))?.id ?? '';
+        });
+      }
+      if (resetConfig) {
+        setEnabled(overview.config.enabled);
+        setPayload({});
+      }
     } catch (err) {
-      setError(plainError((err as Error).message));
+      if (request === requests.current) setError(plainError((err as Error).message));
     } finally {
-      setLoading(false);
+      if (resetConfig) setLoading(false);
     }
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  const deletingSource = data?.sources.some(source => source.status === 'deleting');
+  useEffect(() => {
+    if (!deletingSource || loading || sourceSaving || scopeSaving || configAction) return;
+    const interval = window.setInterval(() => { void refresh(false); }, 4000);
+    return () => window.clearInterval(interval);
+  }, [configAction, deletingSource, loading, refresh, scopeSaving, sourceSaving]);
 
   const config = data?.config;
   const configDirty = Boolean(config && (enabled !== config.enabled ||
@@ -82,9 +124,67 @@ export function KnowledgeBotView() {
       field => field.key === key && field.secret,
     ) || value.trim() !== config.values[key]))));
   const storedScope = data?.scopes[sourceId] ?? defaultScope;
+  const selectedSource = data?.sources.find(source => source.id === sourceId && !unavailableSource.has(source.status));
   const scope = draft ?? storedScope;
   const actionLabel = scope.mode === 'all_except' ? '排除' : '允许';
-  const busy = Boolean(configAction) || loading || scopeSaving;
+  const busy = Boolean(configAction) || loading || scopeSaving || sourceSaving;
+
+  const updateDocumentCount = useCallback((id: string, document_count: number) => {
+    setData(current => current && ({
+      ...current,
+      sources: current.sources.map(source => source.id === id ? { ...source, document_count } : source),
+    }));
+  }, []);
+
+  function selectSource(id: string, openScope: boolean) {
+    setSourceId(id);
+    setScopeOpen(openScope);
+    setScopeError('');
+  }
+
+  async function saveSource() {
+    if (!editor || !editor.name.trim() || sourceSaving) return;
+    setSourceSaving(true);
+    setSourceError('');
+    const fields = { name: editor.name.trim(), description: editor.description.trim() };
+    try {
+      const path = endpoint + '/sources';
+      const response = editor.id
+        ? await api.put<{ source: KnowledgeSource }>(`${path}/${encodeURIComponent(editor.id)}`, fields)
+        : await api.post<{ source: KnowledgeSource }>(path, fields);
+      setEditor(null);
+      if (!editor.id) selectSource(response.source.id, false);
+      toast.success(editor.id ? '信源已更新' : '信源已创建');
+      await refresh(false, editor.id ? undefined : response.source.id);
+    } catch (err) {
+      setSourceError(plainError((err as Error).message));
+    } finally {
+      setSourceSaving(false);
+    }
+  }
+
+  async function deleteSource(source: KnowledgeSource) {
+    if (!window.confirm(`确认删除信源「${source.name}」？该信源下的全部文档和索引都会清空，操作不可撤销。`)) return;
+    setSourceSaving(true);
+    setSourceError('');
+    try {
+      const response = await api.delete<{ job: KnowledgeSource['deletion_job'] }>(
+        `${endpoint}/sources/${encodeURIComponent(source.id)}`,
+      );
+      setData(current => current && ({
+        ...current,
+        sources: response.job?.status === 'succeeded' ? current.sources.filter(item => item.id !== source.id) :
+          current.sources.map(item => item.id === source.id ? { ...item, status: 'deleting', deletion_job: response.job } : item),
+      }));
+      if (sourceId === source.id) selectSource('', false);
+      toast.success(response.job?.status === 'succeeded' ? '信源已删除' : '信源删除任务已提交');
+      await refresh(false);
+    } catch (err) {
+      setSourceError(plainError((err as Error).message));
+    } finally {
+      setSourceSaving(false);
+    }
+  }
 
   async function saveConfig() {
     setConfigAction('save');
@@ -141,7 +241,7 @@ export function KnowledgeBotView() {
   }
 
   return (
-    <div className="max-w-5xl space-y-5">
+    <div className="max-w-6xl space-y-5">
       <header className="flex items-center justify-between gap-3">
         <h2 className="text-lg font-bold text-slate-900">知识库机器人</h2>
         <button type="button" className={button} disabled={busy || configDirty || !!draft}
@@ -153,20 +253,22 @@ export function KnowledgeBotView() {
       {loading && !data && <p role="status" className="text-sm text-slate-500">正在加载知识库配置…</p>}
       {config && data && (
         <>
-          <form onSubmit={event => { event.preventDefault(); if (!busy && configDirty && !draft) void saveConfig(); }}
-            className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <details className="group rounded-xl border border-slate-200 bg-white">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-4">
               <div>
                 <h3 className="font-semibold text-slate-900">机器人配置</h3>
                 <p className="mt-1 text-sm text-slate-600">
                   {config.running ? '当前运行中' : '当前未运行'}。凭据、SAG 设置和启停在服务重启后生效。
                 </p>
               </div>
-              <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
-                <input type="checkbox" checked={enabled} disabled={busy}
-                  onChange={event => setEnabled(event.target.checked)} />启用知识库机器人
-              </label>
-            </div>
+              <ChevronDown className="h-4 w-4 shrink-0 text-slate-500 group-open:rotate-180" />
+            </summary>
+            <form onSubmit={event => { event.preventDefault(); if (!busy && configDirty && !draft) void saveConfig(); }}
+              className="space-y-4 border-t border-slate-100 p-5">
+            <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
+              <input type="checkbox" checked={enabled} disabled={busy}
+                onChange={event => setEnabled(event.target.checked)} />启用知识库机器人
+            </label>
             <p className="text-xs text-slate-500">使用独立的量子密信机器人。凭据留空时沿用已配置的值。</p>
             <div className="grid gap-3 sm:grid-cols-2">
               {config.fields.map(field => (
@@ -206,34 +308,66 @@ export function KnowledgeBotView() {
                 <Save className="h-4 w-4" />{configAction === 'save' ? '保存中…' : '保存配置'}
               </button>
             </div>
-          </form>
+            </form>
+          </details>
 
           <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
-            <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="font-semibold text-slate-900">信源查询范围</h3>
-                <p className="mt-1 text-sm text-slate-600">新信源默认开放给已启用、未离职且绑定量子密信的成员。范围保存后即时生效。</p>
+                <h3 className="font-semibold text-slate-900">信源</h3>
+                <p className={`mt-1 text-sm ${data.sag_status === 'connected' ? 'text-emerald-700' : 'text-slate-500'}`}>
+                  {data.sag_status === 'connected' ? 'SAG 已连通' : data.sag_status === 'unavailable' ? 'SAG 暂不可用' : '请先配置 SAG'}
+                </p>
               </div>
-              <span className={`text-sm ${data.sag_status === 'connected' ? 'text-emerald-700' : 'text-slate-500'}`}>
-                {data.sag_status === 'connected' ? 'SAG 已连通' : data.sag_status === 'unavailable' ? 'SAG 暂不可用' : '请先配置 SAG'}
-              </span>
+              <button type="button" className={primary} disabled={busy || !!draft || data.sag_status !== 'connected'}
+                onClick={() => { setSourceError(''); setEditor({ name: '', description: '' }); }}>
+                <Plus className="h-4 w-4" />新建信源
+              </button>
             </div>
-            {data.sources.length ? (
-              <label className="block space-y-1 text-sm font-medium text-slate-700">
-                <span>选择信源</span>
-                <select className={input} value={sourceId} disabled={!!draft || busy || scopeSaving}
-                  onChange={event => { setSourceId(event.target.value); setScopeError(''); }}>
-                  <option value="">请选择</option>
-                  {data.sources.map(source => (
-                    <option key={source.id} value={source.id}>
-                      {source.name} · {scopeNames[(data.scopes[source.id] ?? defaultScope).mode]}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : data.sag_status === 'connected' && <p className="text-sm text-slate-500">暂无信源。</p>}
-            {sourceId && (
+            {data.sag_restart_required && <p className="text-sm text-amber-800">
+              当前管理的是运行中机器人的 SAG。保存的新 SAG 配置将在服务重启后使用。
+            </p>}
+            {!editor && sourceError && <p role="alert" className="text-sm text-rose-700">{sourceError}</p>}
+            {data.sources.length ? <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+              {data.sources.map(source => {
+                const selected = sourceId === source.id;
+                const unavailable = unavailableSource.has(source.status);
+                const disabled = busy || !!draft || data.sag_status !== 'connected';
+                return <li key={source.id} className={`flex flex-wrap items-center gap-3 p-3 ${selected ? 'bg-blue-50/60' : ''}`}>
+                  <button type="button" aria-pressed={selected} className="min-w-[180px] flex-1 text-left disabled:cursor-default"
+                    disabled={disabled || unavailable} onClick={() => selectSource(source.id, false)}>
+                    <span className={`block break-words text-sm font-semibold ${selected ? 'text-blue-800' : 'text-slate-900'}`}>{source.name}</span>
+                    {source.description && <span className="mt-1 block break-words text-xs text-slate-600">{source.description}</span>}
+                    {source.deletion_job?.error && <span className="mt-1 block break-words text-xs text-rose-700">{source.deletion_job.error}</span>}
+                  </button>
+                  <span className="text-xs text-slate-600">{source.document_count ?? '—'} 个文档</span>
+                  <span className="rounded bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600">
+                    {scopeNames[(data.scopes[source.id] ?? defaultScope).mode]}
+                  </span>
+                  {sourceStatuses[source.status] && <span className="text-xs text-amber-800">{sourceStatuses[source.status]}</span>}
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className={button} disabled={disabled || unavailable}
+                      aria-label={`设置 ${source.name} 的查询范围`}
+                      onClick={() => selectSource(source.id, true)}>范围设置</button>
+                    <button type="button" className={button} disabled={disabled || unavailable}
+                      aria-label={`编辑 ${source.name}`}
+                      onClick={() => { setSourceError(''); setEditor({ id: source.id, name: source.name, description: source.description ?? '' }); }}>编辑</button>
+                    <button type="button" className={`${button} text-rose-700`} disabled={disabled || source.status === 'deleting'}
+                      aria-label={`删除 ${source.name}`}
+                      onClick={() => void deleteSource(source)}>{source.status === 'delete_failed' ? '重试删除' : '删除'}</button>
+                  </div>
+                </li>;
+              })}
+            </ul> : data.sag_status === 'connected' && <p className="text-sm text-slate-500">暂无信源。</p>}
+            {selectedSource && scopeOpen && (
               <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="font-semibold text-slate-900">{selectedSource.name} · 查询范围</h4>
+                  <button type="button" aria-label="关闭范围设置" className={button} disabled={scopeSaving} onClick={() => {
+                    setDraft(null);
+                    setScopeOpen(false);
+                  }}><X className="h-4 w-4" /></button>
+                </div>
                 <label className="block space-y-1 text-sm font-medium text-slate-700">
                   <span>范围模式</span>
                   <select className={input} value={scope.mode} disabled={scopeSaving || busy}
@@ -242,7 +376,7 @@ export function KnowledgeBotView() {
                     <option value="allow_only">仅所选部门或成员可查</option>
                   </select>
                 </label>
-                <p className="text-xs text-slate-500">选择部门会覆盖其全部下级部门。</p>
+                <p className="text-xs text-slate-500">默认对已启用、未离职且绑定量子密信的成员开放。部门范围覆盖其全部下级。</p>
                 <div className="flex flex-wrap gap-2">
                   {scope.departments.map(dept => (
                     <button type="button" key={dept.dept_id} className={button} disabled={scopeSaving || busy}
@@ -275,7 +409,34 @@ export function KnowledgeBotView() {
               </div>
             )}
           </section>
+          {selectedSource && <KnowledgeDocuments key={selectedSource.id} endpoint={endpoint}
+            sourceId={selectedSource.id} sourceName={selectedSource.name} limits={data.upload} onCount={updateDocumentCount} />}
         </>
+      )}
+      {editor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4">
+          <form role="dialog" aria-modal="true" aria-labelledby="knowledge-source-editor" className="w-full max-w-md space-y-4 rounded-xl bg-white p-5 shadow-xl"
+            onKeyDown={event => { if (event.key === 'Escape' && !sourceSaving) setEditor(null); }}
+            onSubmit={event => { event.preventDefault(); void saveSource(); }}>
+            <h3 id="knowledge-source-editor" className="font-semibold text-slate-900">{editor.id ? '编辑信源' : '新建信源'}</h3>
+            <label className="block space-y-1 text-sm font-medium text-slate-700">
+              <span>信源名称</span>
+              <input required autoFocus maxLength={200} className={input} disabled={sourceSaving} value={editor.name}
+                onChange={event => setEditor({ ...editor, name: event.target.value })} />
+            </label>
+            <label className="block space-y-1 text-sm font-medium text-slate-700">
+              <span>简介</span>
+              <textarea rows={3} className={input} disabled={sourceSaving} value={editor.description}
+                onChange={event => setEditor({ ...editor, description: event.target.value })} />
+            </label>
+            {!editor.id && <p className="text-xs text-slate-500">新信源默认全员可查，可在范围设置中调整。</p>}
+            {sourceError && <p role="alert" className="text-sm text-rose-700">{sourceError}</p>}
+            <div className="flex justify-end gap-2">
+              <button type="button" className={button} disabled={sourceSaving} onClick={() => { setSourceError(''); setEditor(null); }}>取消</button>
+              <button type="submit" className={primary} disabled={sourceSaving || !editor.name.trim()}>{sourceSaving ? '保存中…' : '保存信源'}</button>
+            </div>
+          </form>
+        </div>
       )}
       {pickerOpen && (
         <OrgPickerModal open platform="zdxlz" onClose={() => setPickerOpen(false)} scope={{

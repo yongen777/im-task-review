@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import BinaryIO
 from urllib.parse import quote
 
 import httpx
@@ -79,13 +80,48 @@ class SagClient:
 
     def sources(self) -> list[dict]:
         return [
-            {"id": item["id"], "name": item["name"], "document_count": item["document_count"],
-             "status": item["status"]}
+            {"id": item["id"], "name": item["name"], "description": item.get("description", ""),
+             "document_count": item["document_count"], "status": item["status"],
+             "deletion_job": item.get("deletion_job")}
             for item in self._request("GET", "/sources", timeout=5)
         ]
 
+    def create_source(self, name: str, description: str) -> dict:
+        return self._request("POST", "/sources", json={
+            "name": name, "description": description, "connector_kind": "file_upload",
+        }, timeout=15)
+
+    def update_source(self, source_id: str, fields: dict) -> dict:
+        return self._request("PATCH", f"/sources/{quote(source_id, safe='')}", json=fields, timeout=10)
+
+    def delete_source(self, source_id: str) -> dict:
+        return self._request("DELETE", f"/sources/{quote(source_id, safe='')}", timeout=15)
+
+    @staticmethod
+    def _documents_path(source_id: str) -> str:
+        return f"/sources/{quote(source_id, safe='')}/documents"
+
+    def document_list(self, source_id: str) -> list[dict]:
+        return self._request("GET", self._documents_path(source_id), timeout=8)
+
+    def document(self, source_id: str, document_id: str) -> dict:
+        path = self._documents_path(source_id)
+        return self._request("GET", f"{path}/{quote(document_id, safe='')}", timeout=5)
+
+    def upload_document(self, source_id: str, filename: str, stream: BinaryIO) -> dict:
+        return self._request("POST", self._documents_path(source_id),
+                             files={"file": (filename, stream, "application/octet-stream")},
+                             timeout=httpx.Timeout(60, connect=3))
+
+    def delete_document(self, source_id: str, document_id: str) -> dict:
+        path = self._documents_path(source_id)
+        return self._request("DELETE", f"{path}/{quote(document_id, safe='')}", timeout=15)
+
+    def job(self, job_id: str) -> dict:
+        return self._request("GET", f"/jobs/{quote(job_id, safe='')}", timeout=5)
+
     def documents(self, source_id: str) -> dict[str, str]:
-        rows = self._request("GET", f"/sources/{quote(source_id, safe='')}/documents", timeout=5)
+        rows = self.document_list(source_id)
         return {row["id"]: row["filename"] for row in rows if row["source_id"] == source_id}
 
     def citation_documents(self, source_id: str, citations: list[dict]) -> dict[int, CitationDocument]:

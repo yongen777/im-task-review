@@ -1,0 +1,287 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowUpFromLine, FileText, RefreshCw, Search } from 'lucide-react';
+import { api, plainError } from '../../lib/api';
+import { useToast } from '../../lib/toast';
+
+export interface KnowledgeUploadLimits {
+  extensions: string[];
+  max_file_bytes: number;
+  max_batch_files: number;
+}
+
+interface KnowledgeDocument {
+  id: string;
+  filename: string;
+  status: string;
+  chunk_count: number | null;
+  event_count: number | null;
+  updated_at: string | null;
+  progress: number | null;
+  error: string | null;
+  warning: string | null;
+  deletion_job: { error: string | null } | null;
+  replacement: {
+    filename: string;
+    stage: 'processing_new' | 'deleting_old';
+    error: string | null;
+  } | null;
+}
+
+interface Props {
+  endpoint: string;
+  sourceId: string;
+  sourceName: string;
+  limits: KnowledgeUploadLimits;
+  onCount: (id: string, count: number) => void;
+}
+
+const statusNames: Record<string, string> = {
+  pending: '排队中', processing: '处理中', loading: '解析及入库中', extracting: '抽取中',
+  pausing: '暂停中', paused: '已暂停', ready: '已就绪', failed: '处理失败',
+  deleting: '删除中', delete_failed: '删除失败',
+};
+const progressing = new Set(['pending', 'processing', 'loading', 'extracting', 'pausing', 'deleting']);
+const actionClass = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-700 disabled:opacity-50';
+const formatTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short',
+});
+
+function documentTime(value: string | null) {
+  const date = value ? new Date(value) : null;
+  return date && Number.isFinite(date.getTime()) ? formatTime.format(date) : '—';
+}
+
+export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onCount }: Props) {
+  const toast = useToast();
+  const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [action, setAction] = useState('');
+  const [issues, setIssues] = useState<string[]>([]);
+  const [query, setQuery] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const replaceInput = useRef<HTMLInputElement>(null);
+  const replaceTarget = useRef<KnowledgeDocument | null>(null);
+  const inFlight = useRef<Promise<void> | null>(null);
+  const mounted = useRef(false);
+  const path = `${endpoint}/sources/${encodeURIComponent(sourceId)}/documents`;
+
+  const load = useCallback(async (afterMutation = false) => {
+    if (inFlight.current) {
+      await inFlight.current;
+      if (!afterMutation || !mounted.current) return;
+    }
+    inFlight.current = (async () => {
+      try {
+        const response = await api.get<{ documents: KnowledgeDocument[] }>(path);
+        if (!mounted.current) return;
+        setDocuments(response.documents);
+        onCount(sourceId, response.documents.length);
+        setLoadError('');
+      } catch (err) {
+        if (mounted.current) setLoadError(plainError((err as Error).message));
+      } finally {
+        inFlight.current = null;
+        if (mounted.current) setLoading(false);
+      }
+    })();
+    await inFlight.current;
+  }, [onCount, path, sourceId]);
+
+  useEffect(() => {
+    mounted.current = true;
+    void load();
+    return () => { mounted.current = false; };
+  }, [load]);
+
+  const pending = documents.some(doc => progressing.has(doc.status) || (doc.replacement && !doc.replacement.error));
+  useEffect(() => {
+    if (!pending || action) return;
+    const interval = window.setInterval(() => { void load(); }, 3000);
+    return () => window.clearInterval(interval);
+  }, [action, load, pending]);
+
+  const maxMiB = limits.max_file_bytes / (1024 * 1024);
+  const accept = limits.extensions.join(',');
+  const visible = documents.filter(doc => doc.filename.toLowerCase().includes(query.trim().toLowerCase()));
+
+  function validate(files: File[]) {
+    return files.flatMap(file => {
+      const suffix = file.name.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+      if (!limits.extensions.includes(suffix)) return [`${file.name} 的格式不受支持`];
+      if (!file.size) return [`${file.name} 是空文件`];
+      if (file.size > limits.max_file_bytes) return [`${file.name} 超过 ${maxMiB} MiB`];
+      return [];
+    });
+  }
+
+  async function upload(files: File[]) {
+    if (!files.length || action) return;
+    const validation = validate(files);
+    setIssues(validation);
+    if (validation.length) return;
+    setAction('正在上传…');
+    const errors: string[] = [];
+    let accepted = 0;
+    try {
+      for (let offset = 0; offset < files.length && mounted.current; offset += limits.max_batch_files) {
+        const batch = files.slice(offset, offset + limits.max_batch_files);
+        const body = new FormData();
+        batch.forEach(file => body.append('files', file));
+        try {
+          const response = await api.post<{ results: Array<{ filename: string; error?: string }> }>(path, body);
+          response.results.forEach(result => {
+            if (result.error) errors.push(`${result.filename} · ${result.error}`);
+            else accepted += 1;
+          });
+        } catch (err) {
+          errors.push(`${batch.map(file => file.name).join('、')} · ${plainError((err as Error).message)}`);
+        }
+      }
+      if (mounted.current) {
+        setIssues(errors);
+        if (accepted) toast.success(`已上传 ${accepted} 个文档，等待 SAG 处理`);
+        await load(true);
+      }
+    } finally {
+      if (mounted.current) setAction('');
+    }
+  }
+
+  async function replaceDocument(target: KnowledgeDocument, file: File) {
+    if (action) return;
+    const validation = validate([file]);
+    setIssues(validation);
+    if (validation.length) return;
+    if (!window.confirm(`使用「${file.name}」替换「${target.filename}」？新文档生成可查询分块后，将删除旧文档和索引。`)) return;
+    const body = new FormData();
+    body.append('file', file);
+    setAction('正在上传替换文件…');
+    try {
+      await api.post(`${path}/${encodeURIComponent(target.id)}/replace`, body);
+      toast.success('替换任务已提交，新文档就绪前会保留原文档');
+    } catch (err) {
+      setIssues([plainError((err as Error).message)]);
+    } finally {
+      await load(true);
+      setAction('');
+    }
+  }
+
+  async function deleteDocument(doc: KnowledgeDocument) {
+    if (!window.confirm(`确认删除「${doc.filename}」及其索引？删除会影响知识库查询结果。`)) return;
+    setIssues([]);
+    setAction('正在提交删除…');
+    try {
+      await api.delete(`${path}/${encodeURIComponent(doc.id)}`);
+      toast.success('文档删除任务已提交');
+    } catch (err) {
+      setIssues([plainError((err as Error).message)]);
+    } finally {
+      await load(true);
+      setAction('');
+    }
+  }
+
+  return (
+    <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="font-semibold text-slate-900">文档管理</h3>
+          <p className="mt-1 text-sm text-slate-600">{sourceName} · {documents.length} 个文档</p>
+        </div>
+        <button type="button" className={actionClass} disabled={loading || !!action} onClick={() => void load()}>
+          <RefreshCw className="h-4 w-4" />刷新文档
+        </button>
+      </div>
+
+      <input ref={uploadInput} type="file" multiple accept={accept} className="hidden" onChange={event => {
+        const files = Array.from(event.currentTarget.files ?? []);
+        event.currentTarget.value = '';
+        void upload(files);
+      }} />
+      <input ref={replaceInput} type="file" accept={accept} className="hidden" onChange={event => {
+        const file = event.currentTarget.files?.[0];
+        const target = replaceTarget.current;
+        event.currentTarget.value = '';
+        replaceTarget.current = null;
+        if (file && target) void replaceDocument(target, file);
+      }} />
+      <button type="button" disabled={!!action} onClick={() => uploadInput.current?.click()}
+        onDragOver={event => { event.preventDefault(); if (!action) setDragging(true); }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={event => { event.preventDefault(); setDragging(false); void upload(Array.from(event.dataTransfer.files)); }}
+        className={`flex w-full flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-5 text-slate-700 disabled:opacity-50 ${dragging ? 'border-blue-500 bg-blue-50' : 'border-slate-300 bg-slate-50 hover:border-blue-400'}`}>
+        <ArrowUpFromLine className="h-5 w-5 text-blue-700" />
+        <span className="text-sm font-semibold">拖放文件到这里，或点击上传</span>
+        <span className="text-xs text-slate-500">{limits.extensions.join('、')}，每个文件最多 {maxMiB} MiB</span>
+      </button>
+      {action && <p role="status" className="text-sm text-blue-700">{action}</p>}
+      {issues.length > 0 && <ul role="alert" className="list-disc space-y-1 rounded-lg bg-rose-50 py-2 pl-7 pr-3 text-sm text-rose-700">
+        {issues.map((message, index) => <li key={index}>{message}</li>)}
+      </ul>}
+      {loadError && <p role="alert" className="text-sm text-rose-700">{loadError}</p>}
+      <label className="flex max-w-sm items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-slate-500">
+        <Search className="h-4 w-4" />
+        <input type="search" aria-label="按文件名搜索" placeholder="按文件名搜索" value={query}
+          onChange={event => setQuery(event.target.value)} className="w-full bg-transparent text-sm text-slate-800 outline-none" />
+      </label>
+      {loading ? <p role="status" className="text-sm text-slate-500">正在读取文档…</p> : visible.length ? (
+        <div className="overflow-x-auto rounded-lg border border-slate-200">
+          <table className="w-full min-w-[700px] text-left text-sm">
+            <thead className="bg-slate-50 text-xs text-slate-500">
+              <tr>
+                <th scope="col" className="px-3 py-2">文件名</th>
+                <th scope="col" className="px-3 py-2">状态</th>
+                <th scope="col" className="px-3 py-2">分块 / 事件</th>
+                <th scope="col" className="px-3 py-2">更新时间</th>
+                <th scope="col" className="px-3 py-2 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {visible.map(doc => {
+                const replacing = doc.replacement?.error ? null : doc.replacement;
+                const disabled = !!action || !!replacing || doc.status === 'deleting';
+                const detail = doc.error || doc.deletion_job?.error;
+                return (
+                  <tr key={doc.id} className="align-top">
+                    <td className="max-w-80 space-y-1 px-3 py-3">
+                      <div className="flex items-start gap-2 font-medium text-slate-800">
+                        <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                        <span className="break-all">{doc.filename}</span>
+                      </div>
+                      {doc.warning && <p className="text-xs text-amber-800">{doc.warning}</p>}
+                      {detail && <p className="break-words text-xs text-rose-700">{detail}</p>}
+                      {doc.replacement?.error && <p className="text-xs text-rose-700">{doc.replacement.error}</p>}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-3">
+                      <span className={`rounded px-2 py-0.5 text-xs ${doc.status === 'ready' ? 'bg-emerald-50 text-emerald-800' :
+                        doc.status.endsWith('failed') ? 'bg-rose-50 text-rose-700' : 'bg-slate-100 text-slate-700'}`}>
+                        {statusNames[doc.status] || doc.status}
+                        {['loading', 'extracting', 'processing'].includes(doc.status) && doc.progress != null && ` · ${doc.progress}%`}
+                      </span>
+                      {replacing && <p className="mt-1 text-xs text-blue-700">
+                        {replacing.stage === 'deleting_old' ? '正在清理旧文档' : '等待新文档就绪'}
+                      </p>}
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-3 text-slate-600">{doc.chunk_count ?? '—'} / {doc.event_count ?? '—'}</td>
+                    <td className="whitespace-nowrap px-3 py-3 text-slate-600">{documentTime(doc.updated_at)}</td>
+                    <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                      <button type="button" className={actionClass} disabled={disabled || doc.status === 'delete_failed'}
+                        onClick={() => { replaceTarget.current = doc; replaceInput.current?.click(); }}>替换更新</button>
+                      <button type="button" className={`${actionClass} ml-2 text-rose-700`}
+                        disabled={disabled} onClick={() => void deleteDocument(doc)}>
+                        {doc.status === 'delete_failed' ? '重试删除' : '删除'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : !loadError && <p className="text-sm text-slate-500">{query.trim() ? '没有匹配的文档。' : '该信源还没有文档。'}</p>}
+    </section>
+  );
+}

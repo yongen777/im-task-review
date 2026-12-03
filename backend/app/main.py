@@ -236,6 +236,7 @@ def create_apps(
     )
 
     from .kb.bot import configure_knowledge_bot
+    from .kb.management import KnowledgeManagement
     from .kb.routes import create_knowledge_admin, create_knowledge_callback
     from .kb.settings import KnowledgeSettings
     from .kb.storage import KnowledgeBotStore
@@ -248,11 +249,13 @@ def create_apps(
         logger.warning("读取知识库机器人配置失败，回退环境变量")
         kb_config = cfg.kb
     kb_bot = configure_knowledge_bot(kb_settings, kb_config, kb_repository) if kb_config.enabled else None
+    kb_management = KnowledgeManagement(kb_settings, kb_repository, kb_bot, kb_config)
 
     public_app = FastAPI(
         title="IMTask Public Service", version="1.2.0", lifespan=kb_bot.lifespan if kb_bot else None,
     )
-    admin_app = FastAPI(title="IMTask Admin Service", version="1.2.0")
+    admin_app = FastAPI(title="IMTask Admin Service", version="1.2.0", lifespan=kb_management.lifespan)
+    admin_app.state.kb_management = kb_management
 
     # 2026-11-13 冲刺模块二：H5 入口纯净单行访问日志（logs/h5_access-YYYYMMDD.log 按天切割；
     # 毫秒时间戳 | IP | 方法 路径 | 状态码 | 耗时 | SLOW | 敏感参数脱敏）。
@@ -318,7 +321,7 @@ def create_apps(
     )
     if kb_bot is not None:
         public_app.include_router(create_knowledge_callback(kb_bot, callback_app_id=kb_config.callback_app_id))
-    admin_app.include_router(create_knowledge_admin(kb_settings, kb_repository, kb_bot, kb_config))
+    admin_app.include_router(create_knowledge_admin(kb_management))
     _register_admin_spa_pages(admin_app)
 
     return public_app, admin_app, store, chan

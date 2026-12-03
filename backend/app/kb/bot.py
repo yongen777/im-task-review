@@ -102,9 +102,14 @@ class KnowledgeBot:
                 self._source_ids = list(dict.fromkeys(
                     source["id"] for source in self.sag.sources()
                     if isinstance(source["id"], str) and 1 <= len(source["id"]) <= 128
+                    and source["status"] not in {"deleting", "delete_failed"}
                 ))
                 self._sources_expire_at = time.monotonic() + _SOURCE_CACHE_SECONDS
             return self._source_ids
+
+    def invalidate_sources(self) -> None:
+        with self._source_lock:
+            self._sources_expire_at = 0.0
 
     def _answer_and_send(self, event_hash: str, user_id: str, union_id: str, question: str) -> None:
         active_key = None
@@ -146,6 +151,8 @@ class KnowledgeBot:
         # 检索期间可能撤权或重绑，发送前重新检查本轮实际使用的信源。
         current = self.repository.member(user_id, union_id)
         if current is None or current.phone != member.phone or self.repository.allowed_sources(current, sources) != sources:
+            return _DENIED
+        if not set(sources).issubset(self._catalog()):
             return _DENIED
         return reply or _NO_MATCH
 

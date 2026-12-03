@@ -5,6 +5,7 @@ import hmac
 import json
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
@@ -21,6 +22,7 @@ from app.channels.zdxlz import SendResult, ZdxlzChannel, encrypt_event_payload
 from app.config import Config, KnowledgeBotConfig, format_dt
 from app.channels.plain_text import render_markdown
 from app.kb.bot import KnowledgeBot
+from app.kb.management import KnowledgeManagement
 from app.kb.sag import CitationDocument, SagClient
 from app.kb.storage import KnowledgeBotStore
 from app.main import create_apps
@@ -29,6 +31,27 @@ from app.state import StateStore
 CALLBACK = "/api/kb/zdxlz/callback"
 ADMIN = "/api/admin/channel-config/kb"
 LOGIN = "SAG 固定联调账号"
+
+
+def test_source_create_proxies_to_sag_and_audits(config, store, monkeypatch):
+    def create(_self, name, description):
+        assert (name, description) == ("制度", "员工手册")
+        return {**sources("created")[0], "name": name, "description": description}
+
+    monkeypatch.setattr(SagClient, "create_source", create, raising=False)
+    session = store.create_admin_session(store.upsert_admin_user("admin", "Test-Password-2026"))
+    _, admin, _, channel = create_apps(config, store)
+    try:
+        with TestClient(admin) as client:
+            client.cookies.set("sid", session["sid"])
+            response = client.post(ADMIN + "/sources", headers={"X-CSRF-Token": session["csrf"]},
+                                   json={"name": "制度", "description": "员工手册"})
+            assert response.status_code == 201, response.text
+            assert response.json()["source"]["id"] == "created"
+            audit = next(row for row in store.list_audit_logs() if row["action"] == "kb.source.create")
+            assert audit["target_id"] == "created"
+    finally:
+        channel.close()
 
 
 def test_disabled_bot_keeps_super_admin_settings_available(config, store):
@@ -1014,3 +1037,260 @@ def test_disabled_or_shared_credential_keeps_legacy_apps_and_never_initializes_k
                 assert client.get("/api/admin/me").json()["knowledge_bot_enabled"] is True
         finally:
             main_channel.close()
+
+
+@pytest.fixture
+def managed_sag(config, store):
+    @contextmanager
+    def open_admin(respond):
+        def transport(request):
+            if request.url.path == "/api/v1/auth/login":
+                assert request.method == "POST"
+                assert json.loads(request.content) == {"name": LOGIN}
+                return httpx.Response(200, json={"access_token": "local-test-token"})
+            assert request.headers["Authorization"] == "Bearer local-test-token"
+            return respond(request)
+
+        _, admin, _, main_channel = create_apps(config, store)
+        management = admin.state.kb_management
+        management.bot.sag.close()
+        session = store.create_admin_session(store.upsert_admin_user("admin", "Test-Password-2026"))
+        headers = {"X-CSRF-Token": session["csrf"]}
+        try:
+            with httpx.Client(transport=httpx.MockTransport(transport)) as http:
+                management.bot.sag = SagClient(config.kb.api_url, config.kb.sag_user, http=http)
+                client = TestClient(admin)
+                client.cookies.set("sid", session["sid"])
+                try:
+                    yield client, headers, management
+                finally:
+                    client.close()
+        finally:
+            main_channel.close()
+
+    return open_admin
+
+
+def test_sag_source_lifecycle_invalidates_cache_and_cleans_scope_after_job_succeeds(store, managed_sag):
+    catalog = {"existing": sources("existing")[0]}
+    jobs = {}
+    seen = []
+
+    def respond(request):
+        path = request.url.path.removeprefix("/api/v1")
+        seen.append((request.method, path))
+        if (request.method, path) == ("GET", "/sources"):
+            return httpx.Response(200, json=list(catalog.values()))
+        if (request.method, path) == ("POST", "/sources"):
+            assert json.loads(request.content) == {"name": "新资料", "description": "简介", "connector_kind": "file_upload"}
+            result = {**sources("new")[0], "name": "新资料", "description": "简介", "status": "active"}
+            catalog["new"] = result
+            return httpx.Response(201, json=result)
+        if (request.method, path) == ("PATCH", "/sources/new"):
+            body = json.loads(request.content)
+            assert body == {"name": "改名", "description": ""}
+            catalog["new"].update(body)
+            return httpx.Response(200, json=catalog["new"])
+        if (request.method, path) == ("DELETE", "/sources/new"):
+            jobs["delete-source"] = {"id": "delete-source", "status": "queued"}
+            catalog["new"]["status"] = "deleting"
+            return httpx.Response(202, json=jobs["delete-source"])
+        if path == "/jobs/delete-source":
+            return httpx.Response(200, json=jobs["delete-source"])
+        if (request.method, path) == ("DELETE", "/sources/existing"):
+            if seen.count(("DELETE", "/sources/existing")) == 1:
+                catalog["existing"]["status"] = "deleting"
+                raise httpx.ReadTimeout("SAG accepted the request before the response timed out", request=request)
+            del catalog["existing"]
+            return httpx.Response(202, json={"id": "delete-existing", "status": "succeeded"})
+        pytest.fail(f"unexpected SAG request: {request.method} {path}")
+
+    repo = KnowledgeBotStore(store)
+    with managed_sag(respond) as (client, headers, manager):
+        assert manager.bot._catalog() == ["existing"]
+        assert client.post(ADMIN + "/sources", headers=headers, json={
+            "name": "新资料", "description": "简介",
+        }).status_code == 201
+        assert manager.bot._catalog() == ["existing", "new"]
+        assert client.put(ADMIN + "/sources/new", headers=headers, json={
+            "name": "改名", "description": "",
+        }).json()["source"]["name"] == "改名"
+        repo.replace_scope("new", "allow_only", [], [], "admin")
+        store.conn.execute(
+            "CREATE TABLE IF NOT EXISTS kb_source_grant (role_id VARCHAR(64) NOT NULL, "
+            "source_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL, PRIMARY KEY (role_id, source_id)) "
+            "ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4"
+        )
+        store.conn.execute("INSERT INTO kb_source_grant(role_id, source_id) VALUES ('', 'new')")
+        assert client.delete(ADMIN + "/sources/new", headers=headers).json()["job"]["status"] == "queued"
+        assert manager.bot._catalog() == ["existing"]
+        assert repo.scopes()["new"]["mode"] == "allow_only"
+        manager.reconcile()
+        assert "new" in repo.scopes()
+        jobs["delete-source"]["status"] = "succeeded"
+        del catalog["new"]
+        restarted = KnowledgeManagement(manager.settings, manager.repository, manager.bot, manager.startup)
+        restarted.reconcile()
+        assert "new" not in KnowledgeBotStore(store).scopes()
+        assert ("GET", "/jobs/delete-source") in seen
+        repo.replace_scope("existing", "allow_only", [], [], "admin")
+        assert client.delete(ADMIN + "/sources/existing", headers=headers).status_code == 503
+        assert "existing" in repo.scopes()
+        restarted.reconcile()
+        assert "existing" not in repo.scopes()
+        assert seen.count(("DELETE", "/sources/existing")) == 2
+    actions = {row["action"]: row for row in store.list_audit_logs() if row["target_id"] == "new"}
+    assert {"kb.source.create", "kb.source.update", "kb.source.delete", "kb.source.delete.completed"} <= actions.keys()
+    assert all(row["username"] == "admin" for row in actions.values())
+    assert "简介" not in actions["kb.source.create"]["detail"]
+
+
+def test_sag_upload_listing_and_delete_validate_format_size_and_pdf_warnings(store, managed_sag, monkeypatch):
+    monkeypatch.setattr("app.kb.management.MAX_FILE_BYTES", 32)
+    uploads = []
+    documents = {
+        "scan": {"id": "scan", "source_id": "s1", "filename": "扫描件.PDF", "status": "ready", "chunk_count": 0,
+                 "event_count": 0, "updated_at": "2026-12-03T02:00:00Z"},
+        "failed": {"id": "failed", "source_id": "s1", "filename": "解析失败.pdf", "status": "failed",
+                   "error_stage": "parse", "error": "无法读取文件内容"},
+        "normal": {"id": "normal", "source_id": "s1", "filename": "可查询.pdf", "status": "ready", "chunk_count": 4},
+    }
+    upstream_path = "/api/v1/sources/s1/documents"
+
+    def respond(request):
+        if request.method == "GET" and request.url.path == upstream_path:
+            return httpx.Response(200, json=list(documents.values()))
+        if request.method == "POST" and request.url.path == upstream_path:
+            assert "multipart/form-data; boundary=" in request.headers["content-type"]
+            assert request.content.count(b'name="file"') == 1
+            filename = "one.MD" if b'filename="one.MD"' in request.content else "two.csv"
+            assert b"test document" in request.content
+            uploads.append(filename)
+            document = {"id": f"upload-{len(uploads)}", "source_id": "s1", "filename": filename, "status": "pending"}
+            documents[document["id"]] = document
+            return httpx.Response(201, json=document)
+        if request.method == "DELETE" and request.url.path == upstream_path + "/normal":
+            del documents["normal"]
+            return httpx.Response(202, json={"id": "doc-delete", "status": "queued"})
+        pytest.fail(f"unexpected SAG request: {request.method} {request.url.path}")
+
+    path = ADMIN + "/sources/s1/documents"
+    with managed_sag(respond) as (client, headers, _manager):
+        assert client.post(path, headers=headers, files=[
+            ("files", ("one.MD", b"test document")), ("files", ("unsafe.exe", b"no")),
+        ]).status_code == 400
+        assert client.post(path, headers=headers, files={"files": ("large.pdf", b"x" * 33)}).status_code == 413
+        assert client.post(path, headers=headers, files={"wrong": ("one.MD", b"test document")}).status_code == 400
+        truncated = (b'--batch\r\nContent-Disposition: form-data; name="files"; filename="one.MD"\r\n\r\ndata\r\n'
+                     b'--batch\r\nContent-Disposition: form-data; name="files"; filename="two.csv"\r\n\r\n')
+        assert client.post(path, content=truncated, headers={
+            **headers, "Content-Type": "multipart/form-data; boundary=batch",
+        }).status_code == 400
+        assert uploads == []
+        response = client.post(path, headers=headers, files=[
+            ("files", ("one.MD", b"test document")), ("files", ("two.csv", b"test document")),
+        ])
+        assert response.status_code == 201, response.text
+        assert [r["document"]["id"] for r in response.json()["results"]] == ["upload-1", "upload-2"]
+        assert uploads == ["one.MD", "two.csv"]
+        items = {doc["id"]: doc for doc in client.get(path).json()["documents"]}
+        assert "疑似纯图片扫描件" in items["scan"]["warning"]
+        assert items["scan"]["event_count"] == 0 and items["scan"]["updated_at"].startswith("2026-12-03")
+        assert "未提取到有效文字" in items["failed"]["warning"] and items["failed"]["error"] == "无法读取文件内容"
+        assert items["normal"]["warning"] is None
+        assert client.delete(path + "/normal", headers=headers).status_code == 202
+        assert "normal" not in {doc["id"] for doc in client.get(path).json()["documents"]}
+    actions = store.list_audit_logs()
+    uploads = [json.loads(row["detail"]) for row in actions if row["action"] == "kb.document.upload"]
+    assert {item["filename"] for item in uploads} == {"one.MD", "two.csv"}
+    assert all(item["source_id"] == "s1" for item in uploads)
+    deletion = next(json.loads(row["detail"]) for row in actions if row["action"] == "kb.document.delete")
+    assert deletion == {"source_id": "s1", "filename": "可查询.pdf", "document_id": "normal"}
+    assert not any("test document" in (row["detail"] or "") for row in actions)
+
+
+def test_replacement_never_deletes_old_until_new_document_has_queryable_chunks(store, managed_sag):
+    source_path = "/api/v1/sources/s1/documents"
+    documents = {"old": {"id": "old", "source_id": "s1", "filename": "旧制度.md", "status": "ready"}}
+    calls = []
+    job_status = "queued"
+
+    def respond(request):
+        if request.method == "GET" and request.url.path == source_path:
+            return httpx.Response(200, json=list(documents.values()))
+        if request.method == "GET" and request.url.path.startswith(source_path + "/"):
+            target = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=documents[target])
+        if request.method == "POST" and request.url.path == source_path:
+            calls.append("upload")
+            if b"reject.md" in request.content:
+                return httpx.Response(422, json={"error": {"message": "不接受该文件"}})
+            doc_id = f"new-{calls.count('upload')}"
+            doc = {"id": doc_id, "source_id": "s1", "filename": "新制度.pdf", "status": "pending", "chunk_count": 0}
+            documents[doc_id] = doc
+            return httpx.Response(201, json=doc)
+        if request.method == "DELETE" and request.url.path == source_path + "/old":
+            calls.append("delete-old")
+            assert documents["new-4"]["status"] == "ready" and documents["new-4"]["chunk_count"] == 2
+            documents["old"]["status"] = "deleting"
+            return httpx.Response(202, json={"id": "delete-old", "status": "queued"})
+        if request.url.path == "/api/v1/jobs/delete-old":
+            return httpx.Response(200, json={"id": "delete-old", "status": job_status})
+        pytest.fail(f"unexpected SAG request: {request.method} {request.url.path}")
+
+    path = ADMIN + "/sources/s1/documents"
+    with managed_sag(respond) as (client, headers, manager):
+        url = path + "/old/replace"
+        assert client.post(url, headers=headers, files={"file": ("reject.md", b"x")}).status_code == 422
+        assert calls == ["upload"] and documents["old"]["status"] == "ready"
+        assert client.post(url, headers=headers, files={"file": ("new.pdf", b"x")}).status_code == 202
+        assert client.post(url, headers=headers, files={"file": ("retry.pdf", b"x")}).status_code == 409
+        manager.reconcile()
+        assert "delete-old" not in calls
+        documents["new-2"]["status"] = "failed"
+        manager.reconcile()
+        assert "delete-old" not in calls and documents["old"]["status"] == "ready"
+        assert client.post(url, headers=headers, files={"file": ("scan.pdf", b"x")}).status_code == 202
+        documents["new-3"]["status"] = "ready"
+        manager.reconcile()
+        old = next(doc for doc in client.get(path).json()["documents"] if doc["id"] == "old")
+        assert "疑似纯图片扫描件" in old["replacement"]["error"]
+        assert "delete-old" not in calls
+        assert client.post(url, headers=headers, files={"file": ("final.pdf", b"x")}).status_code == 202
+        documents["new-4"].update(status="ready", chunk_count=2)
+        restarted = KnowledgeManagement(manager.settings, manager.repository, manager.bot, manager.startup)
+        restarted.reconcile()
+        assert calls == ["upload", "upload", "upload", "upload", "delete-old"]
+        old = next(doc for doc in client.get(path).json()["documents"] if doc["id"] == "old")
+        assert old["replacement"]["stage"] == "deleting_old"
+        job_status = "succeeded"
+        del documents["old"]
+        restarted.reconcile()
+        assert restarted.store.operations(restarted.engine_key(restarted.config())) == []
+    completed = next(row for row in store.list_audit_logs() if row["action"] == "kb.document.replace.completed")
+    assert json.loads(completed["detail"])["filename"] == "final.pdf"
+
+
+def test_lifecycle_routes_require_super_admin_and_csrf(store, managed_sag):
+    sub = store.create_admin_session(store.upsert_admin_user("document-sub", "Test-Password-2026"))
+
+    def unexpected(_request):
+        pytest.fail("Unauthorized requests must not reach SAG")
+
+    paths = [
+        ("POST", "/sources", {"name": "test"}),
+        ("PUT", "/sources/s1", {"name": "test"}),
+        ("DELETE", "/sources/s1", None),
+        ("GET", "/sources/s1/documents", None),
+        ("POST", "/sources/s1/documents", None),
+        ("POST", "/sources/s1/documents/d1/replace", None),
+        ("DELETE", "/sources/s1/documents/d1", None),
+    ]
+    with managed_sag(unexpected) as (client, _headers, _manager):
+        for method, tail, body in paths:
+            if method != "GET":
+                assert client.request(method, ADMIN + tail, json=body).status_code == 403
+        client.cookies.set("sid", sub["sid"])
+        headers = {"X-CSRF-Token": sub["csrf"]}
+        for method, tail, body in paths:
+            assert client.request(method, ADMIN + tail, headers=headers, json=body).status_code == 403
