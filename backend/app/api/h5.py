@@ -42,6 +42,16 @@ _BIND_RATE_LOCK = threading.Lock()
 _BIND_RATE: Dict[str, List[float]] = {}
 
 
+def _legacy_bind_disabled() -> Optional[JSONResponse]:
+    if os.getenv("IMT_ENABLE_LEGACY_H5_BIND", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    return JSONResponse(
+        status_code=404,
+        content={"ok": False, "code": "LEGACY_BIND_DISABLED", "message": "登记入口已关闭"},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _bind_rate_per_min() -> int:
     raw = os.environ.get("IMT_BIND_RATE_PER_MIN", "").strip()
     if not raw:
@@ -636,6 +646,8 @@ def create_h5_router(
 
     @router.get("/h5/bind", response_class=HTMLResponse)
     async def h5_bind_page():
+        if (disabled := _legacy_bind_disabled()) is not None:
+            return disabled
         return HTMLResponse(content=load_h5_html("bind.html"))
 
     @router.get("/h5/notice-media")
@@ -680,11 +692,15 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
     # 2026-11-03：H5 登记表单的部门下拉选项（后台管理员配置，公开只读）
     @router.get("/api/h5/departments")
     async def api_h5_departments():
+        if (disabled := _legacy_bind_disabled()) is not None:
+            return disabled
         return {"ok": True, "items": state.list_departments()}
 
     # 2026-11-03：登记页打开时查询是否已绑定（已绑定则页面直接锁定，防重复提交）
     @router.get("/api/h5/bind/status")
     async def api_h5_bind_status(uid: str = "", platform: str = ""):
+        if (disabled := _legacy_bind_disabled()) is not None:
+            return disabled
         ext = (uid or "").strip()
         plat = (platform or "").strip().lower() or state.platform
         if not ext:
@@ -749,6 +765,8 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
 
     @router.post("/api/h5/bind")
     async def api_h5_bind(request: Request):
+        if (disabled := _legacy_bind_disabled()) is not None:
+            return disabled
         # 2026-10-29 P2-2：绑定接口无令牌、只有手机号，按 IP 限流，挡批量撞号
         client_ip = request.client.host if getattr(request, "client", None) else "unknown"
         if _bind_rate_limited(client_ip):

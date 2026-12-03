@@ -1,9 +1,13 @@
 """独立知识库机器人的加密配置。"""
 from __future__ import annotations
 
+import ipaddress
+import socket
 from dataclasses import replace
 from threading import Lock
 from urllib.parse import urlsplit
+
+import httpx
 
 from ..channel_config import ChannelConfigStore, mask_value
 from ..channels.zdxlz import ZdxlzChannel
@@ -23,16 +27,59 @@ FIELDS = [
 _CONFIG_KEYS = {field["key"] for field in FIELDS} | {"callback_app_id", "api_base", "api_url"}
 
 
+_METADATA_HOSTS = {"metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal"}
+_METADATA_IPS = {ipaddress.ip_address(value) for value in ("100.100.100.200", "fd00:ec2::254")}
+
+
+def _blocked_address(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        try:
+            # 系统解析器也接受缩写、十六进制等 IPv4 写法。
+            ip = ipaddress.IPv4Address(socket.inet_aton(address))
+        except OSError:
+            return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_link_local or ip in _METADATA_IPS
+
+
 def valid_api_url(value: str) -> bool:
     try:
         url = urlsplit(value)
         _ = url.port
     except ValueError:
         return False
-    return bool(url.scheme in {"http", "https"} and url.hostname and not (
+    host = (url.hostname or "").rstrip(".").lower()
+    return bool(url.scheme in {"http", "https"} and host and not (
         url.username is not None or url.password is not None or url.query or url.fragment
         or any(character.isspace() for character in value)
+        or "\\" in value or "%" in url.netloc
+        or host in _METADATA_HOSTS or _blocked_address(host)
     ))
+
+
+class _ProbeTransport(httpx.HTTPTransport):
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        original = request.url
+        base = str(original.copy_with(path="/", query=None, fragment=None))
+        if not valid_api_url(base):
+            raise ValueError("探测目标地址不可用")
+        addresses = socket.getaddrinfo(
+            original.raw_host.decode("ascii"), original.port or (443 if original.scheme == "https" else 80),
+            type=socket.SOCK_STREAM,
+        )
+        if not addresses or any(_blocked_address(info[4][0]) for info in addresses):
+            raise ValueError("探测目标地址不可用")
+        # 直接连接已校验的解析结果，保留 HTTP Host 和 HTTPS 证书校验主机名。
+        if original.scheme == "https":
+            request.extensions["sni_hostname"] = original.raw_host.decode("ascii")
+        request.url = original.copy_with(host=addresses[0][4][0])
+        try:
+            return super().handle_request(request)
+        finally:
+            request.url = original
 
 
 def conflicts(kb: KnowledgeBotConfig, main: dict[str, str]) -> bool:
@@ -91,6 +138,12 @@ class KnowledgeSettings:
         for key in ("api_url", "api_base"):
             if key in updates:
                 updates[key] = updates[key].rstrip("/")
+        for address, credential, message in (
+            ("api_base", "app_secret", "修改量子密信 API 地址时须重新填写 AppSecret"),
+            ("api_url", "sag_user", "修改 SAG API 地址时须重新填写 SAG 固定登录名"),
+        ):
+            if address in updates and updates[address] != getattr(existing, address).rstrip("/") and not updates.get(credential):
+                raise ValueError(message)
         kb = replace(existing, **updates)
         if kb.app_id != existing.app_id and "callback_app_id" not in updates:
             kb = replace(kb, callback_app_id="")
@@ -125,9 +178,14 @@ class KnowledgeSettings:
 
     def probe(self, changes: dict[str, str]) -> dict:
         kb = self.candidate(self.read(), changes, None, probe=True)
-        sag = SagClient(kb.api_url, kb.sag_user)
-        channel = ZdxlzChannel(channel_config(self.config, kb))
-        try:
+        with (
+            httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
+                         follow_redirects=False, timeout=10.0) as channel_http,
+            httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
+                         follow_redirects=False, timeout=httpx.Timeout(30.0, connect=3.0)) as sag_http,
+        ):
+            sag = SagClient(kb.api_url, kb.sag_user, http=sag_http)
+            channel = ZdxlzChannel(channel_config(self.config, kb), http_client=channel_http)
             try:
                 token_ok = bool(channel.get_access_token())
             except Exception:
@@ -137,7 +195,4 @@ class KnowledgeSettings:
                 sag_ok = True
             except Exception:
                 sag_ok = False
-        finally:
-            channel.close()
-            sag.close()
         return {"zdxlz": token_ok, "sag": sag_ok}

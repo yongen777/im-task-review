@@ -277,9 +277,9 @@ def test_read_only_department_and_sync_endpoints_are_owner_and_platform_scoped(s
         "username": "branch", "display_name": "分部", "allowed_platforms": ["zdxlz"],
     })
     assert response.status_code == 200, response.text
-    sub = login("branch", StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
+    sub = login("branch", response.json()["initial_password"])
     change = sub.post("/api/admin/change-password", json={
-        "old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "Branch@2026",
+        "old_password": response.json()["initial_password"], "new_password": "Branch@2026",
     })
     assert change.status_code == 200, change.text
     sub = login("branch", "Branch@2026")

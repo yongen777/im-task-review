@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -326,7 +327,8 @@ def create_events_router(
         signature = (request.headers.get("X-CTQ-Signature") or request.headers.get("X-Signature") or "").strip()
         raw_bytes = await request.body()
         body_text = raw_bytes.decode("utf-8", errors="replace")
-        status_code, content = process_app_event(
+        status_code, content = await asyncio.to_thread(
+            process_app_event,
             state=state, channel=channel, public_base_url=public_base_url,
             timestamp=timestamp, nonce=nonce, signature=signature, body_text=body_text,
             notifier=notifier,

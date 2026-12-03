@@ -50,13 +50,13 @@ export function getCsrfToken(): string {
   }
 }
 
-function clearCsrf() {
-  csrfToken = '';
-  try {
-    localStorage.removeItem('imt_csrf');
-  } catch {
-    /* ignore */
-  }
+let onUnauthorized: (() => void) | undefined;
+
+export function registerOnUnauthorized(callback: () => void): () => void {
+  onUnauthorized = callback;
+  return () => {
+    if (onUnauthorized === callback) onUnauthorized = undefined;
+  };
 }
 
 /* 每条模板的数据看板指标缓存：前端编辑提交不带 data_keys，适配层自动补回， */
@@ -92,7 +92,8 @@ async function rawFetch<T = any>(method: string, url: string, body?: any): Promi
     if (method === 'POST' && url === '/api/admin/login' && data?.code === 'BAD_CREDENTIALS') {
       throw new ApiRequestError('INVALID_CREDENTIALS');
     }
-    clearCsrf();
+    setCsrfToken('');
+    onUnauthorized?.();
     throw new Error('UNAUTHORIZED');
   }
   if (!res.ok || (data && data.ok === false)) {

@@ -14,7 +14,8 @@ import {
   ClipboardCheck,
   Check,
 } from 'lucide-react';
-import { api, DEFAULT_SUB_ADMIN_PASSWORD, plainError } from '../../lib/api';
+import { api, plainError } from '../../lib/api';
+import { copyText } from '../../lib/clipboard';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
 import { AdminAccountItem, OfficePlatform } from '../../lib/types';
@@ -57,6 +58,7 @@ export const AdminAccountsView: React.FC = () => {
   // 重置初始密码确认弹窗
   const [resetTarget, setResetTarget] = useState<AdminAccountItem | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [issuedPassword, setIssuedPassword] = useState<{ username: string; password: string } | null>(null);
 
   // 删除确认弹窗（2026-11-05 改级联语义：可选「先转移再删」；输入用户名确认；自动备份）
   const [deleteTarget, setDeleteTarget] = useState<AdminAccountItem | null>(null);
@@ -116,21 +118,21 @@ export const AdminAccountsView: React.FC = () => {
     }
     setCreating(true);
     try {
-      await api.post('/api/admin/accounts', {
+      const result = await api.post<{ initial_password: string }>('/api/admin/accounts', {
         username: u,
         display_name: d,
         phone,
-        password: DEFAULT_SUB_ADMIN_PASSWORD,
         allowed_platforms: newPlatforms,
       });
       setCreateOpen(false);
+      setIssuedPassword({ username: u, password: result.initial_password });
       setNewUsername('');
       setNewDisplayName('');
       setNewPhone('');
       setNewPlatforms(['zdxlz']);
       await loadAccounts();
       toast.success(
-        `已成功开设分级管理员「${d}」(${u})，初始密码为 ${DEFAULT_SUB_ADMIN_PASSWORD}（首次登录将强制要求重设密码）。`,
+        `已开设分级管理员「${d}」(${u})，首次登录需修改密码。`,
         '分级管理员已创建',
       );
     } catch (err) {
@@ -198,14 +200,13 @@ export const AdminAccountsView: React.FC = () => {
     if (!resetTarget) return;
     setResetting(true);
     try {
-      await api.post(`/api/admin/accounts/${resetTarget.id}/reset-password`, {
-        new_password: DEFAULT_SUB_ADMIN_PASSWORD,
-      });
+      const result = await api.post<{ initial_password: string }>(`/api/admin/accounts/${resetTarget.id}/reset-password`);
+      setIssuedPassword({ username: resetTarget.username, password: result.initial_password });
       const target = resetTarget;
       setResetTarget(null);
       await loadAccounts();
       toast.success(
-        `已将「${target.display_name}」(${target.username}) 的密码重置为初始密码 ${DEFAULT_SUB_ADMIN_PASSWORD}，该账号下次登录将强制要求修改密码。`,
+        `已重置「${target.display_name}」(${target.username}) 的密码，下次登录需修改密码。`,
         '已重置为初始密码',
       );
     } catch (err) {
@@ -266,9 +267,7 @@ export const AdminAccountsView: React.FC = () => {
           </div>
           <p className="text-xs text-slate-500 mt-1">
             超级管理员 <code className="font-mono font-semibold text-slate-700">admin</code>{' '}
-            可查看全平台全部数据；新建分级管理员拥有独立干净的工作台，默认初始密码为{' '}
-            <code className="font-mono font-semibold text-blue-700">{DEFAULT_SUB_ADMIN_PASSWORD}</code>{' '}
-            （首次登录强制重设密码），导入或搜索已激活成员时自动跨管理员复用激活状态。
+            可查看全平台全部数据。分级管理员使用独立工作台，首次登录须修改初始密码。
           </p>
         </div>
 
@@ -340,7 +339,7 @@ export const AdminAccountsView: React.FC = () => {
                           <span aria-hidden="true">·</span>
                           <span>
                             {acc.must_change_password
-                              ? `待首次登录修改初始密码 (${DEFAULT_SUB_ADMIN_PASSWORD})`
+                              ? '待首次登录修改初始密码'
                               : '已设置正式密码'}
                           </span>
                         </div>
@@ -462,7 +461,7 @@ export const AdminAccountsView: React.FC = () => {
                         type="button"
                         onClick={() => setResetTarget(acc)}
                         className="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
-                        title={`重置为默认初始密码 ${DEFAULT_SUB_ADMIN_PASSWORD} 并要求下次登录重设`}
+                        title="生成新的初始密码并要求下次登录改密"
                       >
                         <Key className="w-3.5 h-3.5 text-slate-500" />
                         <span>重置初始密码</span>
@@ -603,19 +602,7 @@ export const AdminAccountsView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-200/80 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-amber-900">默认初始登录密码</span>
-                  <code className="font-mono font-bold text-amber-900 bg-white px-2 py-0.5 rounded border border-amber-200">
-                    {DEFAULT_SUB_ADMIN_PASSWORD}
-                  </code>
-                </div>
-                <p className="text-[11px] text-amber-800 leading-relaxed">
-                  系统已自动将该分级管理员的初始密码设为{' '}
-                  <strong className="font-mono">{DEFAULT_SUB_ADMIN_PASSWORD}</strong>
-                  ，首次登录时将强制弹出重设密码窗口，完成改密后方可进入后台。
-                </p>
-              </div>
+              <p className="text-slate-600">创建后会生成随机初始密码，首次登录时须修改。</p>
 
               <div className="pt-2 flex justify-end gap-2">
                 <button
@@ -731,7 +718,31 @@ export const AdminAccountsView: React.FC = () => {
         </div>
       )}
 
-      {/* 重置为初始密码 Hds22999! 确认弹窗 */}
+      {/* 重置初始密码确认弹窗 */}
+      {issuedPassword && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <section role="dialog" aria-modal="true" aria-labelledby="issued-password-title"
+            className="w-full max-w-md space-y-4 rounded-2xl bg-white p-6 shadow-xl">
+            <h3 id="issued-password-title" className="font-bold text-slate-900">初始密码 · {issuedPassword.username}</h3>
+            <p className="text-sm text-slate-600">初始密码仅显示一次，请妥善保存。</p>
+            <code className="block select-all break-all rounded-lg bg-slate-100 p-3">{issuedPassword.password}</code>
+            <div className="flex justify-end gap-2 text-sm">
+              <button type="button" className="rounded-lg px-4 py-2 text-blue-700 hover:bg-blue-50"
+                onClick={async () => {
+                  if (await copyText(issuedPassword.password)) toast.success('已复制初始密码');
+                  else toast.warning('自动复制失败，请选中密码手动复制');
+                }}>
+                一键复制
+              </button>
+              <button type="button" className="rounded-lg bg-blue-600 px-4 py-2 text-white"
+                onClick={() => setIssuedPassword(null)}>
+                完成
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {resetTarget && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -752,11 +763,7 @@ export const AdminAccountsView: React.FC = () => {
 
             <div className="text-xs text-slate-600 space-y-2 leading-relaxed">
               <p>
-                重置后，该分级管理员的登录密码将恢复为默认初始密码{' '}
-                <code className="font-mono font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
-                  {DEFAULT_SUB_ADMIN_PASSWORD}
-                </code>
-                ，且下次登录时将<strong>强制弹出重设密码窗口</strong>。
+                重置后会生成新的随机初始密码并撤销该账号的在线会话。下次登录须修改密码。
               </p>
             </div>
 
@@ -774,7 +781,7 @@ export const AdminAccountsView: React.FC = () => {
                 disabled={resetting}
                 className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold cursor-pointer disabled:opacity-60"
               >
-                {resetting ? '正在重置…' : `确认重置为 ${DEFAULT_SUB_ADMIN_PASSWORD}`}
+                {resetting ? '正在重置…' : '确认重置'}
               </button>
             </div>
           </div>

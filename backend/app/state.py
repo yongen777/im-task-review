@@ -284,6 +284,8 @@ def hash_password(password: str, salt: Optional[str] = None) -> str:
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
+    if len(password) > 128:
+        return False
     try:
         algo, iter_str, salt_val, hex_digest = stored_hash.split("$", 3)
         if algo != "pbkdf2_sha256":
@@ -294,11 +296,40 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def validate_new_password(password: str) -> Optional[str]:
-    if not isinstance(password, str) or len(password) < 8:
-        return "新密码长度不能少于 8 位"
+NOTICE_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def resolve_notice_image(data_dir: Path, relative_path: str) -> Optional[Path]:
+    path = Path(relative_path)
+    if not path.parts or path.parts[0] != "notice_attach" or ".." in path.parts:
+        return None
+    try:
+        root = (data_dir / "notice_attach").resolve()
+        target = (data_dir / path).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if (target.is_relative_to(root) and path.suffix.lower() in NOTICE_IMAGE_SUFFIXES
+            and target.suffix.lower() in NOTICE_IMAGE_SUFFIXES):
+        return target
+    return None
+
+
+def generate_initial_password(length: int = 12) -> str:
+    groups = ("ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "!@#$%*-_")
+    alphabet = "".join(groups)
+    chars = [secrets.choice(group) for group in groups]
+    chars.extend(secrets.choice(alphabet) for _ in range(max(12, length) - len(groups)))
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def validate_new_password(password: str, *, current_pwd_hash: str = "") -> Optional[str]:
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        return "新密码长度必须为 8–128 位"
     if not (any(ch.isalpha() for ch in password) and any(ch.isdigit() for ch in password)):
         return "新密码必须同时包含字母与数字"
+    if current_pwd_hash and verify_password(password, current_pwd_hash):
+        return "新密码不能与当前密码相同"
     return None
 
 
@@ -614,12 +645,23 @@ class StateStore:
         user = self.get_admin_by_username(username)
         return user if (user and verify_password(password, user["pwd_hash"])) else None
 
-    def change_admin_password(self, user_id: int, new_password: str) -> None:
-        pwd_err = validate_new_password(new_password)
-        if pwd_err:
-            raise ValueError(pwd_err)
+    def change_admin_password(
+        self, user_id: int, new_password: str, *, expected_pwd_hash: str = "",
+    ) -> None:
+        new_password = self.normalize_admin_password(new_password)
         with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT pwd_hash FROM admin_user WHERE id = ? FOR UPDATE", (user_id,)
+            ).fetchone()
+            if row is None:
+                raise ValueError("管理员账号不存在")
+            if expected_pwd_hash and not hmac.compare_digest(expected_pwd_hash, row["pwd_hash"]):
+                raise ValueError("当前密码已变更，请重新登录")
+            pwd_err = validate_new_password(new_password, current_pwd_hash=row["pwd_hash"])
+            if pwd_err:
+                raise ValueError(pwd_err)
             self.conn.execute("UPDATE admin_user SET pwd_hash = ?, must_change = 0 WHERE id = ?", (hash_password(new_password), user_id))
+            self.conn.commit()
 
     def create_admin_session(self, user_id: int, ttl_hours: int = SESSION_TTL_HOURS, parent_sid: Optional[str] = None) -> Dict[str, str]:
         """签发管理会话。parent_sid：代登录（assume）时记录原超管会话，供 unassume 一键切回。
@@ -656,11 +698,22 @@ class StateStore:
             if row["expires_at"] < now_s:
                 self.conn.execute("DELETE FROM admin_session WHERE sid = ?", (sid,))
                 return None
-            self.conn.execute("UPDATE admin_session SET last_seen = ? WHERE sid = ?", (now_s, sid))
+            last_seen = row["last_seen"]
+            try:
+                seen_at = parse_dt(last_seen) if last_seen else None
+            except ValueError:
+                seen_at = None
+            if seen_at is None or parse_dt(now_s) - seen_at >= timedelta(seconds=60):
+                updated = self.conn.execute(
+                    "UPDATE admin_session SET last_seen = ? WHERE sid = ? AND last_seen <=> ?",
+                    (now_s, sid, last_seen),
+                )
+                if updated.rowcount:
+                    last_seen = now_s
             return {
                 "sid": row["sid"], "user_id": int(row["user_id"]), "csrf": row["csrf"],
                 "parent_sid": row["parent_sid"],
-                "created_at": row["created_at"], "last_seen": now_s, "expires_at": row["expires_at"],
+                "created_at": row["created_at"], "last_seen": last_seen, "expires_at": row["expires_at"],
                 "username": row["username"], "must_change": bool(row["must_change"]),
             }
 
@@ -873,14 +926,13 @@ class StateStore:
     #   · admin = 超级管理员：全局只读 + 管理员账号管理（不建角色/模板/成员、不改业务数据）；
     #   · 分级管理员：只读写自己名下（owner_id）的角色/成员/模板/实例，账号级限制可用办公软件平台；
     #   · 成员的「平台会话激活」（delivery_target）全平台全局共享 —— 谁先激活过就都算已激活，无需二次激活。
-    DEFAULT_SUB_ADMIN_PASSWORD = "Hds22999!"
     SUPER_ADMIN = "super_admin"
     SUB_ADMIN = "sub_admin"
     ALL_PLATFORMS = ("zdxlz", "wecom")
 
     @staticmethod
     def normalize_admin_password(raw: str) -> str:
-        """兼容中文全角感叹号：Hds22999！ → Hds22999!（用户初始密码常从中文输入法敲出）。"""
+        """将中文全角感叹号归一为半角。"""
         return (raw or "").replace("！", "!")
 
     @staticmethod
@@ -969,7 +1021,7 @@ class StateStore:
         *,
         require_directory: bool = False,
     ) -> Dict[str, Any]:
-        """新建分级管理员：初始密码固定 Hds22999!（可覆盖），强制首登改密。"""
+        """新建分级管理员，未指定口令时生成随机初始口令，强制首登改密。"""
         clean_user = (username or "").strip()
         clean_disp = (display_name or "").strip()
         clean_phone = self._normalize_admin_phone(phone)
@@ -989,7 +1041,7 @@ class StateStore:
         plats = [p for p in plats if p in self.ALL_PLATFORMS]
         if not plats:
             raise BizError(400, "VALIDATION_FAILED", "至少要授权一个办公软件平台")
-        pwd = self.normalize_admin_password(password or self.DEFAULT_SUB_ADMIN_PASSWORD)
+        pwd = generate_initial_password() if password is None else self.normalize_admin_password(password)
         pwd_err = validate_new_password(pwd)
         if pwd_err:
             raise BizError(400, "VALIDATION_FAILED", pwd_err)
@@ -1017,7 +1069,8 @@ class StateStore:
                  "role_level": str(role_level or self.SUB_ADMIN)}, now_s,
             )
         return {"id": admin_id, "username": clean_user, "display_name": clean_disp, "phone": clean_phone,
-                "role_level": str(role_level or self.SUB_ADMIN), "allowed_platforms": plats, "enabled": 1}
+                "role_level": str(role_level or self.SUB_ADMIN), "allowed_platforms": plats, "enabled": 1,
+                "initial_password": pwd}
 
     def list_admin_accounts(self, platform: Optional[str] = None) -> List[Dict[str, Any]]:
         """管理员账号列表 + 各自的数据统计。
@@ -1417,10 +1470,15 @@ class StateStore:
             row2 = self.conn.execute("SELECT * FROM admin_user WHERE id = ?", (int(admin_id),)).fetchone()
         return self.parse_admin_account(row2)
 
-    def reset_admin_password(self, admin_id: int, actor: str = "system") -> Dict[str, Any]:
-        """重置为初始密码 Hds22999! 并强制改密；同时踢掉该账号的在线会话。"""
+    def reset_admin_password(
+        self, admin_id: int, actor: str = "system", *, new_password: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """重置初始口令并强制改密，同时撤销该账号的在线会话。"""
         now_s = self.now_str()
-        pwd = self.DEFAULT_SUB_ADMIN_PASSWORD
+        pwd = generate_initial_password() if new_password is None else self.normalize_admin_password(new_password)
+        pwd_err = validate_new_password(pwd)
+        if pwd_err:
+            raise BizError(400, "VALIDATION_FAILED", pwd_err)
         with self.lock, self.conn:
             row = self.conn.execute("SELECT * FROM admin_user WHERE id = ?", (int(admin_id),)).fetchone()
             if not row:
@@ -1434,7 +1492,8 @@ class StateStore:
                 actor, "admin.account.reset_password", "admin_user", str(int(admin_id)),
                 {"username": row["username"], "must_change": True}, now_s,
             )
-        return {"ok": True, "username": str(row["username"]), "must_change_password": True}
+        return {"ok": True, "username": str(row["username"]), "must_change_password": True,
+                "initial_password": pwd}
 
     def backup_database(self, tag: str = "manual") -> str:
         """库级备份：纯 MySQL（2026-11-16 方案B 后已无单文件可拷）。
@@ -1505,6 +1564,69 @@ class StateStore:
             return False
         return False
 
+    @staticmethod
+    def _template_notice_image_paths(row) -> List[str]:
+        paths = [str(row["attach_image_path"])] if row["attach_image_path"] else []
+        try:
+            spec = json.loads(row["spec_json"] or "{}")
+        except ValueError:
+            spec = None
+        items = spec.get("notice_items") if isinstance(spec, dict) else None
+        if isinstance(items, list):
+            paths.extend(item["image_path"].strip() for item in items
+                         if isinstance(item, dict) and item.get("format") in ("image", "file")
+                         and isinstance(item.get("image_path"), str) and item["image_path"].strip())
+        return paths
+
+    def can_access_notice_image(self, target: Path, owner_id: int) -> bool:
+        rel = target.relative_to((self.data_dir / "notice_attach").resolve()).as_posix()
+        with self.lock:
+            if self.conn.execute(
+                "SELECT 1 FROM admin_audit WHERE target_type = 'task_template' AND target_id = ? "
+                "AND action = 'template.asset_upload' AND JSON_VALID(detail) "
+                "AND JSON_UNQUOTE(JSON_EXTRACT(detail, '$.owner_id')) = ? LIMIT 1",
+                (rel, str(owner_id)),
+            ).fetchone():
+                return True
+            rows = self.conn.execute(
+                "SELECT attach_image_path, spec_json FROM task_template WHERE owner_id = ? "
+                "AND (attach_image_path IS NOT NULL OR spec_json IS NOT NULL)",
+                (owner_id,),
+            ).fetchall()
+            return any(resolve_notice_image(self.data_dir, rel_path) == target
+                       for row in rows for rel_path in self._template_notice_image_paths(row))
+
+    def _check_notice_image_owner_unlocked(self, template, owner_id: int) -> None:
+        for rel in self._template_notice_image_paths(template):
+            target = resolve_notice_image(self.data_dir, rel)
+            if target is None or not target.is_file() or not self.can_access_notice_image(target, owner_id):
+                raise BizError(404, "NOT_FOUND", "模板图片素材不存在")
+
+    def _purge_notice_images_unlocked(self, templates) -> int:
+        targets = {resolve_notice_image(self.data_dir, str(row["attach_image_path"] or ""))
+                   for row in templates}
+        targets.discard(None)
+        if not targets:
+            return 0
+        removed_ids = {row["template_id"] for row in templates}
+        rows = self.conn.execute(
+            "SELECT template_id, attach_image_path, spec_json FROM task_template "
+            "WHERE attach_image_path IS NOT NULL OR spec_json IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            if row["template_id"] not in removed_ids:
+                for rel in self._template_notice_image_paths(row):
+                    targets.discard(resolve_notice_image(self.data_dir, rel))
+        removed = 0
+        for target in targets:
+            try:
+                if target.is_file():
+                    target.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
     def delete_admin_account(self, admin_id: int, actor: str = "system", uploads_dir: Optional[Path] = None) -> Dict[str, Any]:
         """级联删除分级管理员（2026-11-05 用户拍板：账号与名下数据全部物理删除，不可逆）。
 
@@ -1520,7 +1642,7 @@ class StateStore:
         removed_bindings: List[str] = []
         removed_files = 0
         with self.lock, self.conn:
-            row = self.conn.execute("SELECT * FROM admin_user WHERE id = ?", (aid,)).fetchone()
+            row = self.conn.execute("SELECT * FROM admin_user WHERE id = ? FOR UPDATE", (aid,)).fetchone()
             if not row:
                 raise BizError(404, "NOT_FOUND", "管理员账号不存在")
             if str(row["username"]) == "admin":
@@ -1535,12 +1657,13 @@ class StateStore:
             if uploads_dir is not None:
                 rels = [str(r[0]) for r in self.conn.execute(
                     f"SELECT rel_path FROM upload_ref WHERE template_id IN ({tpl_sql})", (aid,)).fetchall()]
-                rels += [str(r[0]) for r in self.conn.execute(
-                    "SELECT attach_image_path FROM task_template WHERE owner_id = ? "
-                    "AND COALESCE(attach_image_path, '') != ''", (aid,)).fetchall()]
                 for rel in rels:
                     if self._purge_upload_file(uploads_dir, rel):
                         removed_files += 1
+            templates = self.conn.execute(
+                "SELECT template_id, attach_image_path FROM task_template WHERE owner_id = ?", (aid,)
+            ).fetchall()
+            removed_files += self._purge_notice_images_unlocked(templates)
 
             # 子表（挂在名下模板/实例上的记录）
             detail["submission"] = int(self.conn.execute(
@@ -1730,7 +1853,7 @@ class StateStore:
         """建立/更新平台绑定。
 
         activated_at：**首次激活时刻**（'YYYY-MM-DD HH:MM:SS'）。
-          · 不传 → 用当前时间；已存在绑定时**保留原值**（首次激活时刻不可被后续事件刷掉）
+          · 不传 → 用当前时间；已存在非空激活时刻时**保留原值**
           · 传入 → 显式指定（补录历史激活记录 / 迁移历史数据时用）
         2026-11-09 新口径「当天激活的只创建激活时刻之后的任务」依赖这个字段。
 
@@ -1747,23 +1870,20 @@ class StateStore:
         now_s = self.now_str()
         explicit_act = str(activated_at).strip() if activated_at else ""
         with self.lock, self.conn:
-            existing = self.conn.execute("SELECT activated_at FROM delivery_target WHERE platform = ? AND phone = ?", (platform, clean_phone)).fetchone()
-            if existing:
-                activated_at = existing["activated_at"]
-                self.conn.execute(
-                    "UPDATE delivery_target SET external_id = ?, external_type = ?, usable = 1, last_event_at = ? "
-                    "WHERE platform = ? AND phone = ?",
-                    (clean_ext, type_key, now_s, platform, clean_phone),
-                )
-            else:
-                activated_at = explicit_act or now_s
-                self.conn.execute(
-                    "INSERT INTO delivery_target(platform, phone, external_id, external_type, usable, activated_at, last_event_at) "
-                    "VALUES (?, ?, ?, ?, 1, ?, ?)",
-                    (platform, clean_phone, clean_ext, type_key, activated_at, now_s),
-                )
+            self.conn.execute(
+                "INSERT INTO delivery_target(platform, phone, external_id, external_type, usable, activated_at, last_event_at) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?) ON DUPLICATE KEY UPDATE "
+                "external_id = VALUES(external_id), external_type = VALUES(external_type), usable = 1, "
+                "activated_at = COALESCE(NULLIF(activated_at, ''), VALUES(activated_at)), "
+                "last_event_at = VALUES(last_event_at)",
+                (platform, clean_phone, clean_ext, type_key, explicit_act or now_s, now_s),
+            )
+            row = self.conn.execute(
+                "SELECT activated_at FROM delivery_target WHERE platform = ? AND phone = ? FOR UPDATE",
+                (platform, clean_phone),
+            ).fetchone()
             return {"platform": platform, "phone": clean_phone, "external_id": clean_ext,
-                    "external_type": type_key, "usable": 1, "activated_at": activated_at, "last_event_at": now_s}
+                    "external_type": type_key, "usable": 1, "activated_at": row["activated_at"], "last_event_at": now_s}
 
     def bind_member_with_guardrails(self, phone: str, external_id: str, path: str, platform: Optional[str] = None,
                                     external_type: str = "user") -> Dict[str, Any]:
@@ -2052,16 +2172,30 @@ class StateStore:
             _role_row = self.conn.execute("SELECT owner_id FROM role WHERE role_id = ?", (clean_role_id,)).fetchone()
             return {"total": total, "items": items, "role_owner_id": int(_role_row["owner_id"] or 1) if _role_row is not None else None}
 
-    def list_roles_of_phone(self, phone: str) -> List[Dict[str, Any]]:
+    def list_roles_of_phone(
+        self, phone: str, *, owner_id: Optional[int] = None,
+        allowed_platforms: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """2026-10-29：某手机号当前所在的所有角色（一人多角色场景，前端用来置灰「已加入」的角色）。"""
         clean_phone = (phone or "").strip()
         if not clean_phone:
             return []
+        conditions = ["m.phone = ?"]
+        params = [clean_phone]
+        if owner_id is not None:
+            conditions.append("r.owner_id = ?")
+            params.append(owner_id)
+        if allowed_platforms is not None:
+            if not allowed_platforms:
+                return []
+            placeholders = ", ".join("?" for _ in allowed_platforms)
+            conditions.append(f"r.platform IN ({placeholders})")
+            params.extend(allowed_platforms)
         with self.lock:
             rows = self.conn.execute(
                 "SELECT m.role_id, r.name AS role_name, m.enabled FROM member m "
-                "JOIN role r ON r.role_id = m.role_id WHERE m.phone = ? ORDER BY r.name",
-                (clean_phone,),
+                "JOIN role r ON r.role_id = m.role_id WHERE " + " AND ".join(conditions) + " ORDER BY r.name",
+                params,
             ).fetchall()
         return [
             {"role_id": r["role_id"], "role_name": r["role_name"], "enabled": bool(r["enabled"])}
@@ -3530,18 +3664,8 @@ class StateStore:
         # 前端已做必填校验；后端不强校非空，兼容老模板启停等不带名称的更新路径。
         attach_image_name = str(merged.get("attach_image_name") or "").strip() or None
         if attach_image_path:
-            # 2026-10-29 P2-1：附图路径必须落在 data 目录内，挡住 ../ 与绝对路径越界读取
-            if ".." in attach_image_path.replace("\\", "/"):
-                raise BizError(400, "VALIDATION_FAILED", "attach_image_path 不允许包含 ..")
-            _p = Path(attach_image_path)
-            if _p.is_absolute():
-                raise BizError(400, "VALIDATION_FAILED", "attach_image_path 必须是相对 data 目录的路径")
-            _data_root = self.data_dir.resolve()
-            _resolved = (_data_root / attach_image_path).resolve()
-            # 2026-10-29 补丁3：用 is_relative_to 替代字符串前缀比较，
-            # 否则 /app/data_other 会命中 /app/data 前缀，越界判断失效。
-            if not _resolved.is_relative_to(_data_root):
-                raise BizError(400, "VALIDATION_FAILED", "attach_image_path 不允许指向数据目录以外的路径")
+            if resolve_notice_image(self.data_dir, attach_image_path) is None:
+                raise BizError(400, "VALIDATION_FAILED", "attach_image_path 必须指向 notice_attach 内的图片")
             attach_image = True  # 有图就等价于开启附图，避免前端只传了路径没传开关
         if attach_image and not data_keys_norm and not attach_image_path:
             raise BizError(
@@ -3662,11 +3786,13 @@ class StateStore:
             raise BizError(409, "TEMPLATE_NAME_CONFLICT", "该任务名称已存在，请换一个名称")
 
     def create_template(self, payload: Dict[str, Any], actor: str = "system", owner_id: int = 1, *,
-                        template_id: Optional[str] = None) -> Dict[str, Any]:
+                        template_id: Optional[str] = None, check_image_owner: bool = False) -> Dict[str, Any]:
         now_s = self.now_str()
         with self.lock, self.conn:
             self._lock_template_owner_unlocked(owner_id)
             norm = self._validate_and_normalize_template_unlocked(payload, existing=None, owner_id=owner_id)
+            if check_image_owner:
+                self._check_notice_image_owner_unlocked(norm, owner_id)
             if template_id is None:
                 template_id = self._generate_unique_id_unlocked("task_template", "template_id", "t_")
             elif self.conn.execute(
@@ -3766,7 +3892,7 @@ class StateStore:
             return {"total": total, "enabled_total": enabled_total, "items": items}
 
     def update_template(self, template_id: str, payload: Dict[str, Any], actor: str = "system", *,
-                        owner_id: Optional[int] = None) -> Dict[str, Any]:
+                        owner_id: Optional[int] = None, check_image_owner: bool = False) -> Dict[str, Any]:
         clean_id, now_s = (template_id or "").strip(), self.now_str()
         if owner_id is None:
             owner_row = self.conn.execute(
@@ -3784,6 +3910,8 @@ class StateStore:
                 raise BizError(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
             existing = self._deserialize_template_row(row)
             norm = self._validate_and_normalize_template_unlocked(payload, existing=existing)
+            if check_image_owner:
+                self._check_notice_image_owner_unlocked(norm, owner_id)
             if norm["name"] != row["name"].strip():
                 self._check_template_name_unlocked(owner_id, norm["name"], clean_id)
             self.conn.execute(
@@ -3880,14 +4008,13 @@ class StateStore:
         if uploads_dir is not None:
             rels = [str(r[0]) for r in self.conn.execute(
                 "SELECT rel_path FROM upload_ref WHERE template_id = ?", (tid,)).fetchall()]
-            _tpl_row = self.conn.execute(
-                "SELECT attach_image_path FROM task_template WHERE template_id = ?", (tid,)).fetchone()
-            _att = str(_tpl_row["attach_image_path"] or "").strip() if _tpl_row else ""
-            if _att:
-                rels.append(_att)
             for rel in rels:
                 if self._purge_upload_file(uploads_dir, rel):
                     detail["attachments_removed"] += 1
+        templates = self.conn.execute(
+            "SELECT template_id, attach_image_path FROM task_template WHERE template_id = ?", (tid,)
+        ).fetchall()
+        detail["attachments_removed"] += self._purge_notice_images_unlocked(templates)
         detail["submission"] = int(self.conn.execute(
             "DELETE FROM submission WHERE instance_id IN (SELECT id FROM task_instance WHERE template_id = ?)",
             (tid,)).rowcount or 0)
@@ -3920,10 +4047,21 @@ class StateStore:
         H5 旧链接因模板行不存在而失效（get_template → None → 404）。
         """
         clean_id, now_s = (template_id or "").strip(), self.now_str()
+        with self.lock:
+            template = self.conn.execute(
+                "SELECT owner_id FROM task_template WHERE template_id = ?", (clean_id,)
+            ).fetchone()
+        if not template:
+            raise BizError(404, "NOT_FOUND", "任务模板不存在")
         with self.lock, self.conn:
-            row = self.conn.execute("SELECT template_id, name FROM task_template WHERE template_id = ?", (clean_id,)).fetchone()
+            self._lock_template_owner_unlocked(template["owner_id"])
+            row = self.conn.execute(
+                "SELECT owner_id, name FROM task_template WHERE template_id = ? FOR UPDATE", (clean_id,)
+            ).fetchone()
             if not row:
                 raise BizError(404, "NOT_FOUND", "任务模板不存在")
+            if row["owner_id"] != template["owner_id"]:
+                raise BizError(409, "TEMPLATE_OWNER_CHANGED", "任务模板归属已变更，请刷新后重试")
             detail = self._purge_template_rows_unlocked(clean_id, now_s, uploads_dir)
             self._insert_audit_unlocked(
                 actor, "template.purge", "task_template", clean_id,
@@ -4233,7 +4371,10 @@ class StateStore:
     # ⛔ 不再写入/读取 pending_member；生产历史数据由部署脚本一次性清理。
 
     # ── 数据快照（2026-10-27 春促数据看板：人工填数本期主通道，后续可替换为自动取数）──
-    def upsert_data_snapshot(self, source_key: str, period_key: str, values: Dict[str, Any], note: Optional[str] = None, updated_by: str = "system") -> Dict[str, Any]:
+    def upsert_data_snapshot(
+        self, source_key: str, period_key: str, values: Dict[str, Any],
+        note: Optional[str] = None, updated_by: str = "system", *, owner_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         clean_src, clean_pk = (source_key or "").strip(), (period_key or "").strip()
         if not clean_src or not clean_pk:
             raise BizError(400, "VALIDATION_FAILED", "source_key 与 period_key 不能为空")
@@ -4246,6 +4387,18 @@ class StateStore:
                 raise BizError(400, "VALIDATION_FAILED", f"values 的值必须是文本或数字: {k}")
         now_s = self.now_str()
         with self.lock, self.conn:
+            if owner_id is not None:
+                template = self.conn.execute(
+                    "SELECT template_id, owner_id FROM task_template WHERE template_id = ? AND deleted = 0 FOR UPDATE",
+                    (clean_src,),
+                ).fetchone()
+                if not template:
+                    raise BizError(404, "NOT_FOUND", "数据快照对应的模板不存在")
+                if int(template["owner_id"]) != owner_id:
+                    raise BizError(403, "FORBIDDEN_OWNER", "只能修改自己名下模板的数据快照")
+                clean_src = template["template_id"]
+                if clean_src.startswith("pt_"):
+                    raise BizError(403, "PORTAL_READONLY", "授权成员任务仅可只读监管")
             self.conn.execute(
                 "INSERT INTO data_snapshot(source_key, period_key, values_json, note, updated_by, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?) "
@@ -5142,10 +5295,12 @@ class StateStore:
         now_s = self.now_str()
         with self.lock, self.conn:
             inst_row = self.conn.execute(
-                "SELECT status FROM task_instance WHERE id = ? FOR UPDATE", (int(instance_id),)
+                "SELECT status, template_id FROM task_instance WHERE id = ? FOR UPDATE", (int(instance_id),)
             ).fetchone()
             if not inst_row:
                 raise BizError(404, "NOT_FOUND", "任务实例不存在")
+            if inst_row["template_id"].startswith("pt_"):
+                raise BizError(403, "PORTAL_READONLY", "授权成员任务仅可只读监管")
             # 2026-10-29 P1-2：只有「已提交、待审核」的实例可以审核。
             # 之前对 pending/approved/expired 也能调，会把已完成的实例改回 approved 或覆盖结论。
             if inst_row["status"] != "submitted":

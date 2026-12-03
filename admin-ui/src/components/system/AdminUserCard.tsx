@@ -1,6 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  UserCog,
   Key,
   LogOut,
   X,
@@ -12,16 +11,10 @@ import {
   ArrowLeftRight,
   Undo2,
 } from 'lucide-react';
-import { api, DEFAULT_SUB_ADMIN_PASSWORD, plainError, setCsrfToken } from '../../lib/api';
+import { api, plainError, setCsrfToken } from '../../lib/api';
 import { useToast } from '../../lib/toast';
 import { useAppStore } from '../../lib/store';
 import { AdminRoleLevel, OfficePlatform } from '../../lib/types';
-
-/**
- * P2-3: 密码输入框统一使用 type="text" + style="-webkit-text-security: disc"
- * 避免浏览器弹出原生密码管理器或无网络账户登录干扰。
- */
-const MASKED_INPUT_STYLE = { WebkitTextSecurity: 'disc' } as unknown as React.CSSProperties;
 
 export interface AdminMe {
   id?: number;
@@ -53,7 +46,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   onChanged,
 }) => {
   const toast = useToast();
-  const [oldPassword, setOldPassword] = useState(forced ? DEFAULT_SUB_ADMIN_PASSWORD : '');
+  const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -65,22 +58,19 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   const submit = async () => {
     setErrorMsg(null);
     if (!oldPassword) {
-      const msg = '请输入当前原密码（分级管理员初始密码为 Hds22999!）';
+      const msg = '请输入当前密码';
       setErrorMsg(msg);
       toast.warning(msg);
       return;
     }
-    if (newPassword.length < 8 || !/[a-zA-Z]/.test(newPassword) || !/\d/.test(newPassword)) {
-      const msg = '新密码长度至少 8 位，且需同时包含字母和数字';
+    if (newPassword.length < 8 || newPassword.length > 128 || !/[a-zA-Z]/.test(newPassword) || !/\d/.test(newPassword)) {
+      const msg = '新密码长度必须为 8–128 位，且需同时包含字母和数字';
       setErrorMsg(msg);
       toast.warning(msg);
       return;
     }
-    if (
-      newPassword === oldPassword ||
-      newPassword.replace(/！/g, '!') === DEFAULT_SUB_ADMIN_PASSWORD
-    ) {
-      const msg = '新密码不能与初始密码 Hds22999! 或原密码相同';
+    if (newPassword.replace(/！/g, '!') === oldPassword.replace(/！/g, '!')) {
+      const msg = '新密码不能与当前密码相同';
       setErrorMsg(msg);
       toast.warning(msg);
       return;
@@ -152,8 +142,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
           <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs flex items-start gap-2 leading-relaxed">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
             <span>
-              当前账号正使用初始密码（<code className="font-mono font-bold">Hds22999!</code>
-              ），出于安全要求，首次登录必须重设为您本人的新密码后才能进入工作台。
+              请输入管理员提供的初始密码并设置新密码。
             </span>
           </div>
         )}
@@ -174,13 +163,11 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
           <div>
             <label className="font-semibold text-slate-700 block mb-1">
-              当前原密码 {forced && <span className="text-slate-400 font-normal">（初始密码 Hds22999!）</span>}
+              {forced ? '初始密码' : '当前密码'}
             </label>
             <input
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              style={MASKED_INPUT_STYLE}
+              type="password"
+              autoComplete="current-password"
               placeholder="请输入当前登录密码"
               value={oldPassword}
               onChange={(e) => setOldPassword(e.target.value)}
@@ -190,13 +177,12 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
           <div>
             <label className="font-semibold text-slate-700 block mb-1">
-              新密码（至少 8 位，含字母与数字，不可为 Hds22999!）
+              新密码（8–128 位，含字母与数字）
             </label>
             <input
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              style={MASKED_INPUT_STYLE}
+              type="password"
+              autoComplete="new-password"
+              maxLength={128}
               placeholder="至少8位字符，同时包含字母与数字"
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
@@ -207,10 +193,9 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
           <div>
             <label className="font-semibold text-slate-700 block mb-1">确认新密码</label>
             <input
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              style={MASKED_INPUT_STYLE}
+              type="password"
+              autoComplete="new-password"
+              maxLength={128}
               placeholder="请再次输入新密码"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
@@ -244,162 +229,6 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   );
 };
 
-/* ------------------------------------------------------------------ */
-/* 修改管理员账号名                                                     */
-/* ------------------------------------------------------------------ */
-
-interface ChangeUsernameModalProps {
-  isOpen: boolean;
-  current: string;
-  onClose: () => void;
-  onChanged: (username: string) => void;
-}
-
-export const ChangeUsernameModal: React.FC<ChangeUsernameModalProps> = ({
-  isOpen,
-  current,
-  onClose,
-  onChanged,
-}) => {
-  const toast = useToast();
-  const [newUsername, setNewUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    setNewUsername('');
-    setPassword('');
-    setErrorMsg(null);
-  }, [isOpen]);
-
-  if (!isOpen) return null;
-
-  const submit = async () => {
-    setErrorMsg(null);
-    const name = newUsername.trim();
-    if (name.length < 2 || name.length > 32) {
-      setErrorMsg('账号名长度需在 2~32 位之间');
-      return;
-    }
-    if (/\s/.test(name)) {
-      setErrorMsg('账号名不能包含空格');
-      return;
-    }
-    if (name === current) {
-      setErrorMsg('新账号名与当前账号名相同');
-      return;
-    }
-    if (!password) {
-      setErrorMsg('请输入登录密码以验证身份');
-      return;
-    }
-    setBusy(true);
-    try {
-      const data = await api.post<{ ok: boolean; username: string }>('/api/admin/username', {
-        new_username: name,
-        password,
-      });
-      toast.success(`管理员账号名已修改为「${data.username || name}」`);
-      onChanged(data.username || name);
-    } catch (err) {
-      const msg = err instanceof Error ? plainError(err.message) : '修改未成功';
-      setErrorMsg(msg);
-      toast.error(msg);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 space-y-4">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold text-xs">
-              <UserCog className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="font-bold text-slate-900 text-base">修改登录账号名</h3>
-              <span className="text-[11px] text-slate-400">改完下次登录请使用新账号名</span>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {errorMsg && (
-          <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs flex items-center gap-1.5">
-            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-            <span>{errorMsg}</span>
-          </div>
-        )}
-
-        <div className="space-y-3 text-xs">
-          <div className="p-2.5 bg-slate-50 border border-slate-100 rounded-xl flex justify-between">
-            <span className="text-slate-400">当前账号名</span>
-            <span className="font-semibold text-slate-800 font-mono">{current}</span>
-          </div>
-          <div>
-            <label className="font-semibold text-slate-700 block mb-1">
-              新账号名（2~32 位，不含空格）
-            </label>
-            <input
-              type="text"
-              placeholder="请输入新的登录账号名"
-              value={newUsername}
-              onChange={(e) => setNewUsername(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none focus:border-blue-500 focus:bg-white"
-            />
-          </div>
-          <div>
-            <label className="font-semibold text-slate-700 block mb-1">
-              登录密码（用于验证身份）
-            </label>
-            <input
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              style={MASKED_INPUT_STYLE}
-              placeholder="请输入当前登录密码"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void submit();
-              }}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none focus:border-blue-500 focus:bg-white"
-            />
-          </div>
-          <div className="pt-2 flex items-center justify-end gap-2">
-            <button
-              onClick={onClose}
-              className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-medium cursor-pointer"
-            >
-              取消
-            </button>
-            <button
-              onClick={() => void submit()}
-              disabled={busy}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold shadow-xs cursor-pointer disabled:opacity-60"
-            >
-              {busy ? '正在提交…' : '确认修改'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-/* ------------------------------------------------------------------ */
-/* 侧边栏底部管理员卡片                                                 */
-/* ------------------------------------------------------------------ */
-
 interface AdminUserCardProps {
   me: AdminMe;
   onLoggedOut: () => void;
@@ -408,14 +237,12 @@ interface AdminUserCardProps {
 export const AdminUserCard: React.FC<AdminUserCardProps> = ({ me, onLoggedOut }) => {
   const { platform, setPlatform, allowedPlatforms, isSuperAdmin, adminAccounts } = useAppStore();
   const [open, setOpen] = useState(false);
-  const [modal, setModal] = useState<'none' | 'password' | 'username' | 'logout'>('none');
+  const [modal, setModal] = useState<'none' | 'password' | 'logout'>('none');
   const [busy, setBusy] = useState(false);
   const [assumeBusyId, setAssumeBusyId] = useState<number | null>(null);
-  const [displayName, setDisplayName] = useState(me.username || '');
-  useEffect(() => setDisplayName(me.username || ''), [me.username]);
   const toast = useToast();
 
-  const display = displayName || '管理员';
+  const display = me.username || '管理员';
   const initial = display.slice(0, 1).toUpperCase();
   const canUseZdxlz = allowedPlatforms.includes('zdxlz');
   const canUseWecom = allowedPlatforms.includes('wecom');
@@ -638,18 +465,6 @@ export const AdminUserCard: React.FC<AdminUserCardProps> = ({ me, onLoggedOut })
               <span>修改管理员密码</span>
             </button>
 
-            {!isSuperAdmin && (
-              <button
-                onClick={() => {
-                  setOpen(false);
-                  setModal('username');
-                }}
-                className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-50 text-slate-700 font-medium flex items-center gap-2 cursor-pointer transition-colors"
-              >
-                <UserCog className="w-3.5 h-3.5 text-slate-500" />
-                <span>修改账号名</span>
-              </button>
-            )}
           </div>
 
           <div className="pt-1 border-t border-slate-100">
@@ -673,16 +488,6 @@ export const AdminUserCard: React.FC<AdminUserCardProps> = ({ me, onLoggedOut })
         onChanged={() => {
           setModal('none');
           onLoggedOut();
-        }}
-      />
-
-      <ChangeUsernameModal
-        isOpen={modal === 'username'}
-        current={display}
-        onClose={() => setModal('none')}
-        onChanged={(name) => {
-          setDisplayName(name);
-          setModal('none');
         }}
       />
 

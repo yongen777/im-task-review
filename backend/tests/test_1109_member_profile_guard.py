@@ -34,7 +34,6 @@ from app.api.admin import create_admin_router  # noqa: E402
 from app.state import StateStore  # noqa: E402
 
 PHONE = "13700000011"
-PWD = "Hds22999!"
 
 
 def _app():
@@ -58,9 +57,9 @@ def _setup():
     admin = _login(app, "admin", "Admin@2026")
     r = post_verified_admin(admin, {"username": "sub1", "display_name": "分级甲"})
     assert r.status_code == 200, r.text
-    sub = _login(app, "sub1", PWD)
+    sub = _login(app, "sub1", r.json()["initial_password"])
     sub.post("/api/admin/change-password",
-             json={"old_password": PWD, "new_password": "NewPass@2026"})
+             json={"old_password": r.json()["initial_password"], "new_password": "NewPass@2026"})
     sub = _login(app, "sub1", "NewPass@2026")
     role = sub.post("/api/admin/roles", json={"name": "组", "platform": "zdxlz"}).json()["role_id"]
     sub.post(f"/api/admin/roles/{role}/members",
@@ -124,8 +123,8 @@ def test_creator_cannot_change_directory_profile():
         # 再造一个同平台管理员的名册行，验证两边均保留原档案
         r = post_verified_admin(admin, {"username": "sub2", "display_name": "分级乙"})
         assert r.status_code == 200, r.text
-        sub2 = _login(app, "sub2", PWD)
-        sub2.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        sub2 = _login(app, "sub2", r.json()["initial_password"])
+        sub2.post("/api/admin/change-password", json={"old_password": r.json()["initial_password"], "new_password": "NewPass@2026"})
         sub2 = _login(app, "sub2", "NewPass@2026")
         role2 = sub2.post("/api/admin/roles", json={"name": "乙组", "platform": "zdxlz"}).json()["role_id"]
         sub2.post(f"/api/admin/roles/{role2}/members", json={"phone": PHONE, "name": "张三", "dept": "市场部"})

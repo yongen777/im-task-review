@@ -41,7 +41,6 @@ from app.api.h5 import _check_submission_window  # noqa: E402
 from app.scheduler import FakeNotifier, Scheduler  # noqa: E402
 from app.state import BizError, StateStore  # noqa: E402
 
-DEFAULT_SUB_ADMIN_PASSWORD = StateStore.DEFAULT_SUB_ADMIN_PASSWORD
 
 PHONE_A = "13900001001"
 PHONE_B = "13900001002"
@@ -73,9 +72,9 @@ def _new_sub_admin(app: FastAPI, super_admin: TestClient, username: str) -> Test
     """超管建号 → 新号首登改密 → 返回可用业务 client（超管只读，业务数据必须由分级建）。"""
     r = post_verified_admin(super_admin, {"username": username, "display_name": username})
     assert r.status_code == 200, r.text
-    c = _login(app, username, DEFAULT_SUB_ADMIN_PASSWORD)
+    c = _login(app, username, r.json()["initial_password"])
     r = c.post("/api/admin/change-password",
-               json={"old_password": DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+               json={"old_password": r.json()["initial_password"], "new_password": "NewPass@2026"})
     assert r.status_code == 200, r.text
     return c
 

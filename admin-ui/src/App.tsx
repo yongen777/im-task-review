@@ -41,7 +41,8 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
     if (tabFocus.seq > 0 && tabFocus.tab) setActiveTab(tabFocus.tab as TabKey);
   }, [tabFocus.seq, tabFocus.tab]);
 
-  const isSuperAdmin = me.role_level !== 'sub_admin';
+  const isSuperAdmin = me.role_level === 'super_admin';
+  const showKnowledgeBot = isSuperAdmin && me.knowledge_bot_enabled === true;
   const submittedCount = stats?.by_status?.submitted || 0;
 
   const navItems: Array<{
@@ -191,7 +192,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
                   <span>通道配置</span>
                 </div>
               </button>
-              {me.role_level === 'super_admin' && (
+              {showKnowledgeBot && (
                 <button
                   onClick={() => setActiveTab('knowledge-bot')}
                   className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
@@ -233,7 +234,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
           {activeTab === 'variable-stats' && isSuperAdmin && <StatisticsView variableOnly />}
               {activeTab === 'accounts' && isSuperAdmin && <AdminAccountsView />}
               {activeTab === 'channels' && isSuperAdmin && <ChannelSettingsView />}
-              {activeTab === 'knowledge-bot' && me.role_level === 'super_admin' && <KnowledgeBotView />}
+              {activeTab === 'knowledge-bot' && showKnowledgeBot && <KnowledgeBotView />}
             </>
           )}
         </div>

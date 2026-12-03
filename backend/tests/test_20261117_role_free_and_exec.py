@@ -273,10 +273,10 @@ def _seed_stats_ctx():
     store.upsert_admin_user("admin", "Admin@2026", must_change=False)
     app = _app(store)
     admin = _login(app, "admin", "Admin@2026")
-    post_verified_admin(admin, {"username": "rd1", "display_name": "rd1"})
-    c = _login(app, "rd1", StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
+    created = post_verified_admin(admin, {"username": "rd1", "display_name": "rd1"}).json()
+    c = _login(app, "rd1", created["initial_password"])
     c.post("/api/admin/change-password",
-           json={"old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+           json={"old_password": created["initial_password"], "new_password": "NewPass@2026"})
     sa = _login(app, "rd1", "NewPass@2026")
     rid = sa.post("/api/admin/roles", json={"name": "统计组"}).json()["role_id"]
     return store, admin, sa, rid

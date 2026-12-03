@@ -29,7 +29,7 @@ from admin_test_helpers import post_verified_admin
 from app.api.admin import create_admin_router, register_admin_guard  # noqa: E402
 from app.state import StateStore  # noqa: E402
 
-PWD = StateStore.DEFAULT_SUB_ADMIN_PASSWORD
+PWD = "TestStart2026!"
 PHONE_A = "13600001111"
 PHONE_B = "13600002222"
 
@@ -57,7 +57,7 @@ def _mk_admin(c: TestClient, username: str, platforms=None, display="") -> int:
     body = {"username": username, "display_name": display or username}
     if platforms is not None:
         body["allowed_platforms"] = platforms
-    r = post_verified_admin(c, body)
+    r = post_verified_admin(c, {**body, "password": PWD})
     assert r.status_code == 200, r.text
     return int(r.json()["account"]["id"])
 

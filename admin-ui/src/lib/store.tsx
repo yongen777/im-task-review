@@ -56,7 +56,7 @@ export const AppProvider: React.FC<{ me: CurrentAdminInfo; children: React.React
   me,
   children,
 }) => {
-  const isSuperAdmin = me.role_level === 'super_admin' || me.username === 'admin';
+  const isSuperAdmin = me.role_level === 'super_admin';
   const allowedPlatforms: Platform[] =
     isSuperAdmin
       ? ['zdxlz', 'wecom']

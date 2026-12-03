@@ -5,7 +5,7 @@
 1. admin = 超级管理员：全局只读 + 管理员账号管理；业务写接口一律 403；
 2. 分级管理员：只读写自己名下（owner_id）的角色/成员/模板/实例；账号级限制可用办公软件平台；
 3. 成员的平台会话激活（delivery_target）**全局共享** —— 谁先激活过都算已激活，无需二次激活；
-4. 新建/重置分级管理员：初始密码 Hds22999!（兼容全角！），强制首登改密。
+4. 新建/重置分级管理员：随机初始密码（兼容全角！），强制首登改密。
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def bind_activated_at(store, phone: str, external_id: str, activated_at: str = "
     否则语义上「那天他还没激活」→ 不该有实例，断言就会对不上。
     """
     store.upsert_delivery_target(phone, external_id, platform=platform, activated_at=activated_at)
-PWD = StateStore.DEFAULT_SUB_ADMIN_PASSWORD
+PWD = "TestStart2026!"
 PHONE = "13600001234"
 
 
@@ -100,11 +100,11 @@ def test_sub_admin_login_with_fullwidth_bang_and_must_change() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        post_verified_admin(c, {"username": "lisi", "display_name": "李四",
+        post_verified_admin(c, {"password": PWD, "username": "lisi", "display_name": "李四",
                                            "allowed_platforms": ["zdxlz", "wecom"]})
         # 全角感叹号也要能登录
         c2 = TestClient(c.app)
-        r = c2.post("/api/admin/login", json={"username": "lisi", "password": "Hds22999！"})
+        r = c2.post("/api/admin/login", json={"username": "lisi", "password": PWD.replace("!", "！")})
         assert r.status_code == 200, r.text
         assert r.json()["must_change"] is True
         assert r.json()["role_level"] == "sub_admin"
@@ -120,8 +120,8 @@ def test_data_isolation_between_sub_admins() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        post_verified_admin(c, {"username": "a1", "display_name": "甲"})
-        post_verified_admin(c, {"username": "b1", "display_name": "乙"})
+        post_verified_admin(c, {"password": PWD, "username": "a1", "display_name": "甲"})
+        post_verified_admin(c, {"password": PWD, "username": "b1", "display_name": "乙"})
         # 两人各建一个角色
         for user, name in (("a1", "甲组"), ("b1", "乙组")):
             cc = _login2(c.app, user, PWD)
@@ -149,8 +149,8 @@ def test_sub_admin_cannot_touch_others_resources() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        post_verified_admin(c, {"username": "a1", "display_name": "甲"})
-        post_verified_admin(c, {"username": "b1", "display_name": "乙"})
+        post_verified_admin(c, {"password": PWD, "username": "a1", "display_name": "甲"})
+        post_verified_admin(c, {"password": PWD, "username": "b1", "display_name": "乙"})
         cc = _login2(c.app, "b1", PWD)
         cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
         role_b = cc.post("/api/admin/roles", json={"name": "乙组", "platform": "zdxlz"}).json()["role_id"]
@@ -185,7 +185,7 @@ def test_platform_authorization_limits_sub_admin() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        post_verified_admin(c, {"username": "only_zd", "display_name": "只密信",
+        post_verified_admin(c, {"password": PWD, "username": "only_zd", "display_name": "只密信",
                                            "allowed_platforms": ["zdxlz"]})
         cc = _login2(c.app, "only_zd", PWD)
         cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
@@ -202,7 +202,7 @@ def test_global_activation_is_shared_across_admins() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        post_verified_admin(c, {"username": "a1", "display_name": "甲"})
+        post_verified_admin(c, {"password": PWD, "username": "a1", "display_name": "甲"})
         # 模拟"别的管理员/机器人已激活过该手机号"
         store.upsert_delivery_target(PHONE, "zdx_uid_1", platform="zdxlz")
         cc = _login2(c.app, "a1", PWD)
@@ -231,12 +231,13 @@ def test_account_reset_password_and_delete_rules() -> None:
         r = c.post(f"/api/admin/accounts/{aid}/reset-password")
         assert r.status_code == 200, r.text
         # ⚠️ 子账号登录要用独立 client：同一 client 登录会覆盖 admin 的会话 cookie
-        lr = _login2(c.app, "tmp1", PWD)
+        reset_password = r.json()["initial_password"]
+        lr = _login2(c.app, "tmp1", reset_password)
         assert lr.login_response.json()["must_change"] is True
         # 停用后不能登录
         pu = c.put(f"/api/admin/accounts/{aid}", json={"enabled": False})
         assert pu.status_code == 200, pu.text
-        lr2 = TestClient(c.app).post("/api/admin/login", json={"username": "tmp1", "password": PWD})
+        lr2 = TestClient(c.app).post("/api/admin/login", json={"username": "tmp1", "password": reset_password})
         assert lr2.status_code == 403, lr2.text
         # 停用后可重新启用；有名单的账号不能删
         c.put(f"/api/admin/accounts/{aid}", json={"enabled": True})
@@ -253,7 +254,7 @@ def test_owner_filter_applies_to_templates_and_instances() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        post_verified_admin(c, {"username": "a1", "display_name": "甲"})
+        post_verified_admin(c, {"password": PWD, "username": "a1", "display_name": "甲"})
         cc = _login2(c.app, "a1", PWD)
         cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
         role = cc.post("/api/admin/roles", json={"name": "甲组", "platform": "zdxlz"}).json()["role_id"]
@@ -281,7 +282,7 @@ def test_transfer_owner_moves_history() -> None:
     try:
         store.upsert_admin_user("admin", "Admin@2026", must_change=False)
         c = _client(store, "admin", "Admin@2026")
-        acct = post_verified_admin(c, {"username": "zhengjia", "display_name": "张三"}).json()["account"]
+        acct = post_verified_admin(c, {"password": PWD, "username": "zhengjia", "display_name": "张三"}).json()["account"]
         # 历史数据用 state 直建（模拟"多管理员体系之前就有的数据"），归属默认落在 admin(id=1)
         role = store.create_role("历史组", platform="zdxlz")["role_id"]
         store.add_role_member(role, PHONE, "老成员", "市场部")

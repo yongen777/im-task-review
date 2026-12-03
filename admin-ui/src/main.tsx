@@ -4,6 +4,7 @@ import App from './App.tsx';
 import { LoginPage } from './pages/LoginPage.tsx';
 import { ChangePasswordPage } from './pages/ChangePasswordPage.tsx';
 import { api, setCsrfToken } from './lib/api.ts';
+import { registerOnUnauthorized } from './lib/realApi.ts';
 import { ToastProvider } from './lib/toast.tsx';
 import './index.css';
 
@@ -31,16 +32,29 @@ const RootRouter = () => {
   );
 
   useEffect(() => {
-    if (path === '/login') return;
-    api
-      .get<MeResponse>('/api/admin/me')
-      .then((me) => {
-        setCsrfToken(me.csrf_token);
-        setState({ phase: 'authed', me });
-      })
-      .catch(() => {
-        setState({ phase: 'unauthed' });
-      });
+    let active = true;
+    const unregister = registerOnUnauthorized(() => {
+      active = false;
+      if (window.location.pathname !== '/login') {
+        window.history.replaceState(null, '', '/login');
+      }
+      setState({ phase: 'unauthed' });
+    });
+    if (path !== '/login') {
+      api.get<MeResponse>('/api/admin/me')
+        .then((me) => {
+          if (!active) return;
+          setCsrfToken(me.csrf_token);
+          setState({ phase: 'authed', me });
+        })
+        .catch(() => {
+          if (active) setState({ phase: 'unauthed' });
+        });
+    }
+    return () => {
+      active = false;
+      unregister();
+    };
   }, [path]);
 
   if (path === '/login' || state.phase === 'unauthed') {

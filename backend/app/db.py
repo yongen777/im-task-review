@@ -26,13 +26,16 @@ IMT_MYSQL_PASSWORD / IMT_MYSQL_DATABASE（默认 im_task）。
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 
 # state 层唯一键竞态兜底用的稳定异常名（pymysql.err.IntegrityError）。
 # 2026-11-16 方案B：原 sqlite3.IntegrityError 捕获点统一改捕本名。
-from pymysql.err import IntegrityError  # noqa: F401  (re-export)
+from pymysql.err import IntegrityError, ProgrammingError  # noqa: F401  (IntegrityError re-export)
+
+logger = logging.getLogger(__name__)
 
 # 只读语句判定（方案B 性能修复 2026-11-16）：autocommit=False 的连接上，
 # 只读查询若也 commit 会白付一次 InnoDB fsync（本机实测 ~6ms/次，2665 条批量
@@ -80,7 +83,7 @@ CREATE TABLE IF NOT EXISTS data_inbox_log (
   archive_pending INTEGER       NOT NULL DEFAULT 0,
   PRIMARY KEY (template_id, planned_at),
   UNIQUE (template_id, period_key, sha256, planned_at)
-)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """.strip()
 
 DATA_INBOX_MEDIA_DDL = """
@@ -94,7 +97,7 @@ CREATE TABLE IF NOT EXISTS data_inbox_media_batch (
   manifest_json MEDIUMTEXT NOT NULL,
   KEY ix_inbox_media_latest (owner_id, source_key, id),
   KEY ix_inbox_media_stored (stored_at, id)
-)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """.strip()
 
 DATA_INBOX_TOKEN_DDL = """
@@ -107,7 +110,7 @@ CREATE TABLE IF NOT EXISTS data_inbox_token (
   created_at   VARCHAR(32) NOT NULL,
   updated_at   VARCHAR(32) NOT NULL,
   last_used_at VARCHAR(32) DEFAULT NULL
-)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 """.strip()
 
 DATA_INBOX_ADMIN_TOKEN_DDL = """
@@ -119,28 +122,28 @@ CREATE TABLE IF NOT EXISTS data_inbox_admin_token (
   created_at   VARCHAR(32) NOT NULL,
   updated_at   VARCHAR(32) NOT NULL,
   last_used_at VARCHAR(32) DEFAULT NULL
-)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 """.strip()
 
 MYSQL_DDL = """
 CREATE TABLE IF NOT EXISTS portal_event (
  event_key VARCHAR(64) NOT NULL, created_at VARCHAR(32) NOT NULL, PRIMARY KEY(event_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS portal_grant (
  owner_id INT NOT NULL, platform VARCHAR(16) NOT NULL, phone VARCHAR(32) NOT NULL,
  enabled TINYINT NOT NULL DEFAULT 0, scope_json MEDIUMTEXT NOT NULL, updated_at VARCHAR(32) NOT NULL,
  PRIMARY KEY(owner_id,platform,phone)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 CREATE TABLE IF NOT EXISTS portal_task (
  task_id VARCHAR(64) NOT NULL, platform VARCHAR(16) NOT NULL, creator_phone VARCHAR(32) NOT NULL,
  owner_id INT NOT NULL, template_json MEDIUMTEXT NOT NULL, recipients_json MEDIUMTEXT NOT NULL,
  created_at VARCHAR(32) NOT NULL, PRIMARY KEY(task_id), KEY ix_portal_creator(platform,creator_phone)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS schema_version (
   version     INT NOT NULL,
   updated_at  VARCHAR(32) NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS scope (
   scope_id   VARCHAR(64)  NOT NULL,
@@ -149,7 +152,7 @@ CREATE TABLE IF NOT EXISTS scope (
   parent_id  VARCHAR(64)  DEFAULT NULL,
   created_at VARCHAR(32)  NOT NULL,
   PRIMARY KEY (scope_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS role (
   role_id    VARCHAR(64)  NOT NULL,
@@ -160,7 +163,7 @@ CREATE TABLE IF NOT EXISTS role (
   created_at VARCHAR(32)  NOT NULL,
   PRIMARY KEY (role_id),
   UNIQUE KEY uk_role_platform_name (platform, name)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS member (
   id         INT AUTO_INCREMENT,
@@ -178,7 +181,7 @@ CREATE TABLE IF NOT EXISTS member (
   PRIMARY KEY (id),
   UNIQUE KEY uk_member_role_phone (role_id, phone),
   KEY ix_member_phone (phone)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS delivery_target (
   platform      VARCHAR(16)  NOT NULL DEFAULT 'zdxlz',
@@ -190,7 +193,7 @@ CREATE TABLE IF NOT EXISTS delivery_target (
   last_event_at VARCHAR(32)  NOT NULL,
   PRIMARY KEY (platform, phone),
   KEY ix_dt_plat_ext (platform, external_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS task_template (
   template_id     VARCHAR(64)  NOT NULL,
@@ -230,7 +233,7 @@ CREATE TABLE IF NOT EXISTS task_template (
   updated_at     VARCHAR(32)  NOT NULL,
   PRIMARY KEY (template_id),
   KEY ix_tpl_owner (owner_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS task_instance (
   id            INT AUTO_INCREMENT,
@@ -269,13 +272,13 @@ CREATE TABLE IF NOT EXISTS task_instance (
   KEY ix_inst_period (period_key),
   KEY ix_inst_receipt (phone, receipt_platform, receipt_at),
   KEY ix_inst_phone_status_dl (phone, status, deadline_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS notice_receipt_view (
   instance_id INT NOT NULL,
   content_json LONGTEXT NOT NULL,
   PRIMARY KEY (instance_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS notice_asset (
   asset_id CHAR(32) NOT NULL PRIMARY KEY,
@@ -287,7 +290,7 @@ CREATE TABLE IF NOT EXISTS notice_asset (
   size INT NOT NULL,
   created_at VARCHAR(32) NOT NULL,
   KEY ix_notice_asset_owner (owner_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS submission (
   id          INT AUTO_INCREMENT,
@@ -305,7 +308,7 @@ CREATE TABLE IF NOT EXISTS submission (
   PRIMARY KEY (id),
   KEY ix_sub_inst (instance_id, id),
   KEY ix_sub_inst_status_id (instance_id, status, id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS reminder_log (
   id           INT AUTO_INCREMENT,
@@ -324,7 +327,7 @@ CREATE TABLE IF NOT EXISTS reminder_log (
   UNIQUE KEY uk_rem_idem_retry (idem_key, retry),
   KEY ix_rem_idem (idem_key, result),
   KEY ix_rem_instance_sent (instance_id, result, kind, sent_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS upload_ref (
   ref         VARCHAR(64)  NOT NULL,
@@ -338,7 +341,7 @@ CREATE TABLE IF NOT EXISTS upload_ref (
   created_at  VARCHAR(32)  NOT NULL,
   PRIMARY KEY (ref),
   KEY ix_upload_phone (phone)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS overdue_ack (
   id          BIGINT       NOT NULL AUTO_INCREMENT,
@@ -348,7 +351,7 @@ CREATE TABLE IF NOT EXISTS overdue_ack (
   acked_at    VARCHAR(32)  NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uq_overdue_ack (template_id, period_key, phone)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS h5_token (
   token_id    VARCHAR(64) NOT NULL,
@@ -364,7 +367,7 @@ CREATE TABLE IF NOT EXISTS h5_token (
   KEY ix_h5tok_phone_tpl (phone, template_id),
   KEY ix_h5tok_instance (instance_id),
   KEY ix_h5tok_expires (expires_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS admin_user (
   id               INT AUTO_INCREMENT,
@@ -380,7 +383,7 @@ CREATE TABLE IF NOT EXISTS admin_user (
   created_at       VARCHAR(32)  NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_admin_username (username)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS admin_session (
   sid         VARCHAR(64) NOT NULL,
@@ -392,7 +395,7 @@ CREATE TABLE IF NOT EXISTS admin_session (
   expires_at  VARCHAR(32) NOT NULL,
   PRIMARY KEY (sid),
   KEY ix_adm_sess_user (user_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS channel_config (
   id         INT AUTO_INCREMENT,
@@ -401,7 +404,7 @@ CREATE TABLE IF NOT EXISTS channel_config (
   updated_at VARCHAR(32)  NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_channel (channel)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS admin_audit (
   id          INT AUTO_INCREMENT,
@@ -414,7 +417,7 @@ CREATE TABLE IF NOT EXISTS admin_audit (
   PRIMARY KEY (id),
   KEY ix_audit_user_time (username, id),
   KEY ix_audit_target_action (target_type, target_id, action, id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS data_snapshot (
   id          INT AUTO_INCREMENT,
@@ -426,7 +429,7 @@ CREATE TABLE IF NOT EXISTS data_snapshot (
   updated_at  VARCHAR(32) NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_data_snapshot (source_key(64), period_key)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS pending_member (
   id           INT AUTO_INCREMENT,
@@ -440,7 +443,7 @@ CREATE TABLE IF NOT EXISTS pending_member (
   updated_at   VARCHAR(32)  NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_pending_ext (external_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS dept_option (
   id         INT AUTO_INCREMENT,
@@ -448,12 +451,12 @@ CREATE TABLE IF NOT EXISTS dept_option (
   created_at VARCHAR(32)  NOT NULL,
   PRIMARY KEY (id),
   UNIQUE KEY uk_dept_option (name)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """.strip() + (
-    f"\n{DATA_INBOX_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
-    f"\n{DATA_INBOX_MEDIA_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
-    f"\n{DATA_INBOX_TOKEN_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;"
-    f"\n{DATA_INBOX_ADMIN_TOKEN_DDL} ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;"
+    f"\n{DATA_INBOX_DDL};"
+    f"\n{DATA_INBOX_MEDIA_DDL};"
+    f"\n{DATA_INBOX_TOKEN_DDL};"
+    f"\n{DATA_INBOX_ADMIN_TOKEN_DDL};"
 )
 
 
@@ -571,33 +574,31 @@ class RowLike(dict):
 
 
 class _CursorWrap:
-    """pymysql cursor 包装：行转 RowLike；暴露 lastrowid/rowcount/description。"""
+    """保留缓冲游标的结果和元数据，数据库游标可立即关闭。"""
 
-    def __init__(self, cur) -> None:
-        self._cur = cur
+    def __init__(self, cur, *, executed: bool) -> None:
         self.lastrowid = cur.lastrowid
         self.rowcount = cur.rowcount
         self.description = cur.description
+        rows = cur.fetchall() if self.description is not None else ()
+        self._rows = map(RowLike, rows) if executed else None
 
-    @staticmethod
-    def _row(r):
-        return RowLike(r) if r is not None else None  # DictCursor 行已是 dict 子类
+    def _remaining_rows(self):
+        if self._rows is None:
+            raise ProgrammingError("execute() first")
+        return self._rows
 
     def fetchone(self):
-        return self._row(self._cur.fetchone())
+        return next(self._remaining_rows(), None)
 
     def fetchall(self):
-        return [self._row(r) for r in self._cur.fetchall()]
+        return list(self._remaining_rows())
 
     def __iter__(self):
-        for r in self._cur:
-            yield self._row(r)
+        yield from self._remaining_rows()
 
     def close(self):
-        try:
-            self._cur.close()
-        except Exception:  # noqa: BLE001
-            pass
+        pass  # 底层游标已经关闭
 
 
 class MySQLConnProxy:
@@ -635,6 +636,9 @@ class MySQLConnProxy:
             host=cfg["host"], port=cfg["port"], user=cfg["user"], password=cfg["password"],
             database=cfg["database"], charset=cfg["charset"],
             cursorclass=pymysql.cursors.DictCursor, autocommit=False,
+            connect_timeout=int(os.getenv("IMT_MYSQL_CONNECT_TIMEOUT", "5")),
+            read_timeout=int(os.getenv("IMT_MYSQL_READ_TIMEOUT", "30")),
+            write_timeout=int(os.getenv("IMT_MYSQL_WRITE_TIMEOUT", "30")),
             # 方案B 语义对齐（2026-11-16）：默认 rowcount=实际改变行；SQLite 时代
             # 业务/用例按「匹配行数」口径（如全局停用返回 rows=3）。
             # FOUND_ROWS 让 UPDATE 的 rowcount 等于命中行数，行为与旧引擎一致。
@@ -651,8 +655,22 @@ class MySQLConnProxy:
                 conn.rollback()
             else:
                 conn.commit()
-        finally:
-            conn.close()  # PooledDB: 归还池
+        except Exception:
+            logger.exception("MySQL 事务%s失败", "回滚" if rollback else "提交")
+            # PooledDB 的 close() 只归还包装器。先关闭物理连接，下次借出时重新连接。
+            try:
+                close_physical = getattr(conn, "_close", None)
+                if close_physical is not None:
+                    close_physical()
+            except Exception:
+                logger.exception("关闭损坏的 MySQL 连接失败")
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    logger.exception("归还损坏的 MySQL 连接失败")
+            raise
+        conn.close()
 
     # ---- 事务段 ----
     def __enter__(self):
@@ -662,83 +680,66 @@ class MySQLConnProxy:
             return self
         conn = self._borrow()
         self._tls.stack = [conn]
+        self._tls.rollback_only = False
         return self
 
     def __exit__(self, exc_type, exc, tb):
         st = getattr(self._tls, "stack", None)
         if not st:
             return False
+        if exc_type is not None:
+            self._tls.rollback_only = True
         conn = st.pop()
         if st:
             return False  # 嵌套：最外层负责提交
+        rollback = self._tls.rollback_only
+        self._tls.rollback_only = False
         try:
-            self._release(conn, rollback=exc_type is not None)
-        except Exception:  # noqa: BLE001 - 事务提交失败在异常路径下不让连接泄漏
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            self._release(conn, rollback=rollback)
+        except Exception:
+            if exc_type is None:
+                raise
         return False
 
     # ---- 执行 ----
     def execute(self, sql: str, params=()):
         msql = _translate_sql(sql, has_params=bool(params))
-        st = getattr(self._tls, "stack", None)
-        if st:
-            cur = st[-1].cursor()
-            if params:
-                cur.execute(msql, params)
-            else:
-                cur.execute(msql)  # 空参保留字面百分号
-            return _CursorWrap(cur)
-        conn = self._borrow()
-        try:
-            cur = conn.cursor()
-            if params:
-                cur.execute(msql, params)
-            else:
-                cur.execute(msql)
-            wrapped = _CursorWrap(cur)
-            if _is_read_only(msql):
-                conn.rollback()  # 只读：关隐式事务，零 fsync（commit 白付一次磁盘同步）
-            else:
-                conn.commit()
-            return wrapped
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        # 空参时省略参数，保留 SQL 中的字面百分号。
+        args = (msql, params) if params else (msql,)
+        return self._execute_cursor("execute", args, read_only=_is_read_only(msql))
 
     def executemany(self, sql: str, seq_of_params):
         seq = list(seq_of_params or [])
         msql = _translate_sql(sql, has_params=bool(seq and seq[0]))
+        args = (msql, seq) if seq else ()
+        return self._execute_cursor("executemany", args)
+
+    def _execute_cursor(self, method, args, *, read_only=False):
         st = getattr(self._tls, "stack", None)
-        if st:
-            cur = st[-1].cursor()
-            if seq:
-                cur.executemany(msql, seq)
-            else:
-                return _CursorWrap(cur)
-            return _CursorWrap(cur)
-        conn = self._borrow()
+        conn = st[-1] if st else self._borrow()
         try:
             cur = conn.cursor()
-            if seq:
-                cur.executemany(msql, seq)
-            wrapped = _CursorWrap(cur)
-            conn.commit()
-            return wrapped
-        except Exception:
-            conn.rollback()
+            try:
+                if args:
+                    getattr(cur, method)(*args)
+                wrapped = _CursorWrap(cur, executed=bool(args))
+            finally:
+                cur.close()
+        except BaseException:
+            if not st:
+                try:
+                    self._release(conn, rollback=True)
+                except Exception:
+                    pass  # _release 已记录，保留语句异常
             raise
-        finally:
-            conn.close()
+        if not st:
+            self._release(conn, rollback=read_only)
+        return wrapped
 
     # 事务段之外的手动 commit/rollback（对齐 sqlite3.Connection 旧语法）
     def commit(self):
         st = getattr(self._tls, "stack", None)
-        if st:
+        if st and len(st) == 1 and not self._tls.rollback_only:
             st[-1].commit()
 
     def rollback(self):

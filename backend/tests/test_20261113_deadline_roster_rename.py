@@ -36,7 +36,6 @@ from app.api.h5 import process_h5_task_info  # noqa: E402
 from app.scheduler import FakeNotifier, Scheduler  # noqa: E402
 from app.state import StateStore  # noqa: E402
 
-DEFAULT_SUB_ADMIN_PASSWORD = StateStore.DEFAULT_SUB_ADMIN_PASSWORD
 
 PHONE_A = "13900004001"
 PHONE_B = "13900004002"
@@ -68,9 +67,9 @@ def _login(app: FastAPI, username: str, password: str) -> TestClient:
 def _new_sub_admin(app: FastAPI, super_admin: TestClient, username: str) -> TestClient:
     r = post_verified_admin(super_admin, {"username": username, "display_name": username})
     assert r.status_code == 200, r.text
-    c = _login(app, username, DEFAULT_SUB_ADMIN_PASSWORD)
+    c = _login(app, username, r.json()["initial_password"])
     r = c.post("/api/admin/change-password",
-                json={"old_password": DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+                json={"old_password": r.json()["initial_password"], "new_password": "NewPass@2026"})
     assert r.status_code == 200, r.text
     return c
 

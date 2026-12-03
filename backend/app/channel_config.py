@@ -119,16 +119,18 @@ def _parse_key(raw: str) -> Optional[bytes]:
         return None
     if len(s) == 64:
         try:
-            return bytes.fromhex(s)
-        except ValueError:
-            pass
-    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
-        try:
-            pad = "=" * (-len(s) % 4)
-            key = decoder(s + pad)
+            key = bytes.fromhex(s)
             if len(key) == 32:
                 return key
-        except Exception:  # noqa: BLE001 - 格式非法就走下一种
+        except ValueError:
+            pass
+    for altchars in (None, b"-_"):
+        try:
+            pad = "=" * (-len(s) % 4)
+            key = base64.b64decode(s + pad, altchars=altchars, validate=True)
+            if len(key) == 32:
+                return key
+        except ValueError:
             continue
     return None
 
@@ -138,31 +140,45 @@ def load_or_create_key(data_dir: Path) -> bytes:
 
     ⛔ 密钥绝不写进数据库：DB 泄漏但密钥文件不在，密文就是一堆随机字节。
     """
-    env_raw = os.environ.get(KEY_ENV, "").strip()
+    env_raw = os.environ.get(KEY_ENV, "")
     if env_raw:
         key = _parse_key(env_raw)
-        if key is not None:
-            return key
-        logger.error("%s 格式无法识别（需 64 位 hex 或 32 字节 base64），改用文件密钥", KEY_ENV)
+        if key is None:
+            raise RuntimeError(f"{KEY_ENV} 格式无效（需 64 位 hex 或 32 字节 base64）")
+        return key
 
     data_dir = Path(data_dir)
-    data_dir.mkdir(parents=True, exist_ok=True)
     key_file = data_dir / KEY_FILENAME
-    if key_file.is_file():
+
+    def read_key() -> bytes:
         try:
             key = _parse_key(key_file.read_text(encoding="utf-8"))
-            if key is not None:
-                return key
-            logger.error("密钥文件 %s 内容损坏，将重新生成（旧密文将无法解密）", key_file)
-        except OSError as exc:
-            logger.error("读取密钥文件失败 %s: %s", key_file, exc)
+        except FileNotFoundError:
+            raise
+        except (OSError, UnicodeError):
+            raise RuntimeError(f"读取密钥文件失败：{key_file}") from None
+        if key is None:
+            raise RuntimeError(f"密钥文件内容损坏：{key_file}")
+        return key
 
-    key = secrets.token_bytes(32)
-    key_file.write_text(key.hex(), encoding="utf-8")
     try:
-        os.chmod(key_file, 0o600)  # Windows 上是 no-op，Linux 上生效
-    except OSError:
+        return read_key()
+    except FileNotFoundError:
         pass
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_bytes(32)
+    try:
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        try:
+            return read_key()
+        except FileNotFoundError:
+            raise RuntimeError(f"无法读取已存在的密钥文件：{key_file}") from None
+    with os.fdopen(fd, "wb") as key_stream:
+        key_stream.write(key.hex().encode("ascii"))
+        key_stream.flush()
+        os.fsync(key_stream.fileno())
     logger.warning("首次启动：已生成通道配置加密密钥 %s（请与数据库分开备份）", key_file)
     return key
 
@@ -274,11 +290,11 @@ def channel_configured(channel: str, payload: Optional[Dict[str, str]]) -> bool:
 class ChannelConfigStore:
     """channel_config 表的读写门面。所有写入都走这里，保证永远加密。"""
 
-    def __init__(self, conn, lock, data_dir: Path) -> None:
+    def __init__(self, conn, lock, data_dir: Path, *, key: Optional[bytes] = None) -> None:
         self.conn = conn
         self.lock = lock
         self.data_dir = Path(data_dir)
-        self._key: Optional[bytes] = None
+        self._key = key
 
     # ── 密钥（懒加载，避免每次读都碰文件） ──────────────────────────
     @property
@@ -321,15 +337,24 @@ class ChannelConfigStore:
         """合并保存：没传的字段保留原值（编辑时不必重复填 secret）。"""
         if channel not in CHANNEL_SCHEMA:
             raise ValueError(f"不支持的通道：{channel}")
-        existing = self.read(channel) or {}
-        merged = {**existing, **normalize_payload(channel, payload)}
-        err = validate_payload(channel, merged)
-        if err:
-            raise ValueError(err)
         with self.lock, self.conn:
+            self._ensure_writable_row(channel, now_str=now_str)
+            existing = self.read(channel, for_update=True) or {}
+            merged = {**existing, **normalize_payload(channel, payload)}
+            err = validate_payload(channel, merged)
+            if err:
+                raise ValueError(err)
             self.write_payload(channel, merged, now_str=now_str)
             self.conn.commit()
         return merged
+
+    def _ensure_writable_row(self, channel: str, *, now_str: str) -> None:
+        """在同一事务内建立可加锁的行，防止并发首次保存持有间隙锁后争抢插入。"""
+        self.conn.execute(
+            "INSERT INTO channel_config(channel, payload, updated_at) VALUES (?, ?, ?) "
+            "ON DUPLICATE KEY UPDATE channel = channel",
+            (channel, encrypt_json(self.key, {}, aad=channel), now_str),
+        )
 
     def write_payload(self, channel: str, payload: Dict[str, str], *, now_str: str) -> None:
         """加密写入已校验的配置，由调用方管理事务和提交。"""
@@ -343,8 +368,8 @@ class ChannelConfigStore:
             )
 
     # ── 元数据行（不含凭证）：当前启用通道 + 多通道启用列表 ────────
-    def _read_meta(self) -> Dict[str, Any]:
-        row = self._row(META_CHANNEL)
+    def _read_meta(self, *, for_update: bool = False) -> Dict[str, Any]:
+        row = self._row(META_CHANNEL, for_update=for_update)
         if row is None:
             return {}
         try:
@@ -371,9 +396,11 @@ class ChannelConfigStore:
     def save_active_channel(self, channel: str, *, now_str: str) -> None:
         if channel not in CHANNEL_SCHEMA:
             raise ValueError(f"不支持的通道：{channel}")
-        meta = self._read_meta()
-        meta["active_channel"] = channel
-        self._write_meta(meta, now_str=now_str)
+        with self.lock, self.conn:
+            self._ensure_writable_row(META_CHANNEL, now_str=now_str)
+            meta = self._read_meta(for_update=True)
+            meta["active_channel"] = channel
+            self._write_meta(meta, now_str=now_str)
 
     def read_enabled_channels(self) -> Optional[List[str]]:
         """多通道启用列表；None = 从未配置过（调用方按旧逻辑回落）。"""
@@ -389,9 +416,11 @@ class ChannelConfigStore:
             key = str(x or "").strip().lower()
             if key in CHANNEL_SCHEMA and key not in clean:
                 clean.append(key)
-        meta = self._read_meta()
-        meta["enabled_channels"] = clean
-        self._write_meta(meta, now_str=now_str)
+        with self.lock, self.conn:
+            self._ensure_writable_row(META_CHANNEL, now_str=now_str)
+            meta = self._read_meta(for_update=True)
+            meta["enabled_channels"] = clean
+            self._write_meta(meta, now_str=now_str)
         return clean
 
 
@@ -408,6 +437,8 @@ def apply_db_channel_config(cfg: Config, store=None) -> Config:
     from dataclasses import replace
 
     data_dir = cfg.data_dir
+    key = load_or_create_key(data_dir)
+    own = False
     try:
         store_conn = getattr(store, "conn", None) if store is not None else None
         if store_conn is None:
@@ -420,14 +451,15 @@ def apply_db_channel_config(cfg: Config, store=None) -> Config:
         else:
             conn, lock, own = store_conn, getattr(store, "lock"), False
 
-        cc = ChannelConfigStore(conn, lock, data_dir)
+        cc = ChannelConfigStore(conn, lock, data_dir, key=key)
         stored = cc.read_all()
         active = cc.read_active_channel()
-        if own:
-            conn.close()
     except Exception as exc:  # noqa: BLE001 - 配置读不出来不能拖垮启动
         logger.error("读取数据库通道配置失败，全部退回 env：%s", exc)
         return cfg
+    finally:
+        if own:
+            conn.close()
 
     if not stored and not active:
         return cfg

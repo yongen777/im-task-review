@@ -716,7 +716,7 @@ def test_config_encryption_probe_and_restart(config, store, monkeypatch):
             assert overview["config"]["values"]["app_secret"] == "****"
             calls.clear()
             response = client.post(ADMIN + "/test", headers=headers, json={
-                "payload": {"app_secret": "draft-probe-secret", "api_url": "http://draft.test"},
+                "payload": {"app_secret": "draft-probe-secret", "api_url": "http://draft.test", "sag_user": LOGIN},
             })
             assert response.json() == {"connected": True, "checks": {"zdxlz": True, "sag": True}}
             assert calls == [

@@ -56,8 +56,12 @@ def _login(app: FastAPI, username: str, password: str) -> TestClient:
     return c
 
 
+TEST_INITIAL_PASSWORD = "TestStart2026!"
+
+
 def _sub(app: FastAPI, admin: TestClient, username: str) -> int:
-    r = post_verified_admin(admin, {"username": username, "display_name": username})
+    r = post_verified_admin(admin, {"username": username, "display_name": username,
+                                    "password": TEST_INITIAL_PASSWORD})
     assert r.status_code == 200, r.text
     return int(r.json()["account"]["id"])
 
@@ -80,9 +84,9 @@ def _tpl_payload(rid: str, **extra) -> dict:
 def _sub_ready(app: FastAPI, admin: TestClient, username: str) -> tuple:
     """建号 → 返回 (admin_id, 改密后的已登录 client)。业务数据只能由分级管理员建（超管只读）。"""
     aid = _sub(app, admin, username)
-    c = _login(app, username, StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
+    c = _login(app, username, TEST_INITIAL_PASSWORD)
     c.post("/api/admin/change-password",
-           json={"old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+           json={"old_password": TEST_INITIAL_PASSWORD, "new_password": "NewPass@2026"})
     return aid, c
 
 
@@ -198,7 +202,7 @@ def test_cascade_purge_admin_account() -> None:
         assert res["deleted"]["task_template"] >= 1 and res["deleted"]["task_instance"] >= 1
         assert res["deleted"]["submission"] >= 1 and res["deleted"]["upload_ref"] >= 1
         assert res["deleted"]["h5_token"] >= 1 and res["deleted"]["reminder_log"] >= 1
-        assert res["attachments_removed"] == 2  # ok.png + notice/banner.png
+        assert res["attachments_removed"] == 1  # 仅删除提交附件 ok.png
         assert PHONE_Y in res["bindings_removed"] and PHONE_X not in res["bindings_removed"]
 
         # 账号没了，业务数据全清
@@ -216,7 +220,7 @@ def test_cascade_purge_admin_account() -> None:
         assert store.is_phone_activated(PHONE_Y) is False
         # 磁盘：正常附件与通知图已删；越界路径对应的文件必须还在（不许误删）
         assert not (uploads / "2026-11-05" / "ok.png").exists()
-        assert not (uploads / "notice" / "banner.png").exists()
+        assert (uploads / "notice" / "banner.png").is_file()
         # 删除甲后 X 的绑定保留 → 还能从乙名册看到激活
         assert (tmp / "evil.txt").read_bytes() == b"must-survive"
         # 审计留痕
@@ -384,8 +388,8 @@ def test_departments_read_only_for_all_admins() -> None:
         app = _app(store)
         admin = _login(app, "admin", "Admin@2026")
         _sub(app, admin, "sa")
-        sub = _login(app, "sa", StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
-        sub.post("/api/admin/change-password", json={"old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+        sub = _login(app, "sa", TEST_INITIAL_PASSWORD)
+        sub.post("/api/admin/change-password", json={"old_password": TEST_INITIAL_PASSWORD, "new_password": "NewPass@2026"})
 
         for client in (admin, sub):
             assert client.post("/api/admin/departments", json={"name": "市场部"}).status_code == 403

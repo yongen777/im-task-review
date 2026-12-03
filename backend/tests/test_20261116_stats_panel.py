@@ -70,11 +70,11 @@ def _login(app: FastAPI, username: str, password: str) -> TestClient:
 
 
 def _sub_ready(app: FastAPI, admin: TestClient, username: str) -> tuple:
-    aid = int(post_verified_admin(admin, {"username": username, "display_name": username})
-              .json()["account"]["id"])
-    c = _login(app, username, StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
+    created = post_verified_admin(admin, {"username": username, "display_name": username}).json()
+    aid = int(created["account"]["id"])
+    c = _login(app, username, created["initial_password"])
     c.post("/api/admin/change-password",
-           json={"old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+           json={"old_password": created["initial_password"], "new_password": "NewPass@2026"})
     return aid, _login(app, username, "NewPass@2026")
 
 
@@ -608,7 +608,9 @@ def test_frontend_static_contract() -> None:
     assert "全部任务" not in s_code, "⛔ 单任务独占红线：面板严禁出现「全部任务」"
     assert "{deptChildren.length > 0" in s_code, "末级部门（无子级）必须隐藏对比图"
     assert "一键复制未交名单" in s_code and "全部覆盖部门" in s_code
-    assert "年第" in s_code and "周 (" in s_code and "fmtDate(mon)" in s_code, \
+    assert "weekOptions(task.current_period_key)" in s_code
+    week_options = stat.with_name("periodOptions.ts").read_text(encoding="utf-8")
+    assert "${isoYear}年第${isoWeek}周 (${fmtDate(mon)} - ${fmtDate(sun)})" in week_options, \
         "周选择器 label 必须形如 2026年第46周 (11/09 - 11/15)"
     a = app_t.read_text(encoding="utf-8")
     assert "activeTab === 'stats' && !isSuperAdmin" in a, "超管直访统计页也必须拦"

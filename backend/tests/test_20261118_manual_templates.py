@@ -117,7 +117,10 @@ def test_notice_sends_each_uploaded_image_once(ctx, manual):
     paths = ["notice_attach/first.png", "notice_attach/second.webp"]
     (store.data_dir / "notice_attach").mkdir(exist_ok=True)
     for path in paths:
-        Image.new("RGB", (4, 4), "blue").save(store.data_dir / path)
+        asset = store.data_dir / path
+        Image.new("RGB", (4, 4), "blue").save(asset)
+        store.write_audit(username="manual_owner", action="template.asset_upload",
+                          target_type="task_template", target_id=asset.name, detail={"owner_id": original["owner_id"]})
     response = owner.post("/api/admin/templates", json={
         "name": "仅图片通知", "kind": "notice", "period": "day", "is_manual": manual,
         "role_ids": original["role_ids"], "notice_times": [] if manual else ["10:00"], "text_tpl": "",

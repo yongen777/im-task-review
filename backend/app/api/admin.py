@@ -49,7 +49,7 @@ from ..state import (
     calc_resubmit_deadline,
     effective_h5_modules,
     task_attachment_limits,
-    validate_new_password,
+    resolve_notice_image,
     verify_password,
 )
 from ..variable_notice import VariableTableError, config_for as variable_notice_config, summarize_template
@@ -126,8 +126,14 @@ def _check_path_ownership(state: StateStore, admin: Dict[str, Any], path: str) -
     parts = [p for p in path.split("/") if p]
     if len(parts) < 4 or parts[0] != "api" or parts[1] != "admin":
         return None
-    owner_id = int(admin.get("id") or 0)
+    instance_id = None
+    if parts[2] == "instances":
+        try:
+            instance_id = int(parts[3])
+        except ValueError:
+            return None  # 列表下的命名路由由各自的作用域处理
     try:
+        owner_id = int(admin.get("id") or 0)
         with state.lock:
             if parts[2] == "roles":
                 row = state.conn.execute("SELECT owner_id FROM role WHERE role_id = ?", (parts[3],)).fetchone()
@@ -138,11 +144,12 @@ def _check_path_ownership(state: StateStore, admin: Dict[str, Any], path: str) -
                 if row is not None and int(row["owner_id"] or 1) != owner_id:
                     return error_response(403, "FORBIDDEN_OWNER", "该任务模板不属于当前管理员")
             elif parts[2] == "instances":
-                row = state.conn.execute("SELECT owner_id FROM task_instance WHERE id = ?", (int(parts[3]),)).fetchone()
+                row = state.conn.execute("SELECT owner_id FROM task_instance WHERE id = ?", (instance_id,)).fetchone()
                 if row is not None and int(row["owner_id"] or 1) != owner_id:
                     return error_response(403, "FORBIDDEN_OWNER", "该任务实例不属于当前管理员")
     except Exception:
-        return None
+        logger.exception("校验管理端资源归属失败")
+        return error_response(503, "OWNERSHIP_CHECK_FAILED", "权限校验暂时不可用，请稍后重试")
     return None
 
 
@@ -182,7 +189,8 @@ def _check_template_role_scope(
                         403, "PLATFORM_NOT_ALLOWED", "当前账号未被授权该办公软件平台"
                     )
     except Exception:
-        return None
+        logger.exception("校验任务模板角色归属失败")
+        return error_response(503, "OWNERSHIP_CHECK_FAILED", "权限校验暂时不可用，请稍后重试")
     return None
 
 
@@ -341,55 +349,66 @@ def require_session(
 def register_admin_guard(app: FastAPI, state: StateStore) -> None:
     """§16 P2 + R44：服务端层面对 /api/admin/* 统一拦截未登录（返回 401 JSON，不 302）与 must_change=1 状态。"""
 
+    def authorize(request: Request, method: str, path: str) -> Optional[JSONResponse]:
+        def session_error(status, code, message):
+            response = error_response(status, code, message)
+            if path in PERSONAL_INBOX_TOKEN_PATHS:
+                response.headers["Cache-Control"] = "no-store"
+            return response
+
+        sid = request.cookies.get(COOKIE_NAME, "").strip()
+        sess = state.get_admin_session(sid)
+        if not sess:
+            return session_error(401, "UNAUTHORIZED", "未登录或登录已过期")
+        if bool(sess.get("must_change")) and (
+            method,
+            path,
+        ) not in MUST_CHANGE_ALLOWED_ENDPOINTS:
+            return session_error(
+                403, "MUST_CHANGE_PASSWORD", "首次登录必须先修改密码"
+            )
+        # ── 2026-11-04 多管理员分级 ────────────────────────────────
+        admin = _admin_profile(state, sess)
+        if _is_super_admin(admin):
+            # 超管：全局只读 + 账号/通道配置可写；业务写接口一律拒绝
+            if method in ("POST", "PUT", "DELETE", "PATCH") and not (
+                path.startswith(SUPER_ADMIN_WRITE_ALLOW_PREFIXES)
+                or path in SUPER_ADMIN_WRITE_ALLOW_EXACT
+            ):
+                return error_response(
+                    403, "SUPER_ADMIN_READONLY",
+                    "超级管理员仅负责全平台查看与账号分配，业务数据（任务/角色/成员）请由分级管理员账号维护",
+                )
+        else:
+            # 分级管理员：全局通道配置只读给超管；路径里的资源必须属于自己
+            if path.startswith("/api/admin/channel-config"):
+                return error_response(403, "FORBIDDEN", "通道配置仅超级管理员可访问")
+            forbidden = _check_path_ownership(state, admin, path)
+            if forbidden is not None:
+                return forbidden
+        # 成员发布的任务只能经独立只读监管接口访问，禁止旧模板/实例写入口旁路。
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 4 and parts[2] == "templates" and parts[3].lower().startswith("pt_"):
+            return error_response(403, "PORTAL_READONLY", "授权成员任务仅可只读监管")
+        if len(parts) >= 4 and parts[2] == "instances":
+            try:
+                inst_id = int(parts[3])
+            except ValueError:
+                inst_id = None
+            if inst_id is not None:
+                inst = state.get_instance(inst_id)
+                if inst and inst["template_id"].startswith("pt_"):
+                    return error_response(403, "PORTAL_READONLY", "授权成员任务仅可只读监管")
+        return None
+
     @app.middleware("http")
     async def _admin_session_and_must_change_guard(request: Request, call_next):
         path = request.url.path.rstrip("/") or "/"
         method = request.method.upper()
         if path.startswith("/api/admin") and (method, path) != ("POST", "/api/admin/login"):
-            def session_error(status, code, message):
-                response = error_response(status, code, message)
-                if path in PERSONAL_INBOX_TOKEN_PATHS:
-                    response.headers["Cache-Control"] = "no-store"
-                return response
-
-            sid = request.cookies.get(COOKIE_NAME, "").strip()
-            sess = state.get_admin_session(sid)
-            if not sess:
-                return session_error(401, "UNAUTHORIZED", "未登录或登录已过期")
-            if bool(sess.get("must_change")) and (
-                method,
-                path,
-            ) not in MUST_CHANGE_ALLOWED_ENDPOINTS:
-                return session_error(
-                    403, "MUST_CHANGE_PASSWORD", "首次登录必须先修改密码"
-                )
-            # ── 2026-11-04 多管理员分级 ────────────────────────────────
-            admin = _admin_profile(state, sess)
-            if _is_super_admin(admin):
-                # 超管：全局只读 + 账号/通道配置可写；业务写接口一律拒绝
-                if method in ("POST", "PUT", "DELETE", "PATCH") and not (
-                    path.startswith(SUPER_ADMIN_WRITE_ALLOW_PREFIXES)
-                    or path in SUPER_ADMIN_WRITE_ALLOW_EXACT
-                ):
-                    return error_response(
-                        403, "SUPER_ADMIN_READONLY",
-                        "超级管理员仅负责全平台查看与账号分配，业务数据（任务/角色/成员）请由分级管理员账号维护",
-                    )
-            else:
-                # 分级管理员：全局通道配置只读给超管；路径里的资源必须属于自己
-                if path.startswith("/api/admin/channel-config"):
-                    return error_response(403, "FORBIDDEN", "通道配置仅超级管理员可访问")
-                forbidden = _check_path_ownership(state, admin, path)
-                if forbidden is not None:
-                    return forbidden
-            # 成员发布的任务只能经独立只读监管接口访问，禁止旧模板/实例写入口旁路。
-            parts = [p for p in path.split("/") if p]
-            if len(parts) >= 4 and parts[2] == "templates" and parts[3].startswith("pt_"):
-                return error_response(403, "PORTAL_READONLY", "授权成员任务仅可只读监管")
-            if len(parts) >= 4 and parts[2] == "instances" and parts[3].isdigit():
-                inst = state.get_instance(int(parts[3]))
-                if inst and inst["template_id"].startswith("pt_"):
-                    return error_response(403, "PORTAL_READONLY", "授权成员任务仅可只读监管")
+            forbidden = await asyncio.to_thread(authorize, request, method, path)
+            if forbidden is not None:
+                return forbidden
         return await call_next(request)
 
 
@@ -945,8 +964,10 @@ def _probe_channel(channel: str, payload: Dict[str, str], *, notifier: Any = Non
         live = getattr(notifier, "bridge", None)
         # ⚠️ 同一机器人只能维持一条长连接，新连接会把旧连接踢下线。
         #    所以当探测的正是「当前正在跑的那一个」时，直接回报已就绪，绝不再建第二条。
-        if isinstance(live, AibotBridge) and live.is_ready() and live.bot_id == bot_id:
-            return True, "当前通道正在使用该机器人，长连接已就绪（为避免把线上连接踢掉，本次未重复建连）"
+        if isinstance(live, AibotBridge) and live.bot_id == bot_id:
+            if live.is_ready():
+                return True, "当前机器人长连接已就绪"
+            return False, "当前机器人长连接尚未就绪，请稍后再试"
 
         probe = AibotBridge(bot_id, secret, connect_timeout=8.0)
         if not probe.start():
@@ -1101,18 +1122,17 @@ def create_admin_router(
         assert sess is not None
 
         body = await _read_json_body(request)
-        old_password = str(body.get("old_password") or "")
+        old_password = state.normalize_admin_password(str(body.get("old_password") or ""))
         new_password = str(body.get("new_password") or "")
 
         user = state.get_admin_by_id(sess["user_id"])
         if not user or not verify_password(old_password, user["pwd_hash"]):
             return error_response(400, "OLD_PASSWORD_WRONG", "旧密码不正确")
 
-        pwd_err = validate_new_password(new_password)
-        if pwd_err:
-            return error_response(400, "VALIDATION_FAILED", pwd_err)
-
-        state.change_admin_password(sess["user_id"], new_password)
+        try:
+            state.change_admin_password(sess["user_id"], new_password, expected_pwd_hash=user["pwd_hash"])
+        except ValueError as exc:
+            return error_response(400, "VALIDATION_FAILED", str(exc))
         state.write_audit(
             username=sess["username"],
             action="admin.change_password",
@@ -1140,8 +1160,7 @@ def create_admin_router(
         if forbidden is not None:
             return forbidden
         # 2026-11-06 平台口径：传 platform 时卡片统计（角色/成员/模板/今日实例）按该平台过滤
-        return {"ok": True, "items": state.list_admin_accounts(platform=platform),
-                "default_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD}
+        return {"ok": True, "items": state.list_admin_accounts(platform=platform)}
 
     @router.post("/accounts")
     async def create_account(request: Request):
@@ -1153,6 +1172,9 @@ def create_admin_router(
         if forbidden is not None:
             return forbidden
         body = await _read_json_body(request)
+        password = body.get("password")
+        if password is not None and not isinstance(password, str):
+            return error_response(400, "VALIDATION_FAILED", "密码必须为文本")
         try:
             acct = await asyncio.to_thread(
                 state.create_admin_account,
@@ -1162,12 +1184,15 @@ def create_admin_router(
                 allowed_platforms=body.get("allowed_platforms"),
                 actor=sess["username"],
                 require_directory=True,
+                password=password,
             )
         except BizError as exc:
             return biz_error_response(exc)
-        return {"ok": True, "account": acct,
-                "default_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD,
-                "must_change_password": True}
+        initial_password = acct.pop("initial_password")
+        return JSONResponse(
+            {"ok": True, "account": acct, "initial_password": initial_password, "must_change_password": True},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @router.put("/accounts/{admin_id}")
     async def update_account(admin_id: int, request: Request):
@@ -1202,11 +1227,15 @@ def create_admin_router(
         forbidden = _require_super(state, sess)
         if forbidden is not None:
             return forbidden
+        body = await _read_json_body(request)
+        new_password = body.get("new_password")
+        if new_password is not None and not isinstance(new_password, str):
+            return error_response(400, "VALIDATION_FAILED", "密码必须为文本")
         try:
-            res = state.reset_admin_password(admin_id, actor=sess["username"])
+            res = state.reset_admin_password(admin_id, actor=sess["username"], new_password=new_password)
         except BizError as exc:
             return biz_error_response(exc)
-        return {"ok": True, **res, "default_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD}
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
     @router.post("/accounts/{admin_id}/assume")
     async def assume_account(admin_id: int, request: Request, platform: Optional[str] = None):
@@ -1593,7 +1622,8 @@ def create_admin_router(
             if scheduler is None:
                 raise BizError(503, "PUSH_UNAVAILABLE", "调度器未就绪，请稍后重试")
             with state.lock, state.conn:
-                tpl = state.create_template(body, actor=sess["username"], owner_id=owner_id, template_id=template_id)
+                tpl = state.create_template(body, actor=sess["username"], owner_id=owner_id,
+                                            template_id=template_id, check_image_owner=True)
                 prepared = scheduler.push_now_prepare(tpl["template_id"], actor=sess["username"],
                                                        reserve_variable_push=True)
             return tpl, prepared
@@ -1602,7 +1632,8 @@ def create_admin_router(
             if push_on_create and isinstance(spec, dict) and spec.get("variable_notice") is not None:
                 tpl, prep = await asyncio.to_thread(create_and_prepare_variable)
             else:
-                tpl = state.create_template(body, actor=sess["username"], owner_id=owner_id, template_id=template_id)
+                tpl = state.create_template(body, actor=sess["username"], owner_id=owner_id,
+                                            template_id=template_id, check_image_owner=True)
         except BizError as exc:
             return biz_error_response(exc)
         except IntegrityError as exc:
@@ -1680,7 +1711,8 @@ def create_admin_router(
         if _scope_err is not None:
             return _scope_err
         try:
-            tpl = state.update_template(template_id, body, actor=sess["username"], owner_id=int(_admin["id"]))
+            tpl = state.update_template(template_id, body, actor=sess["username"], owner_id=int(_admin["id"]),
+                                        check_image_owner=True)
         except BizError as exc:
             return biz_error_response(exc)
         return {"ok": True, "template": tpl}
@@ -1743,7 +1775,7 @@ def create_admin_router(
         (out_dir / name).write_bytes(raw)
         state.write_audit(
             username=sess["username"], action="template.asset_upload", target_type="task_template",
-            target_id=name, detail={"file_name": filename, "size": len(raw)},
+            target_id=name, detail={"file_name": filename, "size": len(raw), "owner_id": int(sess["user_id"])},
         )
         return {"ok": True, "path": f"notice_attach/{name}", "file_name": filename, "size": len(raw)}
 
@@ -1753,15 +1785,15 @@ def create_admin_router(
         if err is not None:
             return err
         assert sess is not None
-        safe_name = os.path.basename(name or "")
-        if not safe_name:
+        if not name or "/" in name or "\\" in name:
             return error_response(404, "NOT_FOUND", "素材不存在")
-        cfg = getattr(request.app.state, "config", None)
-        data_dir = Path(cfg.data_dir) if cfg is not None else Path(state.data_dir)
-        path = data_dir / "notice_attach" / safe_name
-        if not path.exists() or not path.is_file():
+        path = resolve_notice_image(state.data_dir, f"notice_attach/{name}")
+        if path is None or not path.is_file():
             return error_response(404, "NOT_FOUND", "素材不存在")
-        return FileResponse(str(path))
+        admin = _admin_profile(state, sess)
+        if not _is_super_admin(admin) and not state.can_access_notice_image(path, int(admin["id"])):
+            return error_response(404, "NOT_FOUND", "素材不存在")
+        return FileResponse(path, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     @router.post("/notice-assets/{kind}")
     async def upload_notice_asset(kind: str, request: Request):
@@ -2248,6 +2280,9 @@ def create_admin_router(
         assert sess is not None
 
         body = await _read_json_body(request)
+        admin = _admin_profile(state, sess)
+        if _is_super_admin(admin):
+            return error_response(403, "SUPER_ADMIN_READONLY", "超级管理员不能修改数据快照")
         try:
             snap = state.upsert_data_snapshot(
                 source_key=str(body.get("source_key") or ""),
@@ -2255,6 +2290,7 @@ def create_admin_router(
                 values=body.get("values") or {},
                 note=body.get("note"),
                 updated_by=sess["username"],
+                owner_id=int(admin["id"]),
             )
         except BizError as exc:
             return biz_error_response(exc)
@@ -2400,7 +2436,11 @@ def create_admin_router(
         if err is not None:
             return err
         assert sess is not None
-        return {"ok": True, "items": state.list_roles_of_phone(phone)}
+        admin = _admin_profile(state, sess)
+        scope = {} if _is_super_admin(admin) else {
+            "owner_id": int(admin["id"]), "allowed_platforms": admin["allowed_platforms"],
+        }
+        return {"ok": True, "items": state.list_roles_of_phone(phone, **scope)}
 
     @router.post("/members/{phone}/roles")
     async def assign_member_to_roles(phone: str, request: Request):
@@ -3274,26 +3314,20 @@ def create_admin_router(
         up = state.get_upload_ref(ref)
         if not up:
             return error_response(404, "NOT_FOUND", "附件不存在")
-        # 2026-11-05 多管理员隔离：附件 ref 是随机哈希，但分级管理员不应能跨管理员下载附件（IDOR）。
-        # 归属判定：模板属于自己，或该手机号在自己名下的角色里。不满足一律 404（不泄露存在性）。
-        _admin = _admin_profile(state, sess)
-        if not _is_super_admin(_admin):
-            own_id = int(_admin.get("id") or 0)
-            tpl = state.get_template(str(up.get("template_id") or ""), include_deleted=True) if up.get("template_id") else None
-            owns_tpl = bool(tpl) and int(tpl.get("owner_id") or 0) == own_id
-            if not owns_tpl:
-                with state.lock:
-                    in_own_role = state.conn.execute(
-                        "SELECT 1 FROM member m JOIN role r ON r.role_id = m.role_id "
-                        "WHERE m.phone = ? AND r.owner_id = ? LIMIT 1",
-                        (str(up.get("phone") or ""), own_id),
-                    ).fetchone()
-                if in_own_role is None:
-                    return error_response(404, "NOT_FOUND", "附件不存在")
+        admin = _admin_profile(state, sess)
+        if not _is_super_admin(admin):
+            template_id = up.get("template_id")
+            template = state.get_template(template_id, include_deleted=True) if template_id else None
+            if not template or int(template["owner_id"]) != int(admin["id"]):
+                return error_response(404, "NOT_FOUND", "附件不存在")
         cfg = getattr(request.app.state, "config", None)
-        uploads_dir = cfg.uploads_dir if cfg is not None else (state.data_dir / "uploads")
-        disk_path = uploads_dir / up["rel_path"]
-        if not disk_path.is_file():
+        uploads_dir = cfg.uploads_dir if cfg is not None else state.data_dir / "uploads"
+        try:
+            root = uploads_dir.resolve()
+            disk_path = (root / up["rel_path"]).resolve()
+            if not disk_path.is_relative_to(root) or not disk_path.is_file():
+                return error_response(404, "NOT_FOUND", "附件文件不存在")
+        except (OSError, ValueError, RuntimeError):
             return error_response(404, "NOT_FOUND", "附件文件不存在")
         # 2026-10-28：能在线看的（图片 / PDF / 纯文本）走 inline，浏览器直接打开；
         # 其余（docx/xlsx/zip…）才按附件下载，避免「点开图片却是下载」。
@@ -3303,14 +3337,16 @@ def create_admin_router(
         disposition = "inline" if inline else "attachment"
         # ⚠️ 中文文件名不能直接塞进 header（latin-1 编码会 500），
         # 按 RFC 5987 用 filename*=UTF-8'' 转义，另给 ASCII fallback。
-        raw_name = str(up["file_name"] or "file")
+        raw_name = str(up["file_name"] or "file").replace("\r", "").replace("\n", "")
         ascii_name = raw_name.encode("ascii", "ignore").decode() or "file"
         ascii_name = ascii_name.replace('"', "").replace("\\", "")
         return FileResponse(
             path=str(disk_path),
             media_type=mime,
             headers={
-                "Content-Disposition": f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(raw_name)}"
+                "Content-Disposition": f"{disposition}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(raw_name)}",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
             },
         )
 
@@ -3908,7 +3944,8 @@ def create_admin_router(
         if verr:
             return {"ok": False, "detail": verr, "channel": channel}
 
-        ok, detail = _probe_channel(channel, probe, notifier=_notifier)
+        probe_notifier = _notifiers.get("wecom") if channel in ("wecom", "wecom_aibot") else _notifier
+        ok, detail = _probe_channel(channel, probe, notifier=probe_notifier)
         return {"ok": ok, "detail": detail, "channel": channel}
 
     return router

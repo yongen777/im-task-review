@@ -45,6 +45,25 @@ from .throttle import (  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
+_INTERRUPTED_REMINDER_PREFIX = "INTERRUPTED_NO_RETRY:"
+
+
+def fail_interrupted_reminders(state: StateStore) -> int:
+    """启动调度器前收口旧进程的占位，避免重发可能已送达的消息。"""
+    with state.lock, state.conn:
+        pending = state.conn.execute(
+            "SELECT id FROM reminder_log WHERE result = 'pending' FOR UPDATE"
+        ).fetchall()
+        if not pending:
+            return 0
+        count = state.conn.execute(
+            "UPDATE reminder_log SET result = 'failed', error = ? WHERE result = 'pending'",
+            (_INTERRUPTED_REMINDER_PREFIX + "服务重启前投递中断",),
+        ).rowcount
+    logger.warning("已收口 %d 条重启前中断的提醒投递，禁止自动重发", count)
+    return count
+
+
 DateLike = Union[datetime, date, str]
 PERIOD_DISPLAY_MAP = {"day": "今日", "week": "本周", "month": "本月"}
 
@@ -691,7 +710,7 @@ class Scheduler:
 
     def _resolve_retry_slot(self, idem_key: str, cur_dt: Optional[datetime] = None) -> Optional[int]:
         """幂等与退避门控：
-        - 已 sent/missed/skipped/pending、历史 NO_SESSION_500 或超重试上限 -> 返回 None
+        - 已 sent/missed/skipped/pending、不可补发的中断或无会话失败、超重试上限 -> 返回 None
         - 通用 HTTP_500 至多补发两次；其他失败沿用 MAX_RETRIES 和 RETRY_DELAYS。
 
         2026-11-16 方案B：去掉冗余的 has_sent_reminder 预查（sent ⊂ 循环判定集，一次
@@ -705,7 +724,7 @@ class Scheduler:
             if row["result"] in ("sent", "missed", "skipped", "pending"):
                 return None
             error = str(row.get("error") or "")
-            if error.startswith("NO_SESSION_500:"):
+            if error.startswith(("NO_SESSION_500:", _INTERRUPTED_REMINDER_PREFIX)):
                 return None
             if row["result"] == "failed" and error.startswith("HTTP_500:"):
                 max_retries = min(max_retries, self.HTTP_500_MAX_RETRIES)
@@ -1024,39 +1043,33 @@ class Scheduler:
             completed_at = format_dt(self.now())
             return res, completed_at
 
-        results: List[Tuple[Dict[str, Any], Optional[SendResult], str]] = []
-        with ThreadPoolExecutor(max_workers=delivery_threads()) as pool:
-            futures = [pool.submit(_send_worker, t) for t in tasks]
-            for task, future in zip(tasks, futures):
-                res, completed_at = future.result()
-                if res is not None and res.ok:
-                    breaker.record_success()
-                elif res is None and breaker.is_open():
-                    breaker.record_failure()  # 熔断开启后的剩余任务按失败记账（保持节奏统计）
-                elif (res is not None and not res.ok and res.result != "skipped"
-                      and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))):
-                    breaker.record_failure()
-                if outcomes is not None:
-                    outcomes.append(res)
-                results.append((task, res, completed_at))
-
-        # 2026-11-16 方案B：MySQL 下逐条「INSERT+commit」每条 ~6ms fsync（SQLite 同进程写
-        # 几乎零开销，2665 条批量投递曾从 ~110s 涨到 ~150s）——记账改走**同线程事务段 +
-        # 每 500 条分片提交**：常规路径 fsync 从 2665 次降到 ~6 次；崩溃窗口（已发送未记账
-        # 的最大行数）从单条扩到 ≤500 条，幂等护栏（发送前的查重判断）不受影响。
+        chunk_size = 100
         ok_flags: List[bool] = []
-        n_in_tx = 0
-        with self.state.conn:
-            for t, res, completed_at in results:
-                ok_flags.append(self._record_delivery(t, res, completed_at, stats))
-                if (http500_failures is not None and t.get("manual_retry_target") and res is not None
-                        and not res.ok and res.status_code == 500 and res.retryable and not res.need_activate):
-                    http500_failures.append(t)
-                n_in_tx += 1
-                if n_in_tx >= 500:
-                    self.state.conn.commit()  # 分片落盘（控崩溃窗口）
-                    n_in_tx = 0
-        # `with` 退出时最后一片自动 commit
+        with ThreadPoolExecutor(max_workers=delivery_threads()) as pool:
+            for start in range(0, len(tasks), chunk_size):
+                chunk = tasks[start:start + chunk_size] if len(tasks) > chunk_size else tasks
+                futures = [pool.submit(_send_worker, task) for task in chunk]
+                results: List[Tuple[Optional[SendResult], str]] = []
+                for task, future in zip(chunk, futures):
+                    res, completed_at = future.result()
+                    if res is not None and res.ok:
+                        breaker.record_success()
+                    elif res is None and breaker.is_open():
+                        breaker.record_failure()
+                    elif (res is not None and not res.ok and res.result != "skipped"
+                          and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))):
+                        breaker.record_failure()
+                    if outcomes is not None:
+                        outcomes.append(res)
+                    results.append((res, completed_at))
+
+                # 提交当前分片的结果后再启动下一片，限制已发送但尚未记账的范围。
+                with self.state.lock, self.state.conn:
+                    for task, (res, completed_at) in zip(chunk, results):
+                        ok_flags.append(self._record_delivery(task, res, completed_at, stats))
+                        if (http500_failures is not None and task.get("manual_retry_target") and res is not None
+                                and not res.ok and res.status_code == 500 and res.retryable and not res.need_activate):
+                            http500_failures.append(task)
         return ok_flags
 
     def _manual_500_retry_eligible(self, task: Dict[str, Any]) -> bool:
@@ -1529,8 +1542,8 @@ class Scheduler:
     def _notice_images(self, tpl, period, seq, now_s, values, *, require_available=False):
         """优先使用通知条目中的所有上传图片，再兼容旧字段和旧数据看板。"""
         from .notice_media import asset_path, get_asset
+        from .state import resolve_notice_image
 
-        root = Path(self.state.data_dir).resolve()
         primary = str(tpl.get("attach_image_path") or "").strip()
         spec = tpl.get("spec_json")
         items = spec.get("notice_items") if isinstance(spec, dict) else None
@@ -1547,16 +1560,14 @@ class Scheduler:
                         yield str(path) if path else None, asset["file_name"] if asset else None, asset_id, False
                 if isinstance(item, dict) and item.get("format") in ("file", "image") and item.get("image_path"):
                     rel = str(item["image_path"]).strip()
-                    if re.fullmatch(r"notice_attach/[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp)", rel, re.IGNORECASE):
-                        if (root / rel).resolve().is_relative_to((root / "notice_attach").resolve()):
-                            images.setdefault(rel, item.get("file_caption") or item.get("file_name"))
+                    if resolve_notice_image(self.state.data_dir, rel) is not None:
+                        images.setdefault(rel, item.get("file_caption") or item.get("file_name"))
         if not images and primary:
             images[primary] = tpl.get("attach_image_name")
         if images or emitted:
             for rel, title in images.items():
-                target = (root / rel).resolve()
-                if (target.is_relative_to(root) and target.is_file()
-                        and target.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")):
+                target = resolve_notice_image(self.state.data_dir, rel)
+                if target is not None and target.is_file():
                     yield str(target), title, rel, rel == primary
                 elif require_available:
                     yield None, title, rel, rel == primary
@@ -1568,7 +1579,7 @@ class Scheduler:
         try:
             from .dashboard import render_snapshot_dashboard
 
-            target = root / "dashboards" / f"{tpl['template_id']}_{period}_{seq}.png"
+            target = Path(self.state.data_dir).resolve() / "dashboards" / f"{tpl['template_id']}_{period}_{seq}.png"
             render_snapshot_dashboard(title=f"{tpl['name']} · 数据看板", subtitle=f"{period} · 春促按角色提醒",
                                       data_keys=data_keys, values=values, out_path=str(target),
                                       note=f"数据截至 {now_s} · 数据来源：人工填报")
@@ -2115,11 +2126,11 @@ class Scheduler:
             # 消息渲染（含 H5 链接签发）与幂等占位在主线程完成，worker 只做网络发送。
             # 2026-11-16 方案B：prepare 段改**分片事务**（每 400 实例一批）——逐条借还/逐实例
             # commit 在 MySQL 下每 commit ~6ms fsync，2665 人曾把 prepare 段拖到 23s；
-            # 整批单事务又把崩溃窗口（已发消息的 token 未落盘）放大到全批，取 400 分片平衡。
+            # 每片提交占位和 H5 令牌后，再交给网络投递线程。
             remind_batch: List[Dict[str, Any]] = []
             _pending = [i for i in instances if i["status"] == "pending"]
             for _c0 in range(0, len(_pending), 400):
-                with self.state.conn:
+                with self.state.lock, self.state.conn:
                     for inst in _pending[_c0:_c0 + 400]:
 
                         def _make_remind_msg(instance=inst, template=tpl) -> str:
@@ -2149,7 +2160,7 @@ class Scheduler:
                             task = self._prepare_delivery(
                                 template_id=tpl["template_id"], instance_id=int(inst["id"]), phone=inst["phone"], external_id=ext_id,
                                 kind="remind", planned_str=planned_str, delay_sec=delay_sec, idem_key=idem,
-                                msg_text_fn=_make_remind_msg, cur_dt=cur_dt, now_s=now_s, stats=stats,
+                                msg_text_fn=_make_remind_msg, cur_dt=cur_dt, now_s=now_s, stats=stats, claim=True,
                             )
                             if task is None:
                                 continue

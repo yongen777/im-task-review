@@ -40,7 +40,7 @@ class SagClient:
         self._base = base if base.endswith("/api/v1") else f"{base}/api/v1"
         self._user = user
         self._http = http if http is not None else httpx.Client(
-            timeout=httpx.Timeout(30.0, connect=3.0), trust_env=False,
+            timeout=httpx.Timeout(30.0, connect=3.0), trust_env=False, follow_redirects=False,
         )
         self._owns_http = http is None
         self._token: str | None = None

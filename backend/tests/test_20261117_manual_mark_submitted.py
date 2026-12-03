@@ -44,7 +44,7 @@ def ctx(tmp_path):
     def sub(username):
         response = post_verified_admin(admin, {"username": username, "display_name": username})
         assert response.status_code == 200, response.text
-        first_password = StateStore.DEFAULT_SUB_ADMIN_PASSWORD
+        first_password = response.json()["initial_password"]
         client = login(username, first_password)
         changed = client.post("/api/admin/change-password", json={
             "old_password": first_password, "new_password": "Sub@2026Ready",

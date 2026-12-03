@@ -195,7 +195,7 @@ class ZdxlzChannel:
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
-        self._client = http_client or (httpx.Client(timeout=10.0) if httpx is not None else None)
+        self._client = http_client or (httpx.Client(timeout=10.0, follow_redirects=False) if httpx is not None else None)
         self._owns_client = http_client is None and self._client is not None
         self._clock_fn = clock_fn
         self._token_lock = threading.RLock()
@@ -242,12 +242,12 @@ class ZdxlzChannel:
                 },
             )
             if resp.status_code != 200:
-                raise ChannelError(f"获取 token 失败: HTTP {resp.status_code} {resp.text}")
+                raise ChannelError(f"获取 token 失败: HTTP {resp.status_code}")
 
             payload = resp.json()
             token = str(payload.get("access_token") or "").strip()
             if not token:
-                raise ChannelError(f"获取 token 响应缺失 access_token: {resp.text}")
+                raise ChannelError("获取 token 响应缺失 access_token")
 
             expires_in = int(payload.get("expires_in") or 7200)
             self._access_token = token

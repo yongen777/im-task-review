@@ -6,7 +6,7 @@
 
 做法：
   1. 建（或复用）一个分级管理员账号（用户名与显示名由命令行显式指定，双平台授权）；
-     初始密码走系统默认（Hds22999!）+ must_change=1（首次登录强制改密）。
+     生成随机初始口令 + must_change=1（首次登录强制改密）。
   2. 把历史业务数据（role / member / task_template / task_instance）owner_id 从 1 改挂到它名下。
   3. admin 保持 super_admin，历史数据即以该分级管理员的名义存在。
 
@@ -61,7 +61,7 @@ def main() -> int:
             )
             admin_id = int(acct["id"])
             print(f"[1/2] 已创建分级管理员 {args.username}（id={admin_id}），"
-                  f"初始密码 {StateStore.DEFAULT_SUB_ADMIN_PASSWORD}，首次登录须改密")
+                  f"初始密码 {acct['initial_password']}，首次登录须改密")
 
         # 2) 历史数据改挂
         res = store.transfer_owner(admin_id, actor="admin")

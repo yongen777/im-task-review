@@ -3,11 +3,6 @@ import { ShieldCheck, AlertCircle, LogIn, CalendarCheck2 } from 'lucide-react';
 import { api, plainError, setCsrfToken } from '../lib/api';
 import { useToast } from '../lib/toast';
 
-/**
- * P2-3: 两个密码框均使用 type="text" + style="-webkit-text-security: disc"
- */
-const MASKED_INPUT_STYLE = { WebkitTextSecurity: 'disc' } as unknown as React.CSSProperties;
-
 interface LoginResponse {
   ok: boolean;
   username: string;
@@ -102,15 +97,10 @@ export const LoginPage: React.FC = () => {
 
             <div>
               <label className="font-semibold text-slate-700 block mb-1">登录密码</label>
-              {/* P2-3: type="text" + style="-webkit-text-security: disc" */}
-              <input
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                style={MASKED_INPUT_STYLE}
+              <input type="password" autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入登录密码（新建分级管理员初始密码 Hds22999!）"
+                placeholder="请输入登录密码"
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-xs text-slate-800 outline-none focus:bg-white focus:border-blue-500 font-medium"
               />
             </div>

@@ -8,6 +8,8 @@ import os
 import tempfile
 import time
 import unittest
+import pytest
+
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -113,6 +115,15 @@ class _DirectPublicClient:
 
 
 class TestStage2B(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def enable_legacy_bind_for_registration_tests(self, request, monkeypatch):
+        if request.node.name in {
+            "test_app_events_three_paths_and_three_guardrails",
+            "test_rebind_same_phone_returns_already_same",
+            "test_h5_registration_not_imported_rejected",
+        }:
+            monkeypatch.setenv("IMT_ENABLE_LEGACY_H5_BIND", "1")
+
     def setUp(self) -> None:
         self._orig_env = dict(os.environ)
         self._tmp = tempfile.TemporaryDirectory()

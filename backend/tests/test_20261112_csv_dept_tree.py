@@ -32,7 +32,6 @@ from admin_test_helpers import post_verified_admin
 from app.api.admin import create_admin_router, register_admin_guard  # noqa: E402
 from app.state import StateStore  # noqa: E402
 
-PWD = StateStore.DEFAULT_SUB_ADMIN_PASSWORD
 PHONE_A = "13600001111"
 PHONE_B = "13600002222"
 
@@ -66,8 +65,8 @@ def _sub(app: FastAPI, username: str, platforms: Optional[List[str]] = None) -> 
         body["allowed_platforms"] = platforms
     r = post_verified_admin(admin, body)
     assert r.status_code == 200, r.text
-    c = _login(app, username, PWD)
-    c.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+    c = _login(app, username, r.json()["initial_password"])
+    c.post("/api/admin/change-password", json={"old_password": r.json()["initial_password"], "new_password": "NewPass@2026"})
     return c
 
 

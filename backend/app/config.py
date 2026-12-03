@@ -146,9 +146,9 @@ class Config:
     admin_port: int
     public_base_url: str
     app_id: str = ""
-    app_secret: str = ""
-    encrypt_key: str = ""
-    verify_token: str = ""
+    app_secret: str = field(default="", repr=False)
+    encrypt_key: str = field(default="", repr=False)
+    verify_token: str = field(default="", repr=False)
     api_base: str = "https://imtwo.zdxlz.com"
     data_dir: Path = Path("data")
     # 2026-10-30 通道可切：zdxlz（量子密信，现状）| wecom（企业微信自建应用，迁移目标）
@@ -156,19 +156,19 @@ class Config:
     # 企业微信自建应用三件套（由企业管理员创建应用后提供；缺任意一项则通道不可用）
     wecom_corpid: str = ""
     wecom_agentid: str = ""
-    wecom_secret: str = ""
+    wecom_secret: str = field(default="", repr=False)
     # 2026-10-30 回调接收：管理后台「接收消息」里填的 Token / EncodingAESKey（43 位）
-    wecom_token: str = ""
-    wecom_aes_key: str = ""
+    wecom_token: str = field(default="", repr=False)
+    wecom_aes_key: str = field(default="", repr=False)
     # OAuth2 网页授权回跳地址（P3 阶段用；可信域名未配前不启用）
     wecom_oauth_redirect: str = ""
     # 2026-10-30 企业微信「智能机器人」长连接（微信侧无域名/可信 IP 要求，绕开自建应用的回调域名死锁）：
     # 凭证只有 BotID + Secret 两样；同一机器人只能有一条长连接。
     wecom_bot_id: str = ""
-    wecom_bot_secret: str = ""
+    wecom_bot_secret: str = field(default="", repr=False)
     # 2026-11-10 企微「导入即激活」：智能机器人 MCP 通讯录 apikey（后台-机器人-MCP 配置；
     # 关联机器人+授权用户个人信息，只进 env，不落日志）。缺省时 MCP 反查关闭。
-    wecom_mcp_apikey: str = ""
+    wecom_mcp_apikey: str = field(default="", repr=False)
     # 2026-11-11 密信组织架构选择器：根部门 id（从任意部门 dept/parents 链末尾取；
     # 当前组织实测 = 中国电信股份有限公司四川分公司）。未配置时 /org/departments 返回明确提示。
     org_root_dept_id: str = ""

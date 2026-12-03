@@ -50,9 +50,10 @@ def _login(app: FastAPI, username: str, password: str) -> TestClient:
 
 
 def _sub_ready(app: FastAPI, admin: TestClient, username: str) -> tuple:
-    aid = int(post_verified_admin(admin, {"username": username, "display_name": username}).json()["account"]["id"])
-    c = _login(app, username, StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
-    c.post("/api/admin/change-password", json={"old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "NewPass@2026"})
+    created = post_verified_admin(admin, {"username": username, "display_name": username}).json()
+    aid = int(created["account"]["id"])
+    c = _login(app, username, created["initial_password"])
+    c.post("/api/admin/change-password", json={"old_password": created["initial_password"], "new_password": "NewPass@2026"})
     return aid, _login(app, username, "NewPass@2026")
 
 

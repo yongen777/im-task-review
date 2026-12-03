@@ -60,9 +60,9 @@ def ctx(tmp_path):
         client.headers["X-CSRF-Token"] = login.json()["csrf_token"]
         return client
 
-    first = owner_login(StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
+    first = owner_login(created.json()["initial_password"])
     changed = first.post("/api/admin/change-password", json={
-        "old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "Sub@2026Ready"})
+        "old_password": created.json()["initial_password"], "new_password": "Sub@2026Ready"})
     assert changed.status_code == 200, changed.text
     owner = owner_login("Sub@2026Ready")
 
@@ -353,9 +353,9 @@ def test_instance_detail_rejects_cross_owner_access(ctx, dataset, monkeypatch):
     assert created.status_code == 200, created.text
     other_id = created.json()["account"]["id"]
     assert other_id != owner_id
-    first = _login(ctx, "refined_other", StateStore.DEFAULT_SUB_ADMIN_PASSWORD)
+    first = _login(ctx, "refined_other", created.json()["initial_password"])
     changed = first.post("/api/admin/change-password", json={
-        "old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD, "new_password": "Other@2026Ready"})
+        "old_password": created.json()["initial_password"], "new_password": "Other@2026Ready"})
     assert changed.status_code == 200, changed.text
     other = _login(ctx, "refined_other", "Other@2026Ready")
 

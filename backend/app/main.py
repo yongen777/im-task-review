@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
+import signal
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -22,7 +24,7 @@ from .api.h5 import create_h5_router
 from .channels.zdxlz import ZdxlzChannel
 from .channel_config import ChannelConfigStore, apply_db_channel_config
 from .config import Config, NowFn, default_now
-from .scheduler import NotifierProtocol, Scheduler, ZdxlzImageSender, run_upload_cleanup_loop
+from .scheduler import NotifierProtocol, Scheduler, ZdxlzImageSender, fail_interrupted_reminders, run_upload_cleanup_loop
 from .state import StateStore
 
 logger = logging.getLogger(__name__)
@@ -38,12 +40,45 @@ def load_admin_index_html() -> str:
     return "<!DOCTYPE html><html><body><h1>IMTask Admin</h1></body></html>"
 
 
+class SensitiveLogFilter(logging.Filter):
+    _query_secret = re.compile(
+        r"""(?i)(\b(?:corpsecret|access_token|apikey|client_secret|token)=)[^&#\s"'<>]+"""
+    )
+
+    @classmethod
+    def redact(cls, text: str) -> str:
+        return cls._query_secret.sub(r"\g<1>***", text)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = self.redact(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = self.redact(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self.redact(record.stack_info)
+        return True
+
+
 def setup_logging(config: Config) -> None:
     """§12 结构化日志，按天切分到 data/logs/im_task.log。"""
     config.logs_dir.mkdir(parents=True, exist_ok=True)
     log_file = config.logs_dir / "im_task.log"
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     root = logging.getLogger()
+    redactor = next((f for f in root.filters if isinstance(f, SensitiveLogFilter)), None)
+    if redactor is None:
+        redactor = SensitiveLogFilter()
+        root.addFilter(redactor)
     if root.handlers:
+        # 子 logger 的记录传播时会直接交给 handler。
+        for handler in root.handlers:
+            handler.addFilter(redactor)
         return
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -59,8 +94,9 @@ def setup_logging(config: Config) -> None:
     stream_handler = logging.StreamHandler()
     stream_handler.setFormatter(fmt)
 
-    root.addHandler(file_handler)
-    root.addHandler(stream_handler)
+    for handler in (file_handler, stream_handler):
+        handler.addFilter(redactor)
+        root.addHandler(handler)
 
 
 def _register_healthz(
@@ -120,6 +156,8 @@ def create_apps(
     channel: Optional[ZdxlzChannel] = None,
     notifier: Optional[NotifierProtocol] = None,
     now_fn: NowFn = default_now,
+    *,
+    manage_kb_lifespan: bool = True,
 ) -> Tuple[FastAPI, FastAPI, StateStore, ZdxlzChannel]:
     """创建同进程共享状态的双 FastAPI 实例：(public_app, admin_app, state, channel)。"""
     cfg = config or Config.from_env()
@@ -131,7 +169,12 @@ def create_apps(
     # 2026-10-30 通道配置向导：DB 里配过就用 DB（加密存储），没配过照样用 env —— 现网零变化。
     # ⛔ 只在这里合并一次：配置改动重启后生效，不做热更新（避免运行中换凭证导致半截状态）。
     if channel is None and state is None:
-        cfg = apply_db_channel_config(cfg, store)
+        try:
+            cfg = apply_db_channel_config(cfg, store)
+        except Exception:
+            with contextlib.suppress(Exception):
+                store.close()
+            raise
     chan = channel or ZdxlzChannel(cfg)
     # 2026-11-10 方案A（导入即激活）：装配官方通讯录客户端（phone→union_id 反查）。
     # ⛔ 只在**生产引导路径**（未注入 state/channel）装配，避免测试/联调环境意外发起真实网络请求；
@@ -159,6 +202,7 @@ def create_apps(
     # 构建 platform -> notifier 注册表；enabled_channels 决定实际投递哪些平台。
     # 单通道测试注入 notifier 时 registry 为空，Scheduler 退回旧逻辑，历史用例不受影响。
     notifiers: dict = {}
+    channel_clients: dict = {}
     if notifier is not None:
         active_notifier: NotifierProtocol = notifier
     else:
@@ -203,6 +247,7 @@ def create_apps(
             enabled_platforms = [p for p in fallback if p in notifiers]
         if not enabled_platforms and notifiers:
             enabled_platforms = list(notifiers.keys())
+        channel_clients = dict(notifiers)
         notifiers = {p: notifiers[p] for p in enabled_platforms}
         active_platform = "wecom" if _channel in ("wecom", "wecom_aibot") else _channel
         active_notifier = notifiers.get(active_platform) or (next(iter(notifiers.values())) if notifiers else chan)
@@ -252,7 +297,8 @@ def create_apps(
     kb_management = KnowledgeManagement(kb_settings, kb_repository, kb_bot, kb_config)
 
     public_app = FastAPI(
-        title="IMTask Public Service", version="1.2.0", lifespan=kb_bot.lifespan if kb_bot else None,
+        title="IMTask Public Service", version="1.2.0",
+        lifespan=kb_bot.lifespan if kb_bot is not None and manage_kb_lifespan else None,
     )
     admin_app = FastAPI(title="IMTask Admin Service", version="1.2.0", lifespan=kb_management.lifespan)
     admin_app.state.kb_management = kb_management
@@ -266,6 +312,8 @@ def create_apps(
     public_app.state.store = store
     public_app.state.channel = chan
     public_app.state.scheduler = scheduler
+    public_app.state.channel_clients = channel_clients
+    public_app.state.kb_bot = kb_bot
 
     admin_app.state.config = cfg
     admin_app.state.store = store
@@ -344,43 +392,117 @@ async def _scheduler_loop(scheduler: Scheduler, stop_event: asyncio.Event) -> No
             pass
 
 
+class _ManagedUvicornServer(uvicorn.Server):
+    """信号由双端口启动协程统一接管，兼容不同版本的 Uvicorn。"""
+
+    def install_signal_handlers(self) -> None:
+        pass
+
+    def capture_signals(self):
+        return contextlib.nullcontext()
+
+
 async def serve_dual_ports(config: Optional[Config] = None) -> None:
     """在同一事件循环内同时监听业务端口 (IMT_PUBLIC_PORT) 与管理后台端口 (IMT_ADMIN_PORT)，并启动 30s 调度循环。"""
     cfg = config or Config.from_env()
-    public_app, admin_app, store, chan = create_apps(cfg)
+    public_app, admin_app, store, chan = create_apps(cfg, manage_kb_lifespan=False)
     scheduler: Scheduler = public_app.state.scheduler
     from .data_inbox_notice import fail_interrupted_pushes
-    await asyncio.to_thread(fail_interrupted_pushes, store)
 
     pub_cfg = uvicorn.Config(
         app=public_app,
         host="0.0.0.0",
         port=cfg.public_port,
         log_level="info",
+        access_log=False,
+        timeout_graceful_shutdown=15,
     )
     adm_cfg = uvicorn.Config(
         app=admin_app,
         host="0.0.0.0",
         port=cfg.admin_port,
         log_level="info",
+        timeout_graceful_shutdown=15,
     )
 
-    pub_server = uvicorn.Server(pub_cfg)
-    adm_server = uvicorn.Server(adm_cfg)
+    pub_server = _ManagedUvicornServer(pub_cfg)
+    adm_server = _ManagedUvicornServer(adm_cfg)
     stop_event = asyncio.Event()
-    sched_task = asyncio.create_task(_scheduler_loop(scheduler, stop_event))
-    cleanup_task = asyncio.create_task(run_upload_cleanup_loop(store, stop_event))
+    loop = asyncio.get_running_loop()
+    registered_signals = []
+    sched_task = cleanup_task = None
+    server_tasks = ()
+
+    def request_stop() -> None:
+        stop_event.set()
+        pub_server.should_exit = adm_server.should_exit = True
+
+    def fallback_signal_handler(_signum, _frame) -> None:
+        loop.call_soon_threadsafe(request_stop)
+
+    async def close_resource(name, resource) -> None:
+        try:
+            await asyncio.to_thread(resource.close)
+        except Exception:
+            logger.exception("停止服务时关闭 %s 失败", name)
 
     try:
-        await asyncio.gather(pub_server.serve(), adm_server.serve())
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            try:
+                loop.add_signal_handler(sig, request_stop)
+            except NotImplementedError:
+                signal.signal(sig, fallback_signal_handler)
+                registered_signals.append((sig, previous, False))
+            else:
+                registered_signals.append((sig, previous, True))
+
+        await asyncio.to_thread(fail_interrupted_pushes, store)
+        await asyncio.to_thread(fail_interrupted_reminders, store)
+        if not stop_event.is_set():
+            sched_task = asyncio.create_task(_scheduler_loop(scheduler, stop_event))
+            cleanup_task = asyncio.create_task(run_upload_cleanup_loop(store, stop_event))
+            server_tasks = (
+                asyncio.create_task(pub_server.serve()),
+                asyncio.create_task(adm_server.serve()),
+            )
+            await asyncio.wait(server_tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        stop_event.set()
-        sched_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sched_task
-        await cleanup_task
-        chan.close()
-        store.close()
+        request_stop()
+        server_results = await asyncio.gather(*server_tasks, return_exceptions=True)
+        if sched_task is not None:
+            try:
+                done, _ = await asyncio.wait((sched_task,), timeout=30)
+                if not done:
+                    # 取消 to_thread 的协程无法停止实际投递线程，资源仍需保留到这一轮退出。
+                    logger.warning("调度停机等待已超过 30 秒，继续等待当前轮次结束")
+                await sched_task
+            except (Exception, asyncio.CancelledError):
+                logger.exception("等待调度停止失败")
+        if cleanup_task is not None:
+            try:
+                await cleanup_task
+            except (Exception, asyncio.CancelledError):
+                logger.exception("等待附件清理停止失败")
+
+        closed = {id(chan)}
+        for platform, client in public_app.state.channel_clients.items():
+            if id(client) not in closed:
+                closed.add(id(client))
+                await close_resource(platform, client)
+        await close_resource("量子密信通道", chan)
+        if public_app.state.kb_bot is not None:
+            await close_resource("知识库机器人", public_app.state.kb_bot)
+        await close_resource("数据库连接池", store)
+
+        for sig, previous, via_loop in reversed(registered_signals):
+            if via_loop:
+                loop.remove_signal_handler(sig)
+            signal.signal(sig, previous)
+
+    for result in server_results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 if __name__ == "__main__":

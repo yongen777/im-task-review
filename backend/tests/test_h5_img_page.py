@@ -111,7 +111,7 @@ class H5ImgPageTest(unittest.TestCase):
             {
                 "name": "带名图模板", "kind": "notice", "period": "day",
                 "role_ids": [rid], "remind_at": "08:15", "notice_times": ["08:15"], "text_tpl": "今日通知",
-                "attach_image": True, "attach_image_path": "img_attach/a.png",
+                "attach_image": True, "attach_image_path": "notice_attach/a.png",
                 "attach_image_name": "上午上门情况统计图",
                 "enabled": True,
             },

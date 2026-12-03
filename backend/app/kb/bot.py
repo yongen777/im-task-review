@@ -66,8 +66,13 @@ class KnowledgeBot:
         try:
             yield
         finally:
-            await asyncio.to_thread(self._executor.shutdown)
+            await asyncio.to_thread(self.close)
+
+    def close(self) -> None:
+        self._executor.shutdown()
+        try:
             self.sag.close()
+        finally:
             self.channel.close()
 
     def enqueue(self, event_id: str, user_id: str, union_id: str, question: str) -> bool:

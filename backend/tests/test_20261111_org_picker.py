@@ -124,10 +124,10 @@ def _sa_ready(app: FastAPI, username: str = "sa") -> TestClient:
     rr = post_verified_admin(admin, {"username": username, "display_name": username})
     assert rr.status_code == 200, rr.text
     c = TestClient(app)
-    r = c.post("/api/admin/login", json={"username": username, "password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD})
+    r = c.post("/api/admin/login", json={"username": username, "password": rr.json()["initial_password"]})
     assert r.status_code == 200, r.text
     c.headers.update({"X-CSRF-Token": r.json()["csrf_token"]})
-    cp = c.post("/api/admin/change-password", json={"old_password": StateStore.DEFAULT_SUB_ADMIN_PASSWORD,
+    cp = c.post("/api/admin/change-password", json={"old_password": rr.json()["initial_password"],
                                                     "new_password": "NewPass@2026"})
     assert cp.status_code == 200, cp.text
     return _login(app, username, "NewPass@2026")
