@@ -17,7 +17,9 @@ from mysql_testbank import TEST_CFG_BASE
 
 from app.channels.zdxlz import SendResult, ZdxlzChannel, encrypt_event_payload
 from app.config import Config, KnowledgeBotConfig
-from app.kb.sag import SagClient
+from app.channels.plain_text import render_markdown
+from app.kb.bot import KnowledgeBot
+from app.kb.sag import CitationDocument, SagClient
 from app.kb.storage import KnowledgeBotStore
 from app.main import create_apps
 from app.state import StateStore
@@ -99,7 +101,7 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
         return SendResult(True, "sent")
 
     monkeypatch.setattr(SagClient, "ask", search)
-    monkeypatch.setattr(SagClient, "citation_filenames", lambda *_: {1: "合成参考.pdf"})
+    monkeypatch.setattr(SagClient, "citation_documents", lambda *_: {1: CitationDocument("d1", "合成参考.pdf")})
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
     monkeypatch.setenv("IMT_ALLOW_PLAIN_EVENT", "1")
     role = store.create_role("量密专属")
@@ -175,7 +177,7 @@ def test_callback_short_id_is_independent_of_send_app_id(config, store, monkeypa
 
     monkeypatch.setattr(ZdxlzChannel, "send_text", send)
     monkeypatch.setattr(SagClient, "ask", lambda *_: sag_response())
-    monkeypatch.setattr(SagClient, "citation_filenames", lambda *_: {})
+    monkeypatch.setattr(SagClient, "citation_documents", lambda *_: {})
     role = store.create_role("短 ID 回调")
     add_member(store, role["role_id"], "13800000001", "user-test")
     public, _, _, main_channel = create_apps(replace(config, kb=kb), store)
@@ -357,10 +359,10 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
 
     def filenames(self, source_id, citations):
         looked_up.append((source_id, [citation["chunk_id"] for citation in citations]))
-        return {citations[0]["n"]: f"合成来源-{source_id}.pdf"}
+        return {citations[0]["n"]: CitationDocument("d1", f"合成来源-{source_id}.pdf")}
 
     monkeypatch.setattr(SagClient, "ask", ask)
-    monkeypatch.setattr(SagClient, "citation_filenames", filenames)
+    monkeypatch.setattr(SagClient, "citation_documents", filenames)
     role = store.create_role("跨两个信源")
     add_member(store, role["role_id"], "13800000001", "user-test")
     sent = []
@@ -387,6 +389,78 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
             assert looked_up == [("s1", ["chunk-1"]), ("s2", ["chunk-2"])]
     finally:
         channel.close()
+
+
+def test_markdown_plain_text_preserves_document_structure_and_literal_code():
+    markdown = (
+        "# Title\n\n"
+        "**Bold and _nested_**; ~~old~~; R&D; `x ** y`.\n\n"
+        "3. Parent\n   - Child\n4. Next\n\n"
+        "> A quote\n> over two lines\n\n"
+        "| Field | Value |\n| :--- | ---: |\n| Range | **10** |\n\n"
+        "[Guide](https://example.com/guide) and ![Diagram](diagram.png).\n\n"
+        "```python\nvalue = '[1]'\n  indented\n```"
+    )
+    assert render_markdown(markdown) == (
+        "Title\n\nBold and nested; old; R&D; x ** y.\n\n"
+        "3. Parent\n\n   • Child\n4. Next\n\n"
+        "│ A quote\n│ over two lines\n\n"
+        "Field │ Value\nRange │ 10\n\n"
+        "Guide (https://example.com/guide) and Diagram.\n\n"
+        "value = '[1]'\n  indented"
+    )
+
+
+def test_only_structured_claims_produce_one_reference_list(monkeypatch):
+    sag = SagClient("http://sag.test", LOGIN)
+    bot = KnowledgeBot(None, sag, None)
+    looked_up = []
+    citations = [
+        {"n": n, "kind": "internal", "source_id": "s1", "mapped": n != 7}
+        for n in (1, 2, 3, 4, 5, 6, 7)
+    ]
+    output = (
+        "主张 [2] 与重复 [2]，另一个主张 [1]。另外 `[3]` 和 \\[4] 是字面量。"
+        "另有 [5](https://example.com) 和未映射的编号 [7]。\n\n"
+        "[2]: https://untrusted.example/duplicate\n\n"
+        + "文字" * 750 + " [6]"
+    )
+    monkeypatch.setattr(sag, "iter_ask", lambda *_: iter([(["s1"], {"output": output, "citations": citations})]))
+
+    def documents(source_id, claims):
+        looked_up.append((source_id, [claim["n"] for claim in claims]))
+        return {1: CitationDocument("doc", "Source.pdf"), 2: CitationDocument("doc", "Source.pdf")}
+
+    monkeypatch.setattr(sag, "citation_documents", documents)
+    try:
+        answer, sources = bot._retrieve("question", ["s1"])
+    finally:
+        sag.close()
+    assert sources == ["s1"] and looked_up == [("s1", [1, 2])]
+    assert "主张 [1] 与重复 [1]，另一个主张 [2]" in answer
+    assert "[3] 和 [4] 是字面量" in answer
+    assert "untrusted.example" not in answer
+    assert answer.count("参考文档\n") == 1
+    assert answer.endswith("…\n\n参考文档\n[1] [2] Source.pdf")
+
+
+def test_identically_named_documents_keep_distinct_attribution(monkeypatch):
+    sag = SagClient("http://sag.test", LOGIN)
+    bot = KnowledgeBot(None, sag, None)
+    response = {"output": "One [1]. Two [2].", "citations": [
+        {"kind": "internal", "n": 1, "source_id": "s1"},
+        {"kind": "internal", "n": 2, "source_id": "s2"},
+    ]}
+    monkeypatch.setattr(sag, "iter_ask", lambda *_: iter([(["s1", "s2"], response)]))
+    monkeypatch.setattr(sag, "citation_documents", lambda _, claims: {
+        claims[0]["n"]: CitationDocument("same-local-id", "Policy.pdf"),
+    })
+    try:
+        answer, sources = bot._retrieve("question", ["s1", "s2"])
+    finally:
+        sag.close()
+    assert sources == ["s1", "s2"]
+    assert answer.endswith("参考文档\n[1] Policy.pdf\n[2] Policy.pdf")
 
 
 def test_admin_overview_grants_and_csrf(config, store, monkeypatch):
@@ -463,6 +537,7 @@ def agent_sse(scope, output="合成回答[1]", citations=None, *, actual_sources
 
 def test_sag_agent_consumes_scoped_sse_and_deletes_its_thread():
     requests = []
+    saved_agents = [{"id": "shared", "is_default": True}]
 
     def respond(request):
         path = request.url.path
@@ -472,8 +547,14 @@ def test_sag_agent_consumes_scoped_sse_and_deletes_its_thread():
             assert body == {"name": LOGIN}
             return httpx.Response(200, json={"access_token": "mock-token"})
         assert request.headers["Authorization"] == "Bearer mock-token"
-        if path.endswith("/agents/default"):
-            return httpx.Response(200, json={"id": "agent-1"})
+        if path.endswith("/agents"):
+            if request.method == "GET":
+                return httpx.Response(200, json=saved_agents)
+            assert request.method == "POST"
+            assert body["persona"]["system_prompt"]
+            assert "temperature" not in body["persona"]
+            saved_agents.append({"id": "agent-1", **body})
+            return httpx.Response(201, json=saved_agents[-1])
         if path.endswith("/threads"):
             return httpx.Response(201, json={"id": "temporary-thread"})
         if path.endswith("/ask"):
@@ -491,9 +572,12 @@ def test_sag_agent_consumes_scoped_sse_and_deletes_its_thread():
             sag.ask("空授权范围", [])
         assert not requests
         result = sag.ask("合成两跳问题", ["s1", "s2"])
+        sag.ask("合成两跳问题", ["s1", "s2"])
+        SagClient("http://sag.test:8000", LOGIN, http=http).ask("合成两跳问题", ["s1", "s2"])
     assert result["output"] == "合成回答[1]"
     assert result["citations"][0]["source_id"] == "s2"
     assert requests[-1][:2] == ("DELETE", "/api/v1/agents/agent-1/threads/temporary-thread")
+    assert [method for method, path, _ in requests if path == "/api/v1/agents"] == ["GET", "POST", "GET"]
 
 
 def test_sag_401_relogin_uses_exact_config_and_explicit_multi_source_scope():
@@ -507,6 +591,8 @@ def test_sag_401_relogin_uses_exact_config_and_explicit_multi_source_scope():
             assert payload == {"name": LOGIN}
             count = sum(p.endswith("/auth/login") for p, _, _ in tried)
             return httpx.Response(200, json={"access_token": f"token-{count}"})
+        if path.endswith("/agents") and request.method == "GET":
+            return httpx.Response(200, json=[])
         if path.endswith("/ask"):
             if headers["Authorization"] == "Bearer token-1":
                 return httpx.Response(401)
@@ -540,6 +626,8 @@ def test_agent_stream_rejects_scope_violations_and_cleans_up(stream_args):
         path = request.url.path
         if path.endswith("/auth/login"):
             return httpx.Response(200, json={"access_token": "mock-token"})
+        if path.endswith("/agents") and request.method == "GET":
+            return httpx.Response(200, json=[])
         if path.endswith("/ask"):
             return httpx.Response(200, text=agent_sse(["s1"], **stream_args),
                                   headers={"Content-Type": "text/event-stream"})
@@ -577,11 +665,11 @@ def test_sag_maps_agent_citations_to_scoped_graph_and_outline_documents():
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as http:
         sag = SagClient("http://sag.test:8000", LOGIN, http=http)
-        assert sag.citation_filenames("s1", [
+        assert sag.citation_documents("s1", [
             {"n": 1, "event_refs": [{"id": "e1"}]},
             {"n": 2, "chunk_id": "c2"},
             {"n": 3, "event_refs": [{"id": "e3"}]},
-        ]) == {1: "合成图谱.pdf", 2: "合成大纲.pdf"}
+        ]) == {1: CitationDocument("d1", "合成图谱.pdf"), 2: CitationDocument("d2", "合成大纲.pdf")}
 
 
 def test_kb_configuration_is_opt_in_and_reads_only_its_own_environment(monkeypatch):
@@ -604,6 +692,8 @@ def test_sag_agent_limit_splits_only_the_authorized_scope():
         path = request.url.path
         if path.endswith("/auth/login"):
             return httpx.Response(200, json={"access_token": "mock-token"})
+        if path.endswith("/agents") and request.method == "GET":
+            return httpx.Response(200, json=[])
         if path.endswith("/ask"):
             scope = json.loads(request.content)["source_ids"]
             searched.append(scope)

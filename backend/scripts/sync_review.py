@@ -87,6 +87,11 @@ def sync_backend() -> None:
     agents_doc = WS / "AGENTS.md"
     if agents_doc.is_file():
         (REPO / agents_doc.name).write_bytes(scrub(agents_doc.read_text(encoding="utf-8")).encode("utf-8"))
+    requirements = WS / "requirements.txt"
+    if requirements.is_file():
+        (REPO / "backend" / requirements.name).write_bytes(
+            scrub(requirements.read_text(encoding="utf-8")).encode("utf-8")
+        )
 
 
 def git_changed() -> list[str]:

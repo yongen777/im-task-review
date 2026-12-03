@@ -4,16 +4,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
+from ..channels.plain_text import render_markdown
 from ..channels.zdxlz import ZdxlzChannel
 from ..config import Config, is_valid_public_base_url
 from ..state import StateStore
-from .sag import SagClient, validate_citations
+from .sag import CitationDocument, SagClient, validate_citations
 from .storage import KnowledgeBotStore
 
 logger = logging.getLogger(__name__)
@@ -21,9 +21,29 @@ _DENIED = "您好，您的知识库问答权限尚未开通，请联系管理员
 _UNAVAILABLE = "知识库暂时无法完成查询，请稍后再试。"
 _NO_MATCH = "暂未在您有权限的知识库中找到相关内容。可以换个问法再试。"
 _MAX_PENDING = 64
-_CITATION_MARKER = re.compile(r"\[([0-9]{1,6})\](?!\()")
-_MARKDOWN_BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
-_MARKDOWN_HEADING = re.compile(r"^ {0,3}#{1,6}[ \t]+", re.MULTILINE)
+_ANSWER_LIMIT = 1400
+
+
+def _visible_answer(answer: str, allowed: set[int] | None = None) -> tuple[str, list[int]]:
+    """只记录限长后的完整引用，保留代码与被转义的普通方括号。"""
+    retained: dict[int, None] = {}
+    parts: list[str] = []
+    remaining = _ANSWER_LIMIT
+    # CommonMark 会将输入的 NUL 转成 U+FFFD，NUL 仅可能来自渲染器的引用回调。
+    for index, segment in enumerate(answer.split("\0")):
+        reference = index % 2 == 1
+        if reference and allowed is not None and int(segment) not in allowed:
+            continue
+        text = f"[{segment}]" if reference else segment
+        if len(text) > remaining:
+            if not reference:
+                parts.append(text[:remaining])
+            return "".join(parts).rstrip() + "…", list(retained)
+        parts.append(text)
+        remaining -= len(text)
+        if reference:
+            retained[int(segment)] = None
+    return "".join(parts), list(retained)
 
 
 class KnowledgeBot:
@@ -131,48 +151,52 @@ class KnowledgeBot:
             citations = {citation["n"]: citation for citation in response["citations"]}
             if len(citations) != len(response["citations"]):
                 raise ValueError("SAG Agent returned ambiguous citation numbers")
-            output = _MARKDOWN_HEADING.sub("", _MARKDOWN_BOLD.sub(r"\1", response["output"]))
             renumbered: dict[int, int] = {}
 
-            def replace_marker(match: re.Match[str]) -> str:
-                old_number = int(match[1])
-                if old_number not in citations:
+            def replace_marker(old_number: int) -> str:
+                citation = citations.get(old_number)
+                if citation is None or citation.get("mapped") is False:
                     return ""
                 if old_number not in renumbered:
                     number = len(selected_citations) + 1
                     renumbered[old_number] = number
-                    selected_citations[number] = {**citations[old_number], "n": number}
-                return f"[{renumbered[old_number]}]"
+                    selected_citations[number] = {**citation, "n": number}
+                return f"\0{renumbered[old_number]}\0"
 
-            answer = _CITATION_MARKER.sub(replace_marker, output).strip()
+            answer = render_markdown(response["output"], numbered_reference=replace_marker)
             if renumbered:
                 grounded_answers.append(answer)
             elif not uncited_answer:
                 uncited_answer = answer
 
-        answer = "\n\n".join(grounded_answers) or uncited_answer
-        if len(answer) > 1400:
-            answer = re.sub(r"\[[0-9]*$", "", answer[:1400]).rstrip() + "…"
+        combined = "\n\n".join(grounded_answers) or uncited_answer
+        _, visible_numbers = _visible_answer(combined)
         evidence_by_source: dict[str, list[dict]] = {}
-        visible_numbers = dict.fromkeys(int(match[1]) for match in _CITATION_MARKER.finditer(answer))
         for number in visible_numbers:
             citation = selected_citations[number]
             evidence_by_source.setdefault(citation["source_id"], []).append(citation)
 
-        filenames: dict[int, str] = {}
+        documents: dict[int, CitationDocument] = {}
         for source_id, evidence in evidence_by_source.items():
             try:
-                filenames.update(self.sag.citation_filenames(source_id, evidence))
+                documents.update(self.sag.citation_documents(source_id, evidence))
             except Exception:
                 continue
-        references: dict[str, list[str]] = {}
+        references: dict[tuple[str, str], tuple[str, list[int]]] = {}
         for number in visible_numbers:
-            name = " ".join(filenames.get(number, "").split())[:100]
+            document = documents.get(number)
+            if document is None:
+                continue
+            name = " ".join(document.filename.split())[:100]
             if name:
-                references.setdefault(name, []).append(f"[{number}]")
-        if references:
+                key = (selected_citations[number]["source_id"], document.id)
+                references.setdefault(key, (name, []))[1].append(number)
+        displayed = list(references.values())[:5]
+        answer, _ = _visible_answer(combined, {n for _, numbers in displayed for n in numbers})
+        answer = answer.strip()
+        if displayed:
             answer += "\n\n参考文档\n" + "\n".join(
-                f"{' '.join(markers)} {name}" for name, markers in list(references.items())[:5]
+                " ".join([*(f"[{n}]" for n in numbers), name]) for name, numbers in displayed
             )
         return answer, sorted(evidence_by_source)
 
