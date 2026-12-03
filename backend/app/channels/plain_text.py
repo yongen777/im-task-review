@@ -11,6 +11,7 @@ from markdown_it.tree import SyntaxTreeNode
 
 _BRACKET_NUMBER = re.compile(r"\[([0-9]{1,6})\]")
 _REFERENCE_LABEL = re.compile(r"[0-9]{1,6}")
+_BREAK_TAG = re.compile(r"<br[ \t\n]*(?:/[ \t\n]*)?>", re.IGNORECASE | re.ASCII)
 
 
 def _reserve_numbered_references(state: StateCore) -> None:
@@ -34,9 +35,20 @@ def _numbered_reference(state: StateInline, silent: bool) -> bool:
     return True
 
 
+def _break_tag(state: StateInline, silent: bool) -> bool:
+    match = _BREAK_TAG.match(state.src, state.pos, state.posMax)
+    if not match:
+        return False
+    if not silent:
+        state.push("hardbreak", "br", 0)
+    state.pos = match.end()
+    return True
+
+
 _MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
 _MARKDOWN.core.ruler.before("inline", "reserve_numbered_references", _reserve_numbered_references)
 _MARKDOWN.inline.ruler.after("image", "numbered_reference", _numbered_reference)
+_MARKDOWN.inline.ruler.before("html_inline", "break_tag", _break_tag)
 
 
 def render_markdown(

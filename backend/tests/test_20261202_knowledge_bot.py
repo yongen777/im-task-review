@@ -411,6 +411,22 @@ def test_markdown_plain_text_preserves_document_structure_and_literal_code():
     )
 
 
+def test_markdown_renders_break_tags_and_preserves_literal_examples():
+    markdown = (
+        "first<BR>second<br />third<Br\t/ >fourth\n\n"
+        "| A | B |\n| --- | --- |\n| one<br/>two | three<BR >four |\n\n"
+        "Literal `<br>`, escaped \\<br>, and entity &lt;br&gt;.\n\n"
+        "```html\na<br>b<BR />\n```\n\n"
+        "    c<br>d"
+    )
+    assert render_markdown(markdown) == (
+        "first\nsecond\nthird\nfourth\n\n"
+        "A │ B\none two │ three four\n\n"
+        "Literal <br>, escaped <br>, and entity <br>.\n\n"
+        "a<br>b<BR />\n\nc<br>d"
+    )
+
+
 def test_only_structured_claims_produce_one_reference_list(monkeypatch):
     sag = SagClient("http://sag.test", LOGIN)
     bot = KnowledgeBot(None, sag, None)
@@ -578,6 +594,52 @@ def test_sag_agent_consumes_scoped_sse_and_deletes_its_thread():
     assert result["citations"][0]["source_id"] == "s2"
     assert requests[-1][:2] == ("DELETE", "/api/v1/agents/agent-1/threads/temporary-thread")
     assert [method for method, path, _ in requests if path == "/api/v1/agents"] == ["GET", "POST", "GET"]
+
+
+def test_sag_agent_updates_outdated_prompt_and_reuses_the_existing_agent():
+    from app.kb.sag import _ENTERPRISE_AGENT_NAME, _ENTERPRISE_SYSTEM_PROMPT
+
+    original_persona = {"system_prompt": "Previous prompt", "greeting": "Existing greeting", "tools": ["get_time"]}
+    existing = {"id": "enterprise", "name": _ENTERPRISE_AGENT_NAME, "persona": original_persona}
+    requests = []
+
+    def respond(request):
+        path = request.url.path
+        requests.append((request.method, path))
+        if path.endswith("/auth/login"):
+            return httpx.Response(200, json={"access_token": "mock-token"})
+        if path == "/api/v1/agents":
+            assert request.method == "GET"
+            return httpx.Response(200, json=[
+                {"id": "default", "name": _ENTERPRISE_AGENT_NAME, "is_default": True,
+                 "persona": {"system_prompt": _ENTERPRISE_SYSTEM_PROMPT}},
+                existing,
+            ])
+        if path == "/api/v1/agents/enterprise":
+            assert request.method == "PATCH"
+            payload = json.loads(request.content)
+            assert payload == {"persona": {**original_persona, "system_prompt": _ENTERPRISE_SYSTEM_PROMPT}}
+            existing.update(payload)
+            return httpx.Response(200, json=existing)
+        if path == "/api/v1/agents/enterprise/threads":
+            return httpx.Response(201, json={"id": "thread"})
+        if path == "/api/v1/agents/enterprise/threads/thread/ask":
+            return httpx.Response(200, text=agent_sse(["s1"]), headers={"Content-Type": "text/event-stream"})
+        assert request.method == "DELETE" and path == "/api/v1/agents/enterprise/threads/thread"
+        return httpx.Response(200, json={"ok": True})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        sag = SagClient("http://sag.test", LOGIN, http=http)
+        sag.ask("合成问题", ["s1"])
+        sag.ask("另一轮合成问题", ["s1"])
+        SagClient("http://sag.test", LOGIN, http=http).ask("重新连接后的合成问题", ["s1"])
+
+    assert requests.count(("GET", "/api/v1/agents")) == 2
+    assert requests.count(("PATCH", "/api/v1/agents/enterprise")) == 1
+    assert requests.index(("PATCH", "/api/v1/agents/enterprise")) < requests.index(
+        ("POST", "/api/v1/agents/enterprise/threads"),
+    )
+    assert requests.count(("POST", "/api/v1/agents/enterprise/threads")) == 3
 
 
 def test_sag_401_relogin_uses_exact_config_and_explicit_multi_source_scope():
