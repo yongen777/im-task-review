@@ -24,6 +24,7 @@ from .pipeline import (
     match_greeting_reply,
     validate_api_key,
 )
+from .qalog import KbQaLogger, QaTrace
 from .sag import CitationDocument, RetrievedEvidence, SagClient, validate_citations
 from .settings import KnowledgeSettings, channel_config, valid_api_url
 from .storage import KnowledgeBotStore, MemberScope
@@ -83,6 +84,12 @@ def _render_unbounded(answer: str, allowed: set[int] | None = None) -> tuple[str
     return "".join(parts), list(retained)
 
 
+def _error_tag(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTPStatusError:{error.response.status_code}"
+    return type(error).__name__
+
+
 def _log_failure(operation: str, error: Exception) -> None:
     status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
     logger.warning("%s失败，异常类型=%s HTTP状态=%s", operation, type(error).__name__, status)
@@ -109,6 +116,7 @@ class KnowledgeBot:
         max_pending: int = _MAX_PENDING,
         cache_ttl_seconds: int = 600,
         public_base_url: str = "",
+        qa_logger: KbQaLogger | None = None,
     ) -> None:
         self.channel = channel
         self.sag = sag
@@ -119,6 +127,7 @@ class KnowledgeBot:
         self._max_workers = max(2, int(max_workers))
         self._max_pending = max(self._max_workers, int(max_pending))
         self._public_base_url = (public_base_url or "").strip().rstrip("/")
+        self._qa_logger = qa_logger
         self._cache = ExactAnswerCache(ttl_seconds=cache_ttl_seconds)
         self._send_bucket = TokenBucket(25.0, burst=8)
         self._lock = threading.Lock()
@@ -159,7 +168,11 @@ class KnowledgeBot:
                     try:
                         self.sag.close()
                     finally:
-                        self.channel.close()
+                        try:
+                            self.channel.close()
+                        finally:
+                            if self._qa_logger is not None:
+                                self._qa_logger.close()
 
     def queue_depth(self) -> int:
         """当前排队或正在处理的请求数。"""
@@ -248,59 +261,105 @@ class KnowledgeBot:
 
     def _answer_and_send(self, event_hash: str, user_id: str, union_id: str, question: str) -> None:
         active_key = None
+        trace = QaTrace(req=event_hash[:12], q_len=len(question), question=question)
         try:
             try:
                 member = self.repository.member(user_id, union_id)
                 # 同一在册成员可能分别用 userId 和 union_id 触发回调。
                 reply = _DENIED
+                trace.outcome = "denied"
                 if member is not None:
+                    trace.user_phone = member.phone
                     with self._lock:
                         if member.phone not in self._active_users:
                             active_key = member.phone
                             self._active_users.add(active_key)
-                    reply = self._reply(member, user_id, union_id, question) if active_key else _RATE_LIMITED
+                    if active_key:
+                        reply = self._reply(member, user_id, union_id, question, trace=trace)
+                    else:
+                        trace.outcome = "rate_limited"
+                        reply = _RATE_LIMITED
             except Exception as error:
                 _log_failure("知识库查询", error)
+                trace.outcome = "error"
+                trace.err = _error_tag(error)
                 reply = _UNAVAILABLE
 
+            t_reply = time.monotonic()
             try:
                 self._send_text_throttled(user_id, union_id, reply, f"kb-{event_hash}")
             except Exception as error:
                 _log_failure("知识库机器人回复发送", error)
+                if not trace.err:
+                    trace.err = f"send:{_error_tag(error)}"
+            finally:
+                trace.reply_ms = max(0, int(round((time.monotonic() - t_reply) * 1000.0)))
         finally:
             if active_key is not None:
                 with self._lock:
                     self._active_users.remove(active_key)
+            if self._qa_logger is not None:
+                try:
+                    self._qa_logger.record(trace)
+                except Exception:
+                    pass
 
-    def _reply(self, member: MemberScope, user_id: str, union_id: str, question: str) -> str:
+    def _reply(
+        self, member: MemberScope, user_id: str, union_id: str, question: str,
+        *, trace: QaTrace | None = None,
+    ) -> str:
         sources = self.repository.allowed_sources(member, self._catalog())
+        if trace is not None:
+            trace.sources = len(sources)
         if not sources:
+            if trace is not None:
+                trace.outcome = "denied"
             return _DENIED
         if len(question) > 4000:
+            if trace is not None:
+                trace.outcome = "too_long"
             return "问题过长，请缩短到 4000 字以内再试。"
         greeting = match_greeting_reply(question)
         if greeting is not None:
+            if trace is not None:
+                trace.outcome = "greeting"
+                trace.mode = "shortcut"
             return greeting
 
         revision_before = self._cache.revision
         cached = self._cache.get(question, sources)
         answer = cached
         if answer is None:
-            answer = (self._retrieve_direct_rag(question, sources) if self._llm is not None
-                      else self._retrieve(question, sources))
+            if trace is not None:
+                trace.mode = "direct" if self._llm is not None else "agent"
+            answer = (self._retrieve_direct_rag(question, sources, trace=trace) if self._llm is not None
+                      else self._retrieve(question, sources, trace=trace))
+        elif trace is not None:
+            trace.outcome = "cache_hit"
+            trace.mode = "shortcut"
         used_sources = list(answer.used_sources) if answer else sources
         current = self.repository.member(user_id, union_id)
         if (current is None or current.phone != member.phone
                 or self.repository.allowed_sources(current, used_sources) != used_sources
                 or not set(used_sources).issubset(self._catalog())):
+            if trace is not None:
+                trace.outcome = "denied"
             return _DENIED
         if answer is None:
+            if trace is not None and trace.outcome not in {"rejected_rerank", "rejected_llm", "rejected_no_citation", "rejected_empty"}:
+                trace.outcome = "rejected_empty"
             return _NO_MATCH
         if cached is None:
             self._cache.put(question, sources, answer, expected_revision=revision_before)
-        return self._format_answer_with_refs(answer, question=question, owner_phone=current.phone)
+            if trace is not None:
+                trace.outcome = "answered"
+        if trace is not None:
+            trace.docs = [name for name, _ in answer.references[:5]]
+        return self._format_answer_with_refs(answer, question=question, owner_phone=current.phone, trace=trace)
 
-    def _format_answer_with_refs(self, answer: CachedAnswer, *, question: str = "", owner_phone: str = "") -> str:
+    def _format_answer_with_refs(
+        self, answer: CachedAnswer, *, question: str = "", owner_phone: str = "", trace: QaTrace | None = None,
+    ) -> str:
         def reference_text(refs: tuple[tuple[str, tuple[int, ...]], ...], numbers: set[int]) -> str:
             lines = []
             for name, refs_numbers in refs:
@@ -331,6 +390,8 @@ class KnowledgeBot:
                 link = f"{self._public_base_url}/h5/kb-answer#{token}"
                 suffix = f"\n\n内容较长，完整回答请查看：\n{link}"
                 body_limit = min(_SNAPSHOT_PREVIEW_LIMIT, _ANSWER_LIMIT - len(suffix))
+                if trace is not None:
+                    trace.h5_snap = True
             except Exception as error:
                 _log_failure("保存知识库完整回答快照", error)
 
@@ -341,11 +402,14 @@ class KnowledgeBot:
         body, visible, _ = _visible_answer(answer.marked_answer, allowed, limit=max(0, body_limit - ref_budget))
         return body.strip() + reference_text(displayed, set(visible)) + suffix
 
-    def _select_evidence(self, question: str, candidates: list[RetrievedEvidence]) -> list[RetrievedEvidence]:
+    def _select_evidence(
+        self, question: str, candidates: list[RetrievedEvidence], *, trace: QaTrace | None = None,
+    ) -> list[RetrievedEvidence]:
         """Rerank 精排与降级安全：仅在 Rerank 成功返回时应用 rerank_min_score 硬拒答。"""
         if not candidates:
             return []
         if self._rerank is not None:
+            t_rr = time.monotonic()
             try:
                 docs = [
                     f"{item.filename or item.source_name} {item.heading}\n{item.content}".strip()
@@ -354,24 +418,40 @@ class KnowledgeBot:
                 ranked = self._rerank.rerank(question, docs, top_n=_EVIDENCE_TOP_N)
             except Exception as error:
                 _log_failure("知识库 Rerank 精排", error)
+                if trace is not None:
+                    trace.rr_fallback = True
+                    trace.err = trace.err or f"rerank:{_error_tag(error)}"
             else:
+                if trace is not None and ranked:
+                    trace.top_rr = ranked[0][1]
                 selected: list[RetrievedEvidence] = []
                 for idx, score in ranked:
                     if 0 <= idx < len(candidates) and score >= self._rerank_min_score:
                         selected.append(candidates[idx])
                 return selected[:_EVIDENCE_TOP_N]
+            finally:
+                if trace is not None:
+                    trace.rerank_ms = max(0, int(round((time.monotonic() - t_rr) * 1000.0)))
         # 未配置 Rerank 或 Rerank 异常降级：不套用 rerank_min_score，防止分数量纲不同误拒。
         return candidates[:_EVIDENCE_TOP_N]
 
     def _retrieve_direct_rag(
-        self, question: str, sources: list[str],
+        self, question: str, sources: list[str], *, trace: QaTrace | None = None,
     ) -> CachedAnswer | None:
         assert self._llm is not None
+        t_search = time.monotonic()
         candidates = self.sag.search_sections(question, sources, top_k=_RETRIEVE_TOP_K)
+        if trace is not None:
+            trace.search_ms = max(0, int(round((time.monotonic() - t_search) * 1000.0)))
+            trace.cand_n = len(candidates)
         if not candidates:
+            if trace is not None:
+                trace.outcome = "rejected_empty"
             return None
-        evidence = self._select_evidence(question, candidates)
+        evidence = self._select_evidence(question, candidates, trace=trace)
         if not evidence:
+            if trace is not None:
+                trace.outcome = "rejected_rerank"
             return None
 
         evidence_blocks: list[str] = []
@@ -382,8 +462,13 @@ class KnowledgeBot:
             header = " · ".join(label_parts) if label_parts else f"资料 {idx}"
             evidence_blocks.append(f"[{idx}] {header}\n{item.content}")
 
+        t_llm = time.monotonic()
         raw_output = self._llm.synthesize(question, evidence_blocks)
+        if trace is not None:
+            trace.llm_ms = max(0, int(round((time.monotonic() - t_llm) * 1000.0)))
         if not raw_output:
+            if trace is not None:
+                trace.outcome = "rejected_llm"
             return None
 
         renumbered: dict[int, int] = {}
@@ -402,6 +487,8 @@ class KnowledgeBot:
         rendered = render_markdown(raw_output, numbered_reference=replace_marker)
         _, all_numbers = _render_unbounded(rendered)
         if not all_numbers:
+            if trace is not None:
+                trace.outcome = "rejected_no_citation"
             return None
         references: dict[tuple[str, str], tuple[str, list[int]]] = {}
         for num in all_numbers:
@@ -414,7 +501,10 @@ class KnowledgeBot:
             tuple(sorted({item.source_id for item in evidence})),
         )
 
-    def _retrieve(self, question: str, sources: list[str]) -> CachedAnswer | None:
+    def _retrieve(
+        self, question: str, sources: list[str], *, trace: QaTrace | None = None,
+    ) -> CachedAnswer | None:
+        t_agent = time.monotonic()
         grounded_answers: list[str] = []
         selected_citations: dict[int, dict] = {}
         used_sources: set[str] = set()
@@ -447,6 +537,8 @@ class KnowledgeBot:
                 uncited_answer = answer
                 uncited_scope = scope
 
+        if trace is not None:
+            trace.llm_ms = max(0, int(round((time.monotonic() - t_agent) * 1000.0)))
         combined = "\n\n".join(grounded_answers) or uncited_answer
         if not combined.strip():
             return None
@@ -524,4 +616,5 @@ def configure_knowledge_bot(
         max_pending=kb.max_pending,
         cache_ttl_seconds=kb.cache_ttl_seconds,
         public_base_url=settings.config.public_base_url,
+        qa_logger=KbQaLogger(settings.config.logs_dir, salt=kb.app_id),
     )

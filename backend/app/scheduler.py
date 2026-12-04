@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
 from .channels.zdxlz import SendResult
 from .config import SHANGHAI_TZ, NowFn, canonical_part, default_now, format_dt, get_branding, parse_dt, resolve_logs_dir
 from .h5log import cleanup_old_h5_logs
+from .kb.qalog import cleanup_old_kb_qa_logs
 from .notice_media import MEDIA_DELIVERY, cleanup_inbox_assets
 from .state import (  # calc_resubmit_deadline 在此处 re-export：旧用例与文档都从 scheduler 导入
     NO_DEADLINE_SENTINEL,
@@ -124,6 +125,7 @@ def cleanup_retained_data(state: StateStore) -> dict[str, int]:
             _inbox_archive_files(data_dir / "data_inbox"), (now - timedelta(days=days)).timestamp(),
         )),
         ("h5_access_logs", "IMT_RETAIN_H5_LOG_DAYS", 30, lambda days: cleanup_old_h5_logs(resolve_logs_dir(data_dir), days)),
+        ("kb_qa_logs", "IMT_RETAIN_H5_LOG_DAYS", 30, lambda days: cleanup_old_kb_qa_logs(resolve_logs_dir(data_dir), days)),
     )
     counts = {}
     for name, env, default, cleanup in jobs:
