@@ -188,6 +188,8 @@ class H5AccessLogMiddleware:
         error_json: Optional[bytearray] = None
         metadata = scope.setdefault(H5_ACCESS_META, {})
         path = str(scope.get("path") or "/")
+        if path.startswith("/api/kb/answer/"):
+            path = "/api/kb/answer/***"
         tz = SHANGHAI_TZ
         started_at = datetime.now(tz)
         ts = started_at.strftime("%Y-%m-%d %H:%M:%S.") + f"{started_at.microsecond // 1000:03d}"
@@ -198,6 +200,8 @@ class H5AccessLogMiddleware:
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             raw_qs = scope.get("query_string") or b""
             qs = _mask_qs(bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs))
+            if path in {"/api/kb/answer", "/api/kb/answer/***", "/h5/kb-answer"}:
+                qs = ""
             target = f"{path}?{qs}" if qs else path
             line = (
                 f"{ts} | {_log_field(remote_ip)} | {str(scope.get('method') or 'GET')} {_log_field(target)} | "

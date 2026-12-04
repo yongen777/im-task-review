@@ -139,7 +139,7 @@ export function KnowledgeBotView() {
     Object.entries(payload).some(([key, value]) => {
       const field = config.fields.find(item => item.key === key);
       if (!field) return false;
-      if (field.secret) return Boolean(value.trim());
+      if (field.secret) return Boolean(value.trim()) || (!field.required && value === '' && Boolean(config.values[key]));
       return value.trim() !== (config.values[key] ?? '');
     })));
   const storedScope = data?.scopes[sourceId] ?? defaultScope;
@@ -205,7 +205,18 @@ export function KnowledgeBotView() {
     }
   }
 
+  function validateConfigDraft(requireAll: boolean) {
+    const missing = config?.fields.find(field =>
+      field.required && !field.secret && (requireAll || payload[field.key] !== undefined)
+      && !(payload[field.key] ?? config.values[field.key] ?? '').trim(),
+    );
+    if (!missing) return true;
+    setConfigError(`缺少必填项：${missing.label}`);
+    return false;
+  }
+
   async function saveConfig() {
+    if (!validateConfigDraft(enabled)) return;
     setConfigAction('save');
     setConfigError('');
     setProbe(null);
@@ -226,6 +237,7 @@ export function KnowledgeBotView() {
   }
 
   async function testConnection() {
+    if (!validateConfigDraft(true)) return;
     setConfigAction('test');
     setConfigError('');
     setProbe(null);
@@ -263,15 +275,42 @@ export function KnowledgeBotView() {
   }
 
   function configField(field: BotConfig['fields'][number]) {
+    const savedValue = config?.values[field.key] || '';
+    const keyCleared = field.secret && !field.required && payload[field.key] === '';
     return (
-      <label key={field.key} className="block space-y-1 text-xs font-semibold text-slate-700">
-        <span>{field.label}{field.required && <span className="ml-1 text-rose-600">*</span>}</span>
-        <input type={field.secret ? 'password' : 'text'} autoComplete={field.secret ? 'new-password' : 'off'}
-          className={input} disabled={busy}
-          placeholder={field.secret ? (config?.values[field.key] || '请输入') : undefined}
-          value={payload[field.key] ?? (field.secret ? '' : config?.values[field.key] ?? '')}
-          onChange={event => { setProbe(null); setPayload(values => ({ ...values, [field.key]: event.target.value })); }} />
-      </label>
+      <div key={field.key} className="space-y-1">
+        <label className="block space-y-1 text-xs font-semibold text-slate-700">
+          <span>{field.label}{field.required && <span className="ml-1 text-rose-600">*</span>}</span>
+          <input type={field.secret ? 'password' : 'text'} autoComplete={field.secret ? 'new-password' : 'off'}
+            className={input} disabled={busy}
+            placeholder={field.secret ? (keyCleared ? '保存后清空' : savedValue || '请输入') : undefined}
+            value={payload[field.key] ?? (field.secret ? '' : savedValue)}
+            onChange={event => {
+              const nextValue = event.target.value;
+              setProbe(null);
+              setPayload(values => {
+                if (field.secret && nextValue === '') {
+                  const next = { ...values };
+                  delete next[field.key];
+                  return next;
+                }
+                return { ...values, [field.key]: nextValue };
+              });
+            }} />
+        </label>
+        {field.secret && !field.required && savedValue && (
+          <button type="button" className="text-xs font-semibold text-blue-700" disabled={busy}
+            onClick={() => {
+              setProbe(null);
+              setPayload(values => {
+                const next = { ...values };
+                if (keyCleared) delete next[field.key];
+                else next[field.key] = '';
+                return next;
+              });
+            }}>{keyCleared ? '撤销清空' : '清空已保存密钥'}</button>
+        )}
+      </div>
     );
   }
 
@@ -302,7 +341,7 @@ export function KnowledgeBotView() {
           <section className={`${panel} ${view === 'config' ? '' : 'hidden'}`}>
             <div>
               <h3 className="text-sm font-bold text-slate-900">机器人配置</h3>
-              <p className="mt-1 text-xs text-slate-500">凭据留空时沿用已保存的值。保存后重启服务生效。</p>
+              <p className="mt-1 text-xs text-slate-500">凭据未编辑时沿用已保存的值。保存后重启服务生效。</p>
             </div>
             <form onSubmit={event => { event.preventDefault(); if (!busy && configDirty && !draft) void saveConfig(); }}
               className="space-y-4">

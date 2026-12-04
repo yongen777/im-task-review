@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS kb_question_log (
 _CREATE_SNAPSHOT = """
 CREATE TABLE IF NOT EXISTS kb_answer_snapshot (
     token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    owner_phone VARCHAR(32) NOT NULL DEFAULT '',
+    source_ids_json JSON NOT NULL,
     question TEXT NOT NULL,
     answer_text MEDIUMTEXT NOT NULL,
     references_json JSON NOT NULL,
@@ -81,6 +83,18 @@ class KnowledgeBotStore:
                 conn.execute(_CREATE_SCOPE)
                 conn.execute(_CREATE_LOG)
                 conn.execute(_CREATE_SNAPSHOT)
+                snapshot_columns = {row["name"]: row["nullable"] for row in conn.execute(
+                    "SELECT COLUMN_NAME AS name, IS_NULLABLE AS nullable FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = 'kb_answer_snapshot'"
+                ).fetchall()}
+                if "owner_phone" not in snapshot_columns:
+                    conn.execute("ALTER TABLE kb_answer_snapshot ADD owner_phone VARCHAR(32) NOT NULL DEFAULT ''")
+                if "source_ids_json" not in snapshot_columns:
+                    # MySQL 5.7 的 JSON 列不支持 DEFAULT，先补齐旧行再收紧约束。
+                    conn.execute("ALTER TABLE kb_answer_snapshot ADD source_ids_json JSON NULL")
+                if snapshot_columns.get("source_ids_json") != "NO":
+                    conn.execute("UPDATE kb_answer_snapshot SET source_ids_json = '[]' WHERE source_ids_json IS NULL")
+                    conn.execute("ALTER TABLE kb_answer_snapshot MODIFY source_ids_json JSON NOT NULL")
                 old_log = conn.execute(
                     "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
                     "AND table_name = 'kb_question_log' AND column_name = 'question_length'"
@@ -194,13 +208,27 @@ class KnowledgeBotStore:
                 conn.commit()
                 return None
             phone = bindings[0]["phone"]
-            rows = conn.execute(
-                "SELECT DISTINCT m.dept_path FROM member m "
-                "JOIN role r ON r.role_id = m.role_id AND r.owner_id = m.owner_id "
-                "WHERE m.phone = ? AND m.enabled = 1 AND m.is_left_org = 0 AND r.platform = 'zdxlz'",
-                (phone,),
-            ).fetchall()
+            member = self._member_by_phone(conn, phone)
             conn.commit()
+        return member
+
+    def member_by_phone(self, phone: str) -> MemberScope | None:
+        conn = self.state.conn
+        with self.state.lock, conn:
+            member = self._member_by_phone(conn, phone)
+            conn.commit()
+        return member
+
+    @staticmethod
+    def _member_by_phone(conn, phone: str) -> MemberScope | None:
+        rows = conn.execute(
+            "SELECT DISTINCT m.dept_path FROM member m "
+            "JOIN role r ON r.role_id = m.role_id AND r.owner_id = m.owner_id "
+            "WHERE m.phone = ? AND m.enabled = 1 AND m.is_left_org = 0 AND r.platform = 'zdxlz' "
+            "AND EXISTS (SELECT 1 FROM delivery_target d "
+            "WHERE d.phone = m.phone AND d.platform = 'zdxlz' AND d.usable = 1)",
+            (phone,),
+        ).fetchall()
         if not rows:
             return None
         return MemberScope(phone, {department_path(row["dept_path"] or "") for row in rows})
@@ -253,7 +281,8 @@ class KnowledgeBotStore:
         return removed
 
     def save_answer_snapshot(
-        self, question: str, answer_text: str, references: list[dict], *, ttl_days: int = 7,
+        self, owner_phone: str, source_ids: list[str], question: str, answer_text: str, references: list[dict],
+        *, ttl_days: int = 7,
     ) -> str:
         self.init_schema()
         now = self.state.now()
@@ -263,9 +292,10 @@ class KnowledgeBotStore:
         conn = self.state.conn
         with self.state.lock, conn:
             conn.execute(
-                "INSERT INTO kb_answer_snapshot(token, question, answer_text, references_json, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (token, question[:4000], answer_text, json.dumps(references, ensure_ascii=False), created_at, expires_at),
+                "INSERT INTO kb_answer_snapshot(token, owner_phone, source_ids_json, question, answer_text, "
+                "references_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (token, owner_phone, json.dumps(source_ids), question[:4000], answer_text,
+                 json.dumps(references, ensure_ascii=False), created_at, expires_at),
             )
             conn.commit()
         return token
@@ -278,7 +308,7 @@ class KnowledgeBotStore:
         conn = self.state.conn
         with self.state.lock, conn:
             row = conn.execute(
-                "SELECT question, answer_text, references_json, created_at, expires_at "
+                "SELECT owner_phone, source_ids_json, question, answer_text, references_json, created_at, expires_at "
                 "FROM kb_answer_snapshot WHERE token = ?",
                 (cleaned,),
             ).fetchone()
@@ -292,6 +322,8 @@ class KnowledgeBotStore:
         if self.state.now() >= expires_dt:
             return "expired", None
         return "ok", {
+            "owner_phone": row["owner_phone"],
+            "source_ids": json.loads(row["source_ids_json"]),
             "question": row["question"],
             "answer_text": row["answer_text"],
             "references": json.loads(row["references_json"] or "[]"),

@@ -1,11 +1,8 @@
 """独立知识库机器人的加密配置。"""
 from __future__ import annotations
 
-import ipaddress
-import socket
 from dataclasses import replace
 from threading import Lock
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -13,7 +10,7 @@ from ..channel_config import ChannelConfigStore, mask_value
 from ..channels.zdxlz import ZdxlzChannel
 from ..config import Config, KnowledgeBotConfig
 from ..state import StateStore
-from .pipeline import ChatLlmClient, RerankClient
+from .pipeline import ChatLlmClient, RerankClient, SafeHttpTransport, valid_api_url, validate_api_key
 from .sag import SagClient
 
 CONFIG_KEY = "kb"
@@ -33,63 +30,18 @@ FIELDS = [
     {"key": "rerank_api_key", "label": "精排模型 API Key（可选）", "secret": True, "required": False, "group": "model"},
     {"key": "rerank_min_score", "label": "精排拒答阈值（0~1，默认 0.25）", "secret": False, "required": False, "group": "model"},
 ]
-_OPTIONAL_CLEARABLE = {field["key"] for field in FIELDS if not field["required"] and not field["secret"]}
+_MODEL_CONFIGS = (
+    ("llm_base_url", "llm_model", "llm_api_key", "llm_key_bound_url", "问答模型"),
+    ("rerank_url", "rerank_model", "rerank_api_key", "rerank_key_bound_url", "精排"),
+)
+_REQUIRED_TEXT = {field["key"]: field["label"] for field in FIELDS if field["required"] and not field["secret"]}
+_BINDING_KEYS = {bound for _, _, _, bound, _ in _MODEL_CONFIGS}
+_OPTIONAL_CLEARABLE = {field["key"] for field in FIELDS if not field["required"]} | _BINDING_KEYS
 _CONFIG_KEYS = {field["key"] for field in FIELDS} | {"callback_app_id", "api_base", "api_url"}
 
 
-_METADATA_HOSTS = {"metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal"}
-_METADATA_IPS = {ipaddress.ip_address(value) for value in ("100.100.100.200", "fd00:ec2::254")}
-
-
-def _blocked_address(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
-        try:
-            # 系统解析器也接受缩写、十六进制等 IPv4 写法。
-            ip = ipaddress.IPv4Address(socket.inet_aton(address))
-        except OSError:
-            return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return ip.is_link_local or ip in _METADATA_IPS
-
-
-def valid_api_url(value: str) -> bool:
-    try:
-        url = urlsplit(value)
-        _ = url.port
-    except ValueError:
-        return False
-    host = (url.hostname or "").rstrip(".").lower()
-    return bool(url.scheme in {"http", "https"} and host and not (
-        url.username is not None or url.password is not None or url.query or url.fragment
-        or any(character.isspace() for character in value)
-        or "\\" in value or "%" in url.netloc
-        or host in _METADATA_HOSTS or _blocked_address(host)
-    ))
-
-
-class _ProbeTransport(httpx.HTTPTransport):
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        original = request.url
-        base = str(original.copy_with(path="/", query=None, fragment=None))
-        if not valid_api_url(base):
-            raise ValueError("探测目标地址不可用")
-        addresses = socket.getaddrinfo(
-            original.raw_host.decode("ascii"), original.port or (443 if original.scheme == "https" else 80),
-            type=socket.SOCK_STREAM,
-        )
-        if not addresses or any(_blocked_address(info[4][0]) for info in addresses):
-            raise ValueError("探测目标地址不可用")
-        # 直接连接已校验的解析结果，保留 HTTP Host 和 HTTPS 证书校验主机名。
-        if original.scheme == "https":
-            request.extensions["sni_hostname"] = original.raw_host.decode("ascii")
-        request.url = original.copy_with(host=addresses[0][4][0])
-        try:
-            return super().handle_request(request)
-        finally:
-            request.url = original
+# 保留现有探测传输层的导入名。
+_ProbeTransport = SafeHttpTransport
 
 
 def conflicts(kb: KnowledgeBotConfig, main: dict[str, str]) -> bool:
@@ -116,10 +68,10 @@ class KnowledgeSettings:
         self.store = ChannelConfigStore(state.conn, state.lock, state.data_dir)
         self._save_lock = Lock()
 
-    def read(self, *, for_update: bool = False) -> KnowledgeBotConfig:
+    def read(self, *, for_update: bool = False, for_candidate: bool = False) -> KnowledgeBotConfig:
         saved = self.store.read(CONFIG_KEY, for_update=for_update) or {}
         changes = {}
-        for key in _CONFIG_KEYS:
+        for key in _CONFIG_KEYS | _BINDING_KEYS:
             if key not in saved:
                 continue
             val = saved[key]
@@ -131,7 +83,22 @@ class KnowledgeSettings:
             changes["callback_app_id"] = ""
         if saved.get("enabled") in {"0", "1"}:
             changes["enabled"] = saved["enabled"] == "1"
-        return replace(self.config.kb, **changes)
+        kb = replace(self.config.kb, **changes)
+        for address, _, credential, bound, _ in _MODEL_CONFIGS:
+            key = getattr(kb, credential)
+            target = getattr(kb, address).rstrip("/")
+            if not key:
+                kb = replace(kb, **{bound: ""})
+                continue
+            # 旧库密钥沿用旧库地址，环境密钥始终以其环境地址为准。
+            env_target = getattr(self.config.kb, address).rstrip("/")
+            binding = env_target
+            if credential in saved:
+                binding = changes.get(bound, target if address in saved else env_target)
+            kb = replace(kb, **{bound: binding})
+            if not for_candidate and (not target or target != binding):
+                kb = replace(kb, **{credential: "", bound: ""})
+        return kb
 
     def view(self, kb: KnowledgeBotConfig, startup: KnowledgeBotConfig, running: bool) -> dict:
         return {
@@ -156,7 +123,11 @@ class KnowledgeSettings:
         for key, value in changes.items():
             if key not in _CONFIG_KEYS:
                 continue
+            if key in {"llm_api_key", "rerank_api_key"}:
+                validate_api_key(value)
             cleaned = value.strip()
+            if not cleaned and key in _REQUIRED_TEXT:
+                raise ValueError(f"缺少必填项：{_REQUIRED_TEXT[key]}")
             if cleaned:
                 updates[key] = cleaned
             elif key in _OPTIONAL_CLEARABLE:
@@ -170,22 +141,19 @@ class KnowledgeSettings:
         ):
             if address in updates and updates[address] != getattr(existing, address).rstrip("/") and not updates.get(credential):
                 raise ValueError(message)
-        for address, credential, message in (
-            ("llm_base_url", "llm_api_key", "修改问答模型接口地址时须重新填写问答模型 API Key"),
-            ("rerank_url", "rerank_api_key", "修改精排接口地址时须重新填写精排模型 API Key"),
-        ):
-            old_addr = getattr(existing, address).rstrip("/")
-            if (address in updates and updates[address] and old_addr
-                    and updates[address] != old_addr and getattr(existing, credential)
-                    and not updates.get(credential)):
-                raise ValueError(message)
         kb = replace(existing, **updates)
         if kb.app_id != existing.app_id and "callback_app_id" not in updates:
             kb = replace(kb, callback_app_id="")
-        if not kb.llm_base_url and not kb.llm_model:
-            kb = replace(kb, llm_api_key="")
-        if not kb.rerank_url and not kb.rerank_model:
-            kb = replace(kb, rerank_api_key="")
+        for address, model, credential, bound, label in _MODEL_CONFIGS:
+            target = getattr(kb, address)
+            key = getattr(kb, credential)
+            if not target and not getattr(kb, model):
+                kb = replace(kb, **{credential: "", bound: ""})
+                continue
+            if target and key and credential not in updates and target != getattr(existing, bound):
+                raise ValueError(f"修改{label}接口地址时须重新填写{label} API Key")
+            validate_api_key(key)
+            kb = replace(kb, **{bound: target if key else ""})
         if enabled is not None:
             kb = replace(kb, enabled=enabled)
         if self.conflicts_with_main(kb, include_saved=True):
@@ -216,10 +184,10 @@ class KnowledgeSettings:
     def save(self, changes: dict[str, str], enabled: bool | None, actor: str) -> KnowledgeBotConfig:
         conn = self.state.conn
         with self._save_lock, self.state.lock, conn:
-            existing = self.read(for_update=True)
+            existing = self.read(for_update=True, for_candidate=True)
             kb = self.candidate(existing, changes, enabled)
             payload: dict[str, str] = {}
-            for key in _CONFIG_KEYS:
+            for key in _CONFIG_KEYS | _BINDING_KEYS:
                 val = getattr(kb, key)
                 if val:
                     payload[key] = val
@@ -236,14 +204,16 @@ class KnowledgeSettings:
         return kb
 
     def probe(self, changes: dict[str, str]) -> dict:
-        kb = self.candidate(self.read(), changes, None, probe=True)
+        kb = self.candidate(self.read(for_candidate=True), changes, None, probe=True)
         with (
             httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
                          follow_redirects=False, timeout=10.0) as channel_http,
             httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
                          follow_redirects=False, timeout=httpx.Timeout(30.0, connect=3.0)) as sag_http,
             httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
-                         follow_redirects=False, timeout=httpx.Timeout(12.0, connect=3.0)) as model_http,
+                         follow_redirects=False, timeout=httpx.Timeout(12.0, connect=3.0)) as llm_http,
+            httpx.Client(transport=SafeHttpTransport(trust_env=False), trust_env=False,
+                         follow_redirects=False, timeout=httpx.Timeout(12.0, connect=3.0)) as rerank_http,
         ):
             sag = SagClient(kb.api_url, kb.sag_user, http=sag_http)
             channel = ZdxlzChannel(channel_config(self.config, kb), http_client=channel_http)
@@ -259,13 +229,13 @@ class KnowledgeSettings:
             checks: dict[str, bool] = {"zdxlz": token_ok, "sag": sag_ok}
             if kb.has_direct_llm:
                 try:
-                    llm_client = ChatLlmClient(kb.llm_base_url, kb.llm_model, kb.llm_api_key, http=model_http)
+                    llm_client = ChatLlmClient(kb.llm_base_url, kb.llm_model, kb.llm_api_key, http=llm_http)
                     checks["llm"] = llm_client.ping()
                 except Exception:
                     checks["llm"] = False
             if kb.has_rerank:
                 try:
-                    rerank_client = RerankClient(kb.rerank_url, kb.rerank_model, kb.rerank_api_key, http=model_http)
+                    rerank_client = RerankClient(kb.rerank_url, kb.rerank_model, kb.rerank_api_key, http=rerank_http)
                     checks["rerank"] = bool(rerank_client.rerank("测试", ["测试文档"], top_n=1))
                 except Exception:
                     checks["rerank"] = False

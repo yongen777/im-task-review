@@ -8,6 +8,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+
+import httpx
 
 from ..channels.plain_text import render_markdown
 from ..channels.zdxlz import ZdxlzChannel
@@ -19,6 +22,7 @@ from .pipeline import (
     ExactAnswerCache,
     RerankClient,
     match_greeting_reply,
+    validate_api_key,
 )
 from .sag import CitationDocument, RetrievedEvidence, SagClient, validate_citations
 from .settings import KnowledgeSettings, channel_config, valid_api_url
@@ -31,6 +35,7 @@ _NO_MATCH = "暂未在您有权限的知识库中找到相关内容。可以换�
 _RATE_LIMITED = "上一条问题正在查询中，请稍候片刻再发新问题。"
 _QUEUED_NOTICE = "当前提问人数较多，正在为您排队查询，请稍候…"
 _MAX_PENDING = 256
+_MAX_PENDING_NOTICES = 16
 _ANSWER_LIMIT = 1400
 _SNAPSHOT_PREVIEW_LIMIT = 1150
 _SOURCE_CACHE_SECONDS = 30
@@ -56,8 +61,8 @@ def _visible_answer(
         text = f"[{segment}]" if reference else segment
         if len(text) > remaining:
             if not reference:
-                parts.append(text[:remaining])
-            return "".join(parts).rstrip() + "…", list(retained), True
+                parts.append(text[:max(0, remaining - 1)])
+            return "".join(parts).rstrip() + ("…" if remaining else ""), list(retained), True
         parts.append(text)
         remaining -= len(text)
         if reference:
@@ -76,6 +81,18 @@ def _render_unbounded(answer: str, allowed: set[int] | None = None) -> tuple[str
         if reference:
             retained[int(segment)] = None
     return "".join(parts), list(retained)
+
+
+def _log_failure(operation: str, error: Exception) -> None:
+    status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+    logger.warning("%s失败，异常类型=%s HTTP状态=%s", operation, type(error).__name__, status)
+
+
+@dataclass
+class _InflightEvent:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    claimed: bool | None = None
+    started: bool = False
 
 
 class KnowledgeBot:
@@ -105,7 +122,10 @@ class KnowledgeBot:
         self._cache = ExactAnswerCache(ttl_seconds=cache_ttl_seconds)
         self._send_bucket = TokenBucket(25.0, burst=8)
         self._lock = threading.Lock()
-        self._queued: set[str] = set()
+        self._inflight_events: dict[str, _InflightEvent] = {}
+        self._closing = False
+        self._close_lock = threading.Lock()
+        self._notice_slots = threading.BoundedSemaphore(_MAX_PENDING_NOTICES)
         self._active_users: set[str] = set()
         self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="imtask-kb")
         self._notice_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="imtask-kb-notice")
@@ -121,25 +141,30 @@ class KnowledgeBot:
             await asyncio.to_thread(self.close)
 
     def close(self) -> None:
-        self._notice_executor.shutdown(wait=False)
-        self._executor.shutdown()
-        try:
-            if self._llm is not None:
-                self._llm.close()
-        finally:
+        with self._close_lock:
+            with self._lock:
+                if self._closing:
+                    return
+                self._closing = True
+            self._notice_executor.shutdown(wait=True, cancel_futures=True)
+            self._executor.shutdown(wait=True)
             try:
-                if self._rerank is not None:
-                    self._rerank.close()
+                if self._llm is not None:
+                    self._llm.close()
             finally:
                 try:
-                    self.sag.close()
+                    if self._rerank is not None:
+                        self._rerank.close()
                 finally:
-                    self.channel.close()
+                    try:
+                        self.sag.close()
+                    finally:
+                        self.channel.close()
 
     def queue_depth(self) -> int:
         """当前排队或正在处理的请求数。"""
         with self._lock:
-            return len(self._queued)
+            return len(self._inflight_events)
 
     def kb_revision(self) -> int:
         return self._cache.revision
@@ -147,37 +172,40 @@ class KnowledgeBot:
     def enqueue(self, event_id: str, user_id: str, union_id: str, question: str) -> bool:
         app_id = self.channel.config.app_id
         event_hash = hashlib.sha256(f"{app_id}\0{event_id}".encode()).hexdigest()
-        send_queue_notice = False
         with self._lock:
-            if event_hash in self._queued:
+            if self._closing:
+                return False
+            if event_hash in self._inflight_events:
                 return True
-            if len(self._queued) >= self._max_pending:
+            pending = len(self._inflight_events)
+            if pending >= self._max_pending:
                 return False
-            send_queue_notice = len(self._queued) >= self._max_workers
-            self._queued.add(event_hash)
-            try:
-                self._executor.submit(self._run, event_hash, user_id, union_id, question)
-            except RuntimeError:
-                self._queued.remove(event_hash)
-                return False
-        if send_queue_notice:
-            try:
-                self._notice_executor.submit(self._send_queue_notice, event_hash, user_id, union_id)
-            except RuntimeError:
-                pass
+            event = self._inflight_events[event_hash] = _InflightEvent()
+            self._executor.submit(self._run, event_hash, event, user_id, union_id, question)
+            if pending >= self._max_workers and self._notice_slots.acquire(blocking=False):
+                future = self._notice_executor.submit(self._send_queue_notice, event_hash, event, user_id, union_id)
+                future.add_done_callback(lambda _: self._notice_slots.release())
         return True
 
-    def _send_queue_notice(self, event_hash: str, user_id: str, union_id: str) -> None:
+    def _claim(self, event_hash: str, event: _InflightEvent) -> bool:
+        # 通知和作答在同一事件锁下共享唯一键的写入结果。
+        if event.claimed is None:
+            event.claimed = self.repository.claim(event_hash)
+        return event.claimed
+
+    def _send_queue_notice(self, event_hash: str, event: _InflightEvent, user_id: str, union_id: str) -> None:
         try:
             member = self.repository.member(user_id, union_id)
             if member is None:
                 return
-            with self._lock:
-                if event_hash not in self._queued or member.phone in self._active_users:
-                    return
-            self._send_text_throttled(user_id, union_id, _QUEUED_NOTICE, f"kb-q-{event_hash}")
-        except Exception:
-            logger.debug("知识库排队提示发送跳过", exc_info=True)
+            with event.lock:
+                with self._lock:
+                    if self._closing or event.started or member.phone in self._active_users:
+                        return
+                if self._claim(event_hash, event):
+                    self._send_text_throttled(user_id, union_id, _QUEUED_NOTICE, f"kb-q-{event_hash}")
+        except Exception as error:
+            _log_failure("知识库排队提示发送", error)
 
     def _send_text_throttled(self, user_id: str, union_id: str, text: str, idempotency_key: str) -> None:
         self._send_bucket.acquire()
@@ -188,15 +216,18 @@ class KnowledgeBot:
         if not result.ok:
             logger.warning("知识库机器人回复发送失败")
 
-    def _run(self, event_hash: str, user_id: str, union_id: str, question: str) -> None:
+    def _run(self, event_hash: str, event: _InflightEvent, user_id: str, union_id: str, question: str) -> None:
         try:
-            if self.repository.claim(event_hash):
+            with event.lock:
+                event.started = True
+                claimed = self._claim(event_hash, event)
+            if claimed:
                 self._answer_and_send(event_hash, user_id, union_id, question)
-        except Exception:
-            logger.warning("知识库消息处理失败")
+        except Exception as error:
+            _log_failure("知识库消息处理", error)
         finally:
             with self._lock:
-                self._queued.remove(event_hash)
+                del self._inflight_events[event_hash]
 
     def _catalog(self) -> list[str]:
         with self._source_lock:
@@ -228,14 +259,14 @@ class KnowledgeBot:
                             active_key = member.phone
                             self._active_users.add(active_key)
                     reply = self._reply(member, user_id, union_id, question) if active_key else _RATE_LIMITED
-            except Exception:
-                logger.warning("知识库查询异常", exc_info=True)
+            except Exception as error:
+                _log_failure("知识库查询", error)
                 reply = _UNAVAILABLE
 
             try:
                 self._send_text_throttled(user_id, union_id, reply, f"kb-{event_hash}")
-            except Exception:
-                logger.warning("知识库机器人回复发送失败")
+            except Exception as error:
+                _log_failure("知识库机器人回复发送", error)
         finally:
             if active_key is not None:
                 with self._lock:
@@ -253,74 +284,62 @@ class KnowledgeBot:
 
         revision_before = self._cache.revision
         cached = self._cache.get(question, sources)
-        if cached is not None:
-            reply = cached.reply
-        else:
-            if self._llm is not None:
-                reply, full_text, refs = self._retrieve_direct_rag(question, sources)
-            else:
-                reply, _ = self._retrieve(question, sources)
-                full_text, refs = "", ()
-            # 检索期间可能撤权或重绑，发送与写缓存前重新检查本轮实际使用的信源。
-            current = self.repository.member(user_id, union_id)
-            if current is None or current.phone != member.phone or self.repository.allowed_sources(current, sources) != sources:
-                return _DENIED
-            if not set(sources).issubset(self._catalog()):
-                return _DENIED
-            final_reply = reply or _NO_MATCH
-            self._cache.put(
-                question, sources,
-                CachedAnswer(reply=final_reply, full_markdown=full_text, references=refs),
-                expected_revision=revision_before,
-            )
-            return final_reply
-
-        # 缓存命中同样做实时权限复核，防止撤权后读到旧缓存。
+        answer = cached
+        if answer is None:
+            answer = (self._retrieve_direct_rag(question, sources) if self._llm is not None
+                      else self._retrieve(question, sources))
+        used_sources = list(answer.used_sources) if answer else sources
         current = self.repository.member(user_id, union_id)
-        if current is None or current.phone != member.phone or self.repository.allowed_sources(current, sources) != sources:
+        if (current is None or current.phone != member.phone
+                or self.repository.allowed_sources(current, used_sources) != used_sources
+                or not set(used_sources).issubset(self._catalog())):
             return _DENIED
-        if not set(sources).issubset(self._catalog()):
-            return _DENIED
-        return reply or _NO_MATCH
+        if answer is None:
+            return _NO_MATCH
+        if cached is None:
+            self._cache.put(question, sources, answer, expected_revision=revision_before)
+        return self._format_answer_with_refs(answer, question=question, owner_phone=current.phone)
 
-    def _format_answer_with_refs(
-        self,
-        question: str,
-        marked_answer: str,
-        references_list: list[tuple[str, list[int]]],
-    ) -> tuple[str, str, tuple[tuple[str, tuple[int, ...]], ...]]:
-        """格式化最终密信回复；超 1400 字且配置了公网地址时自动保存只读快照并附 H5 链接。"""
-        displayed = references_list[:5]
-        allowed_nums = {n for _, numbers in displayed for n in numbers}
-        preview, _, truncated = _visible_answer(marked_answer, allowed_nums, limit=_ANSWER_LIMIT)
-        full_text, _ = _render_unbounded(marked_answer, {n for _, numbers in references_list for n in numbers})
+    def _format_answer_with_refs(self, answer: CachedAnswer, *, question: str = "", owner_phone: str = "") -> str:
+        def reference_text(refs: tuple[tuple[str, tuple[int, ...]], ...], numbers: set[int]) -> str:
+            lines = []
+            for name, refs_numbers in refs:
+                markers = " ".join(f"[{n}]" for n in refs_numbers if n in numbers)
+                if markers:
+                    lines.append(f"{markers} {name}")
+            return "\n\n参考文档\n" + "\n".join(lines) if lines else ""
+
+        refs = answer.references
+        all_numbers = {n for _, numbers in refs for n in numbers}
+        full_text, _ = _render_unbounded(answer.marked_answer, all_numbers)
         full_text = full_text.strip()
-        ref_tuples = tuple((name, tuple(nums)) for name, nums in references_list)
+        full_message = full_text + reference_text(refs, all_numbers)
+        displayed = refs[:5]
+        allowed = {n for _, numbers in displayed for n in numbers}
+        if len(full_message) <= _ANSWER_LIMIT:
+            body, _ = _render_unbounded(answer.marked_answer, allowed)
+            return body.strip() + reference_text(displayed, allowed)
 
-        if truncated and self._public_base_url:
-            short_body, short_nums, _ = _visible_answer(marked_answer, allowed_nums, limit=_SNAPSHOT_PREVIEW_LIMIT)
-            short_body = short_body.strip()
+        suffix = ""
+        body_limit = _ANSWER_LIMIT
+        if self._public_base_url and owner_phone and answer.used_sources:
             try:
-                ref_payload = [{"name": name, "numbers": list(nums)} for name, nums in references_list]
-                token = self.repository.save_answer_snapshot(question, full_text, ref_payload)
-                link = f"{self._public_base_url}/h5/kb-answer?token={token}"
-                short_refs = [(name, [n for n in nums if n in short_nums]) for name, nums in displayed]
-                short_refs = [(name, nums) for name, nums in short_refs if nums]
-                if short_refs:
-                    short_body += "\n\n参考文档\n" + "\n".join(
-                        " ".join([*(f"[{n}]" for n in nums), name]) for name, nums in short_refs
-                    )
-                short_body += f"\n\n内容较长，完整回答请查看：\n{link}"
-                return short_body, full_text, ref_tuples
-            except Exception:
-                logger.warning("保存知识库完整回答快照失败，回退常规截断", exc_info=True)
+                ref_payload = [{"name": name, "numbers": list(nums)} for name, nums in refs]
+                token = self.repository.save_answer_snapshot(
+                    owner_phone, list(answer.used_sources), question, full_text, ref_payload,
+                )
+                link = f"{self._public_base_url}/h5/kb-answer#{token}"
+                suffix = f"\n\n内容较长，完整回答请查看：\n{link}"
+                body_limit = min(_SNAPSHOT_PREVIEW_LIMIT, _ANSWER_LIMIT - len(suffix))
+            except Exception as error:
+                _log_failure("保存知识库完整回答快照", error)
 
-        answer = preview.strip()
-        if displayed:
-            answer += "\n\n参考文档\n" + "\n".join(
-                " ".join([*(f"[{n}]" for n in numbers), name]) for name, numbers in displayed
-            )
-        return answer, full_text, ref_tuples
+        while displayed and len(reference_text(displayed, allowed)) >= body_limit:
+            displayed = displayed[:-1]
+            allowed = {n for _, numbers in displayed for n in numbers}
+        ref_budget = len(reference_text(displayed, allowed))
+        body, visible, _ = _visible_answer(answer.marked_answer, allowed, limit=max(0, body_limit - ref_budget))
+        return body.strip() + reference_text(displayed, set(visible)) + suffix
 
     def _select_evidence(self, question: str, candidates: list[RetrievedEvidence]) -> list[RetrievedEvidence]:
         """Rerank 精排与降级安全：仅在 Rerank 成功返回时应用 rerank_min_score 硬拒答。"""
@@ -333,8 +352,8 @@ class KnowledgeBot:
                     for item in candidates
                 ]
                 ranked = self._rerank.rerank(question, docs, top_n=_EVIDENCE_TOP_N)
-            except Exception:
-                logger.warning("知识库 Rerank 精排失败，平滑降级为 SAG 粗排结果", exc_info=True)
+            except Exception as error:
+                _log_failure("知识库 Rerank 精排", error)
             else:
                 selected: list[RetrievedEvidence] = []
                 for idx, score in ranked:
@@ -346,14 +365,14 @@ class KnowledgeBot:
 
     def _retrieve_direct_rag(
         self, question: str, sources: list[str],
-    ) -> tuple[str, str, tuple[tuple[str, tuple[int, ...]], ...]]:
+    ) -> CachedAnswer | None:
         assert self._llm is not None
         candidates = self.sag.search_sections(question, sources, top_k=_RETRIEVE_TOP_K)
         if not candidates:
-            return "", "", ()
+            return None
         evidence = self._select_evidence(question, candidates)
         if not evidence:
-            return "", "", ()
+            return None
 
         evidence_blocks: list[str] = []
         evidence_by_num: dict[int, RetrievedEvidence] = {}
@@ -365,7 +384,7 @@ class KnowledgeBot:
 
         raw_output = self._llm.synthesize(question, evidence_blocks)
         if not raw_output:
-            return "", "", ()
+            return None
 
         renumbered: dict[int, int] = {}
         selected_evidence: dict[int, RetrievedEvidence] = {}
@@ -382,19 +401,25 @@ class KnowledgeBot:
 
         rendered = render_markdown(raw_output, numbered_reference=replace_marker)
         _, all_numbers = _render_unbounded(rendered)
+        if not all_numbers:
+            return None
         references: dict[tuple[str, str], tuple[str, list[int]]] = {}
         for num in all_numbers:
             ev = selected_evidence[num]
             doc_key = ev.document_id or ev.filename or ev.source_name
-            display_name = ev.filename or ev.source_name
-            if display_name:
-                references.setdefault((ev.source_id, doc_key), (display_name, []))[1].append(num)
-        return self._format_answer_with_refs(question, rendered, list(references.values()))
+            display_name = ev.filename or ev.source_name or f"资料 {num}"
+            references.setdefault((ev.source_id, doc_key or ev.chunk_id), (display_name, []))[1].append(num)
+        return CachedAnswer(
+            rendered, tuple((name, tuple(nums)) for name, nums in references.values()),
+            tuple(sorted({item.source_id for item in evidence})),
+        )
 
-    def _retrieve(self, question: str, sources: list[str]) -> tuple[str, list[str]]:
+    def _retrieve(self, question: str, sources: list[str]) -> CachedAnswer | None:
         grounded_answers: list[str] = []
         selected_citations: dict[int, dict] = {}
+        used_sources: set[str] = set()
         uncited_answer = ""
+        uncited_scope: list[str] = []
         for scope, response in self.sag.iter_ask(question, sources):
             if not scope or not set(sources).issuperset(scope):
                 raise ValueError("SAG Agent used an unauthorized source scope")
@@ -417,11 +442,15 @@ class KnowledgeBot:
             answer = render_markdown(response["output"], numbered_reference=replace_marker)
             if renumbered:
                 grounded_answers.append(answer)
+                used_sources.update(scope)
             elif not uncited_answer:
                 uncited_answer = answer
+                uncited_scope = scope
 
         combined = "\n\n".join(grounded_answers) or uncited_answer
-        _, visible_numbers, _ = _visible_answer(combined)
+        if not combined.strip():
+            return None
+        _, visible_numbers = _render_unbounded(combined)
         evidence_by_source: dict[str, list[dict]] = {}
         for number in visible_numbers:
             citation = selected_citations[number]
@@ -442,14 +471,10 @@ class KnowledgeBot:
             if name:
                 key = (selected_citations[number]["source_id"], document.id)
                 references.setdefault(key, (name, []))[1].append(number)
-        displayed = list(references.values())[:5]
-        answer, _, _ = _visible_answer(combined, {n for _, numbers in displayed for n in numbers})
-        answer = answer.strip()
-        if displayed:
-            answer += "\n\n参考文档\n" + "\n".join(
-                " ".join([*(f"[{n}]" for n in numbers), name]) for name, numbers in displayed
-            )
-        return answer, sorted(evidence_by_source)
+        return CachedAnswer(
+            combined, tuple((name, tuple(nums)) for name, nums in references.values()),
+            tuple(sorted(used_sources or set(uncited_scope))),
+        )
 
 
 def configure_knowledge_bot(
@@ -463,6 +488,13 @@ def configure_knowledge_bot(
         return None
     if settings.conflicts_with_main(kb):
         logger.warning("知识库机器人凭证与任务机器人冲突，入口未启用")
+        return None
+
+    try:
+        validate_api_key(kb.llm_api_key)
+        validate_api_key(kb.rerank_api_key)
+    except ValueError:
+        logger.warning("知识库模型凭据包含控制字符，入口未启用")
         return None
 
     try:

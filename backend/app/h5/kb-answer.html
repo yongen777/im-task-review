@@ -105,12 +105,18 @@
         app.appendChild(div);
       }
       var params = new URLSearchParams(window.location.search || "");
-      var token = (params.get("token") || "").trim();
+      var token = window.location.hash.slice(1).trim();
+      var legacy = params.has("token");
+      if (token || legacy) {
+        params.delete("token");
+        var query = params.toString();
+        window.history.replaceState(null, "", window.location.pathname + (query ? "?" + query : ""));
+      }
       if (!token) {
-        showError("缺少访问令牌，请从密信消息中的链接重新打开。");
+        showError(legacy ? "旧版链接已失效，请重新提问获取新链接。" : "缺少访问令牌，请从密信消息中的链接重新打开。");
         return;
       }
-      fetch("/api/kb/answer/" + encodeURIComponent(token), { cache: "no-store" })
+      fetch("/api/kb/answer", { headers: { "X-KB-Answer-Token": token }, cache: "no-store" })
         .then(function (resp) {
           return resp.json().then(function (data) { return { status: resp.status, data: data }; });
         })

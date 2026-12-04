@@ -151,9 +151,11 @@ class KnowledgeBotConfig:
     # 2026-12-04 企业级问答编排（私有化通用配置，留空自动平滑降级）
     llm_base_url: str = ""
     llm_api_key: str = field(default="", repr=False)
+    llm_key_bound_url: str = ""
     llm_model: str = ""
     rerank_url: str = ""
     rerank_api_key: str = field(default="", repr=False)
+    rerank_key_bound_url: str = ""
     rerank_model: str = ""
     rerank_min_score: str = "0.25"
     max_workers: int = 16
@@ -186,10 +188,10 @@ class KnowledgeBotConfig:
             api_base=os.environ.get("IMT_KB_ZDXLZ_API_BASE", "").strip().rstrip("/")
             or cls.api_base,
             llm_base_url=os.environ.get("IMT_KB_LLM_BASE_URL", "").strip().rstrip("/"),
-            llm_api_key=os.environ.get("IMT_KB_LLM_API_KEY", "").strip(),
+            llm_api_key=os.environ.get("IMT_KB_LLM_API_KEY", ""),
             llm_model=os.environ.get("IMT_KB_LLM_MODEL", "").strip(),
             rerank_url=os.environ.get("IMT_KB_RERANK_URL", "").strip().rstrip("/"),
-            rerank_api_key=os.environ.get("IMT_KB_RERANK_API_KEY", "").strip(),
+            rerank_api_key=os.environ.get("IMT_KB_RERANK_API_KEY", ""),
             rerank_model=os.environ.get("IMT_KB_RERANK_MODEL", "").strip(),
             rerank_min_score=os.environ.get("IMT_KB_RERANK_MIN_SCORE", "").strip() or cls.rerank_min_score,
             max_workers=_env_int("IMT_KB_MAX_WORKERS", cls.max_workers, minimum=2, maximum=64),

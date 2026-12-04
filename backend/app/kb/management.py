@@ -89,6 +89,7 @@ class KnowledgeManagement:
         self.startup = startup
         self._operations_lock = Condition()
         self._active_sources: set[str] = set()
+        self._ready_signatures: dict[tuple[str, str], frozenset[tuple[str, str]]] = {}
 
     @contextmanager
     def _source_operation(self, source_id: str):
@@ -164,9 +165,22 @@ class KnowledgeManagement:
         return job
 
     def documents(self, sag: SagClient, engine: str, source_id: str) -> list[dict]:
-        items = sag.document_list(source_id)
-        operations = {operation.document_id: operation for operation in self.store.operations(engine, source_id)}
+        with self._source_operation(source_id):
+            items = sag.document_list(source_id)
+            self._observe_ready_documents(engine, source_id, items)
+            operations = {operation.document_id: operation for operation in self.store.operations(engine, source_id)}
         return [document_view(item, operations.get(item["id"])) for item in items if item["source_id"] == source_id]
+
+    def _observe_ready_documents(self, engine: str, source_id: str, items: list[dict]) -> None:
+        key = (engine, source_id)
+        signature = frozenset(
+            (item["id"], str(item.get("updated_at") or ""))
+            for item in items if item["source_id"] == source_id and item["status"] == "ready"
+        )
+        previous = self._ready_signatures.get(key)
+        self._ready_signatures[key] = signature
+        if previous != signature and (previous is not None or signature):
+            self.invalidate_sources(source_id)
 
     def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str) -> dict:
         with self._source_operation(source_id):
@@ -217,6 +231,8 @@ class KnowledgeManagement:
     def _finish_job(self, operation: Operation, job: dict) -> None:
         if job["status"] == "succeeded":
             self.store.finish(operation)
+            if not operation.document_id:
+                self._ready_signatures.pop((operation.engine_key, operation.source_id), None)
             self.invalidate_sources(operation.source_id)
         elif job["status"] in {"failed", "paused"}:
             message = "旧文档删除未完成，新旧文档均保留" if operation.document_id else "SAG 信源清理未完成"
@@ -250,6 +266,7 @@ class KnowledgeManagement:
             if not document.get("chunk_count"):
                 self._fail(operation, pdf_warning(document) or "新文档未生成可查询分块，原文档已保留")
                 return
+            self.invalidate_sources(source)
             try:
                 job = sag.delete_document(source, old_id)
             except httpx.HTTPStatusError as error:
@@ -285,6 +302,11 @@ class KnowledgeManagement:
                             self._advance(sag, operation)
                         except (httpx.HTTPError, ValueError, KeyError):
                             logger.warning("知识库后台任务暂未同步，稍后重试")
+                    if operations and not deleting_source and self.bot is not None:
+                        try:
+                            self._observe_ready_documents(engine, source_id, sag.document_list(source_id))
+                        except (httpx.HTTPError, ValueError, KeyError):
+                            logger.warning("知识库文档状态暂未同步，稍后重试")
 
     @asynccontextmanager
     async def lifespan(self, _app):

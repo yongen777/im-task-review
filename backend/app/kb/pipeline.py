@@ -1,16 +1,86 @@
 """知识库企业级问答编排：寒暄精确短路、版本化精确缓存、通用 Rerank 精排与 LLM 合成。"""
 from __future__ import annotations
 
-import logging
+import ipaddress
+import math
+import socket
 import re
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
-logger = logging.getLogger(__name__)
+_METADATA_HOSTS = {"metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal"}
+_METADATA_IPS = {ipaddress.ip_address(value) for value in ("100.100.100.200", "fd00:ec2::254")}
+
+
+def _blocked_address(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        try:
+            # 系统解析器也接受缩写、十六进制等 IPv4 写法。
+            ip = ipaddress.IPv4Address(socket.inet_aton(address))
+        except OSError:
+            return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_link_local or ip in _METADATA_IPS
+
+
+def valid_api_url(value: str) -> bool:
+    try:
+        url = urlsplit(value)
+        _ = url.port
+    except ValueError:
+        return False
+    host = (url.hostname or "").rstrip(".").lower()
+    return bool(url.scheme in {"http", "https"} and host and not (
+        url.username is not None or url.password is not None or url.query or url.fragment
+        or any(character.isspace() for character in value)
+        or "\\" in value or "%" in url.netloc
+        or host in _METADATA_HOSTS or _blocked_address(host)
+    ))
+
+
+class SafeHttpTransport(httpx.HTTPTransport):
+    """一个连接池仅用于一个原始目标，按已校验的 IP 连接并保留 TLS 主机名。"""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._origin_lock = threading.Lock()
+        self._origin: tuple[str, bytes, int] | None = None
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        original = request.url
+        base = str(original.copy_with(path="/", query=None, fragment=None))
+        if not valid_api_url(base):
+            raise ValueError("请求目标地址不可用")
+        port = original.port or (443 if original.scheme == "https" else 80)
+        origin = (original.scheme, original.raw_host, port)
+        with self._origin_lock:
+            if self._origin is None:
+                self._origin = origin
+            elif origin != self._origin:
+                raise ValueError("连接池目标地址不可变更")
+        addresses = socket.getaddrinfo(
+            original.raw_host.decode("ascii"), port,
+            type=socket.SOCK_STREAM,
+        )
+        if not addresses or any(_blocked_address(info[4][0]) for info in addresses):
+            raise ValueError("请求目标地址不可用")
+        # 直接连接已校验的解析结果，保留 HTTP Host 和 HTTPS 证书校验主机名。
+        if original.scheme == "https":
+            request.extensions["sni_hostname"] = original.raw_host.decode("ascii")
+        request.url = original.copy_with(host=addresses[0][4][0])
+        try:
+            return super().handle_request(request)
+        finally:
+            request.url = original
+
 
 _PUNCT_AND_SPACE = re.compile(r"[\s\.,!?;:~…，。！？；：、～—·'\"`()（）【】\[\]《》<>]+")
 _TRAILING_PUNCT = re.compile(r"[?？。!！\s]+$")
@@ -70,9 +140,9 @@ def normalize_cache_question(question: str) -> str:
 
 @dataclass(frozen=True)
 class CachedAnswer:
-    reply: str
-    full_markdown: str = ""
+    marked_answer: str
     references: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    used_sources: tuple[str, ...] = ()
 
 
 class ExactAnswerCache:
@@ -134,6 +204,11 @@ class ExactAnswerCache:
                 self._entries.popitem(last=False)
 
 
+def validate_api_key(api_key: str) -> None:
+    if any(ord(c) < 32 or ord(c) == 127 for c in api_key):
+        raise ValueError("模型 API Key 不能包含控制字符")
+
+
 def _auth_headers(api_key: str) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     if api_key.strip():
@@ -141,7 +216,9 @@ def _auth_headers(api_key: str) -> dict[str, str]:
     return headers
 
 
-def _parse_rerank_results(data: dict) -> list[tuple[int, float]]:
+def _parse_rerank_results(data: object, doc_count: int) -> list[tuple[int, float]]:
+    if not isinstance(data, dict):
+        raise ValueError("Rerank response must be an object")
     raw = data.get("results")
     if raw is None and isinstance(data.get("output"), dict):
         raw = data["output"].get("results")
@@ -149,14 +226,21 @@ def _parse_rerank_results(data: dict) -> list[tuple[int, float]]:
         raise ValueError("Rerank response missing results list")
     parsed: list[tuple[int, float]] = []
     for item in raw:
-        if not isinstance(item, dict) or not isinstance(item.get("index"), int):
+        if not isinstance(item, dict) or type(item.get("index")) is not int or not 0 <= item["index"] < doc_count:
             continue
         score = item.get("relevance_score")
         if score is None:
             score = item.get("score")
-        if not isinstance(score, (int, float)):
+        if type(score) not in (int, float):
+            continue
+        try:
+            if not math.isfinite(score):
+                continue
+        except OverflowError:
             continue
         parsed.append((item["index"], float(score)))
+    if not parsed:
+        raise ValueError("Rerank response has no valid results")
     parsed.sort(key=lambda pair: pair[1], reverse=True)
     return parsed
 
@@ -167,10 +251,13 @@ class RerankClient:
     def __init__(self, url: str, model: str, api_key: str = "", *, http: httpx.Client | None = None) -> None:
         self._url = url.strip()
         self._model = model.strip()
+        validate_api_key(api_key)
         self._api_key = api_key.strip()
         self._http = http if http is not None else httpx.Client(
             timeout=httpx.Timeout(12.0, connect=3.0),
-            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            transport=SafeHttpTransport(
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32), trust_env=False,
+            ),
             trust_env=False,
             follow_redirects=False,
         )
@@ -206,7 +293,7 @@ class RerankClient:
             timeout=httpx.Timeout(12.0, connect=3.0),
         )
         response.raise_for_status()
-        return _parse_rerank_results(response.json())
+        return _parse_rerank_results(response.json(), len(trimmed))
 
 
 class ChatLlmClient:
@@ -216,10 +303,13 @@ class ChatLlmClient:
         cleaned = base_url.strip().rstrip("/")
         self._url = cleaned if cleaned.endswith("/chat/completions") else f"{cleaned}/chat/completions"
         self._model = model.strip()
+        validate_api_key(api_key)
         self._api_key = api_key.strip()
         self._http = http if http is not None else httpx.Client(
             timeout=httpx.Timeout(45.0, connect=3.0),
-            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            transport=SafeHttpTransport(
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32), trust_env=False,
+            ),
             trust_env=False,
             follow_redirects=False,
         )

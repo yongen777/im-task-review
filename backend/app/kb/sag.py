@@ -66,6 +66,7 @@ class SagClient:
         self._agent_id: str | None = None
         self._agent_lock = threading.Lock()
         self._meta_lock = threading.Lock()
+        self._meta_version = 0
         self._docs_cache: dict[str, tuple[float, dict[str, str]]] = {}
         self._graph_cache: dict[str, tuple[float, list[dict]]] = {}
         self._outline_cache: dict[tuple[str, str], tuple[float, set[str]]] = {}
@@ -118,6 +119,7 @@ class SagClient:
 
     def invalidate_meta(self, source_id: str | None = None) -> None:
         with self._meta_lock:
+            self._meta_version += 1
             if source_id is None:
                 self._docs_cache.clear()
                 self._graph_cache.clear()
@@ -166,18 +168,21 @@ class SagClient:
     def documents(self, source_id: str) -> dict[str, str]:
         now = time.monotonic()
         with self._meta_lock:
+            version = self._meta_version
             cached = self._docs_cache.get(source_id)
             if cached is not None and now < cached[0]:
                 return dict(cached[1])
         rows = self.document_list(source_id)
         mapping = {row["id"]: row["filename"] for row in rows if row["source_id"] == source_id}
         with self._meta_lock:
-            self._docs_cache[source_id] = (time.monotonic() + _META_CACHE_SECONDS, dict(mapping))
+            if version == self._meta_version:
+                self._docs_cache[source_id] = (time.monotonic() + _META_CACHE_SECONDS, dict(mapping))
         return mapping
 
     def _cached_graph_events(self, source_id: str) -> list[dict]:
         now = time.monotonic()
         with self._meta_lock:
+            version = self._meta_version
             cached = self._graph_cache.get(source_id)
             if cached is not None and now < cached[0]:
                 return list(cached[1])
@@ -188,13 +193,15 @@ class SagClient:
         except httpx.HTTPError:
             return []
         with self._meta_lock:
-            self._graph_cache[source_id] = (time.monotonic() + _META_CACHE_SECONDS, list(events))
+            if version == self._meta_version:
+                self._graph_cache[source_id] = (time.monotonic() + _META_CACHE_SECONDS, list(events))
         return events
 
     def _cached_outline_chunks(self, source_id: str, document_id: str) -> set[str]:
         now = time.monotonic()
         cache_key = (source_id, document_id)
         with self._meta_lock:
+            version = self._meta_version
             cached = self._outline_cache.get(cache_key)
             if cached is not None and now < cached[0]:
                 return set(cached[1])
@@ -206,7 +213,8 @@ class SagClient:
             return set()
         chunks = {item["chunk_id"] for item in result["outline"]} if result.get("document_id") == document_id else set()
         with self._meta_lock:
-            self._outline_cache[cache_key] = (time.monotonic() + _META_CACHE_SECONDS, set(chunks))
+            if version == self._meta_version:
+                self._outline_cache[cache_key] = (time.monotonic() + _META_CACHE_SECONDS, set(chunks))
         return chunks
 
     def citation_documents(self, source_id: str, citations: list[dict]) -> dict[int, CitationDocument]:
@@ -257,10 +265,18 @@ class SagClient:
                     chunk_docs.setdefault((src_id, chk_id), set()).add(doc_id)
 
             doc_names_by_source: dict[str, dict[str, str]] = {}
+            def documents_for(source_id: str) -> dict[str, str]:
+                if source_id not in doc_names_by_source:
+                    try:
+                        doc_names_by_source[source_id] = self.documents(source_id)
+                    except Exception:
+                        doc_names_by_source[source_id] = {}
+                return doc_names_by_source[source_id]
+
             sections = payload.get("sections") or []
-            unresolved_by_source: dict[str, list[dict]] = {}
+            unresolved_by_source: dict[str, set[str]] = {}
             raw_items: list[tuple[dict, str]] = []
-            for idx, section in enumerate(sections):
+            for section in sections:
                 src_id = str(section.get("source_id") or "")
                 content = str(section.get("content") or "").strip()
                 if not content or src_id not in allowed_batch:
@@ -268,33 +284,32 @@ class SagClient:
                 chk_id = str(section.get("chunk_id") or "")
                 doc_ids = chunk_docs.get((src_id, chk_id), set())
                 doc_id = next(iter(doc_ids)) if len(doc_ids) == 1 else ""
+                if doc_id and doc_id not in documents_for(src_id):
+                    doc_id = ""
                 if not doc_id and chk_id:
-                    unresolved_by_source.setdefault(src_id, []).append({"n": idx, "chunk_id": chk_id})
+                    unresolved_by_source.setdefault(src_id, set()).add(chk_id)
                 raw_items.append((section, doc_id))
 
-            resolved_fallback: dict[tuple[str, int], CitationDocument] = {}
+            resolved_fallback: dict[tuple[str, str], CitationDocument] = {}
             for src_id, pending in unresolved_by_source.items():
+                chunk_ids = sorted(pending)
                 try:
-                    found = self.citation_documents(src_id, pending)
-                    for idx, doc in found.items():
-                        resolved_fallback[(src_id, idx)] = doc
+                    found = self.citation_documents(src_id, [
+                        {"n": index, "chunk_id": chunk_id} for index, chunk_id in enumerate(chunk_ids)
+                    ])
+                    for index, doc in found.items():
+                        if doc.id in documents_for(src_id):
+                            resolved_fallback[(src_id, chunk_ids[index])] = doc
                 except Exception:
                     continue
 
-            for idx, (section, doc_id) in enumerate(raw_items):
+            for section, doc_id in raw_items:
                 src_id = str(section.get("source_id") or "")
                 chk_id = str(section.get("chunk_id") or "")
-                filename = ""
-                if doc_id:
-                    if src_id not in doc_names_by_source:
-                        try:
-                            doc_names_by_source[src_id] = self.documents(src_id)
-                        except Exception:
-                            doc_names_by_source[src_id] = {}
-                    filename = doc_names_by_source[src_id].get(doc_id, "")
-                elif (src_id, idx) in resolved_fallback:
-                    doc_id = resolved_fallback[(src_id, idx)].id
-                    filename = resolved_fallback[(src_id, idx)].filename
+                fallback = resolved_fallback.get((src_id, chk_id))
+                if not doc_id and fallback is not None:
+                    doc_id = fallback.id
+                filename = documents_for(src_id).get(doc_id, "") if doc_id else ""
                 content = str(section.get("content") or "").strip()
                 dedup_key = (src_id, chk_id, content[:160])
                 if dedup_key in seen_keys:

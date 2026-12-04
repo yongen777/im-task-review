@@ -241,7 +241,7 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
     return router
 
 
-def create_knowledge_answer_routes(repository: KnowledgeBotStore) -> APIRouter:
+def create_knowledge_answer_routes(repository: KnowledgeBotStore, bot: KnowledgeBot | None = None) -> APIRouter:
     router = APIRouter()
 
     @router.get("/h5/kb-answer", response_class=HTMLResponse)
@@ -251,9 +251,9 @@ def create_knowledge_answer_routes(repository: KnowledgeBotStore) -> APIRouter:
         )
         return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
 
-    @router.get("/api/kb/answer/{token}")
-    def kb_answer_detail(token: str):
-        status, data = repository.get_answer_snapshot(token)
+    @router.get("/api/kb/answer")
+    def kb_answer_detail(request: Request):
+        status, data = repository.get_answer_snapshot(request.headers.get("X-KB-Answer-Token", ""))
         if status == "not_found":
             return JSONResponse(
                 {"ok": False, "code": "KB_ANSWER_NOT_FOUND", "message": "完整回答链接不存在或已失效。"},
@@ -264,6 +264,20 @@ def create_knowledge_answer_routes(repository: KnowledgeBotStore) -> APIRouter:
             return JSONResponse(
                 {"ok": False, "code": "KB_ANSWER_EXPIRED", "message": "该完整回答链接已过期，请重新提问获取最新内容。"},
                 status_code=410,
+                headers={"Cache-Control": "no-store"},
+            )
+        owner_phone, source_ids = data.pop("owner_phone"), data.pop("source_ids")
+        member = repository.member_by_phone(owner_phone) if owner_phone and source_ids else None
+        allowed = member is not None and repository.allowed_sources(member, source_ids) == source_ids
+        if allowed and bot is not None:
+            try:
+                allowed = set(source_ids).issubset(bot._catalog())
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                allowed = False
+        if not allowed:
+            return JSONResponse(
+                {"ok": False, "code": "KB_ANSWER_FORBIDDEN", "message": "您已无权查看该完整回答。"},
+                status_code=403,
                 headers={"Cache-Control": "no-store"},
             )
         return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})

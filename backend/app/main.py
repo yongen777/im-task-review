@@ -92,9 +92,11 @@ class SensitiveLogFilter(logging.Filter):
         r"""(?i)(\b(?:corpsecret|access_token|apikey|client_secret|token)=)[^&#\s"'<>]+"""
     )
 
+    _bearer_secret = re.compile(r"""(?i)(\bBearer[ \t]+)(?:<[^>\s]+>|[^\s"',;<>}\]]+)""")
+
     @classmethod
     def redact(cls, text: str) -> str:
-        return cls._query_secret.sub(r"\g<1>***", text)
+        return cls._bearer_secret.sub(r"\g<1>***", cls._query_secret.sub(r"\g<1>***", text))
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
@@ -505,7 +507,7 @@ def create_apps(
             require_directory=True, knowledge_bot_enabled=True,
         )
     )
-    public_app.include_router(create_knowledge_answer_routes(kb_repository))
+    public_app.include_router(create_knowledge_answer_routes(kb_repository, kb_bot))
     if kb_bot is not None:
         public_app.include_router(create_knowledge_callback(
             kb_bot, callback_app_id=kb_config.callback_app_id, main_app_id=chan.config.app_id,

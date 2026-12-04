@@ -514,10 +514,11 @@ def test_only_structured_claims_produce_one_reference_list(monkeypatch):
 
     monkeypatch.setattr(sag, "citation_documents", documents)
     try:
-        answer, sources = bot._retrieve("question", ["s1"])
+        retrieved = bot._retrieve("question", ["s1"])
+        answer = bot._format_answer_with_refs(retrieved)
     finally:
         sag.close()
-    assert sources == ["s1"] and looked_up == [("s1", [1, 2])]
+    assert retrieved.used_sources == ("s1",) and looked_up == [("s1", [1, 2, 3])]
     assert "主张 [1] 与重复 [1]，另一个主张 [2]" in answer
     assert "[3] 和 [4] 是字面量" in answer
     assert "untrusted.example" not in answer
@@ -537,10 +538,11 @@ def test_identically_named_documents_keep_distinct_attribution(monkeypatch):
         claims[0]["n"]: CitationDocument("same-local-id", "Policy.pdf"),
     })
     try:
-        answer, sources = bot._retrieve("question", ["s1", "s2"])
+        retrieved = bot._retrieve("question", ["s1", "s2"])
+        answer = bot._format_answer_with_refs(retrieved)
     finally:
         sag.close()
-    assert sources == ["s1", "s2"]
+    assert retrieved.used_sources == ("s1", "s2")
     assert answer.endswith("参考文档\n[1] Policy.pdf\n[2] Policy.pdf")
 
 
