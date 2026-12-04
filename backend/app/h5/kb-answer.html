@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>知识库完整回答</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px 14px 36px;
+      background: #f4f6f9;
+      color: #1e293b;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    .card {
+      max-width: 720px;
+      margin: 0 auto;
+      background: #ffffff;
+      border-radius: 14px;
+      box-shadow: 0 2px 12px rgba(15, 23, 42, 0.06);
+      padding: 20px 18px;
+      border: 1px solid #e2e8f0;
+    }
+    .tag {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1d4ed8;
+      background: #eff6ff;
+      border-radius: 999px;
+      padding: 2px 10px;
+      margin-bottom: 10px;
+    }
+    .question {
+      font-size: 17px;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 14px;
+      word-break: break-word;
+    }
+    .divider {
+      height: 1px;
+      background: #e2e8f0;
+      margin: 14px 0;
+    }
+    .answer {
+      font-size: 15px;
+      color: #1e293b;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .refs-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #475569;
+      margin: 18px 0 8px;
+    }
+    .refs {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .refs li {
+      font-size: 13px;
+      color: #334155;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 7px 10px;
+      word-break: break-word;
+    }
+    .meta {
+      margin-top: 16px;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+    .status {
+      text-align: center;
+      padding: 36px 12px;
+      color: #64748b;
+      font-size: 14px;
+    }
+    .status.err { color: #be123c; }
+  </style>
+</head>
+<body>
+  <main class="card" id="app">
+    <div class="status" id="loading">正在加载完整回答…</div>
+  </main>
+  <script>
+    (function () {
+      var app = document.getElementById("app");
+      function showError(msg) {
+        app.innerHTML = "";
+        var div = document.createElement("div");
+        div.className = "status err";
+        div.textContent = msg;
+        app.appendChild(div);
+      }
+      var params = new URLSearchParams(window.location.search || "");
+      var token = (params.get("token") || "").trim();
+      if (!token) {
+        showError("缺少访问令牌，请从密信消息中的链接重新打开。");
+        return;
+      }
+      fetch("/api/kb/answer/" + encodeURIComponent(token), { cache: "no-store" })
+        .then(function (resp) {
+          return resp.json().then(function (data) { return { status: resp.status, data: data }; });
+        })
+        .then(function (res) {
+          if (!res.data || !res.data.ok) {
+            showError((res.data && res.data.message) || "完整回答不存在或已过期。");
+            return;
+          }
+          app.innerHTML = "";
+          var tag = document.createElement("div");
+          tag.className = "tag";
+          tag.textContent = "知识库完整回答";
+          app.appendChild(tag);
+
+          var q = document.createElement("h1");
+          q.className = "question";
+          q.textContent = res.data.question || "";
+          app.appendChild(q);
+
+          var div1 = document.createElement("div");
+          div1.className = "divider";
+          app.appendChild(div1);
+
+          var body = document.createElement("div");
+          body.className = "answer";
+          body.textContent = res.data.answer_text || "";
+          app.appendChild(body);
+
+          var refs = Array.isArray(res.data.references) ? res.data.references : [];
+          if (refs.length > 0) {
+            var rt = document.createElement("div");
+            rt.className = "refs-title";
+            rt.textContent = "参考文档";
+            app.appendChild(rt);
+            var ul = document.createElement("ul");
+            ul.className = "refs";
+            for (var i = 0; i < refs.length; i++) {
+              var item = refs[i] || {};
+              var nums = Array.isArray(item.numbers) ? item.numbers.map(function (n) { return "[" + n + "]"; }).join(" ") : "";
+              var li = document.createElement("li");
+              li.textContent = (nums ? nums + " " : "") + (item.name || "");
+              ul.appendChild(li);
+            }
+            app.appendChild(ul);
+          }
+
+          if (res.data.created_at || res.data.expires_at) {
+            var meta = document.createElement("div");
+            meta.className = "meta";
+            meta.textContent = "生成时间：" + (res.data.created_at || "-") + " · 链接有效期至：" + (res.data.expires_at || "-");
+            app.appendChild(meta);
+          }
+        })
+        .catch(function () {
+          showError("加载失败，请检查网络连接后重试。");
+        });
+    })();
+  </script>
+</body>
+</html>

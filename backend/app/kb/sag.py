@@ -14,7 +14,10 @@ import httpx
 
 logger = logging.getLogger(__name__)
 _MAX_ASK_SOURCES = 8
+_MAX_SEARCH_SOURCES = 16
 _ASK_SECONDS = 120
+_SEARCH_SECONDS = 25
+_META_CACHE_SECONDS = 60.0
 _KNOWLEDGE_TOOLS = {"get_time", "search_context", "get_entity"}
 _ENTERPRISE_AGENT_NAME = "IMTask 企业知识库助手"
 _ENTERPRISE_SYSTEM_PROMPT = (
@@ -34,19 +37,38 @@ class CitationDocument:
     filename: str
 
 
+@dataclass(frozen=True)
+class RetrievedEvidence:
+    source_id: str
+    source_name: str
+    chunk_id: str
+    heading: str
+    content: str
+    score: float
+    document_id: str = ""
+    filename: str = ""
+
+
 class SagClient:
     def __init__(self, api_url: str, user: str, *, http: httpx.Client | None = None) -> None:
         base = api_url.rstrip("/")
         self._base = base if base.endswith("/api/v1") else f"{base}/api/v1"
         self._user = user
         self._http = http if http is not None else httpx.Client(
-            timeout=httpx.Timeout(30.0, connect=3.0), trust_env=False, follow_redirects=False,
+            timeout=httpx.Timeout(30.0, connect=3.0),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            trust_env=False,
+            follow_redirects=False,
         )
         self._owns_http = http is None
         self._token: str | None = None
         self._token_lock = threading.Lock()
         self._agent_id: str | None = None
         self._agent_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._docs_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        self._graph_cache: dict[str, tuple[float, list[dict]]] = {}
+        self._outline_cache: dict[tuple[str, str], tuple[float, set[str]]] = {}
 
     def close(self) -> None:
         if self._owns_http:
@@ -94,8 +116,23 @@ class SagClient:
     def update_source(self, source_id: str, fields: dict) -> dict:
         return self._request("PATCH", f"/sources/{quote(source_id, safe='')}", json=fields, timeout=10)
 
+    def invalidate_meta(self, source_id: str | None = None) -> None:
+        with self._meta_lock:
+            if source_id is None:
+                self._docs_cache.clear()
+                self._graph_cache.clear()
+                self._outline_cache.clear()
+                return
+            self._docs_cache.pop(source_id, None)
+            self._graph_cache.pop(source_id, None)
+            for key in [k for k in self._outline_cache if k[0] == source_id]:
+                self._outline_cache.pop(key, None)
+
     def delete_source(self, source_id: str) -> dict:
-        return self._request("DELETE", f"/sources/{quote(source_id, safe='')}", timeout=15)
+        try:
+            return self._request("DELETE", f"/sources/{quote(source_id, safe='')}", timeout=15)
+        finally:
+            self.invalidate_meta(source_id)
 
     @staticmethod
     def _documents_path(source_id: str) -> str:
@@ -109,31 +146,74 @@ class SagClient:
         return self._request("GET", f"{path}/{quote(document_id, safe='')}", timeout=5)
 
     def upload_document(self, source_id: str, filename: str, stream: BinaryIO) -> dict:
-        return self._request("POST", self._documents_path(source_id),
-                             files={"file": (filename, stream, "application/octet-stream")},
-                             timeout=httpx.Timeout(60, connect=3))
+        try:
+            return self._request("POST", self._documents_path(source_id),
+                                 files={"file": (filename, stream, "application/octet-stream")},
+                                 timeout=httpx.Timeout(60, connect=3))
+        finally:
+            self.invalidate_meta(source_id)
 
     def delete_document(self, source_id: str, document_id: str) -> dict:
         path = self._documents_path(source_id)
-        return self._request("DELETE", f"{path}/{quote(document_id, safe='')}", timeout=15)
+        try:
+            return self._request("DELETE", f"{path}/{quote(document_id, safe='')}", timeout=15)
+        finally:
+            self.invalidate_meta(source_id)
 
     def job(self, job_id: str) -> dict:
         return self._request("GET", f"/jobs/{quote(job_id, safe='')}", timeout=5)
 
     def documents(self, source_id: str) -> dict[str, str]:
+        now = time.monotonic()
+        with self._meta_lock:
+            cached = self._docs_cache.get(source_id)
+            if cached is not None and now < cached[0]:
+                return dict(cached[1])
         rows = self.document_list(source_id)
-        return {row["id"]: row["filename"] for row in rows if row["source_id"] == source_id}
+        mapping = {row["id"]: row["filename"] for row in rows if row["source_id"] == source_id}
+        with self._meta_lock:
+            self._docs_cache[source_id] = (time.monotonic() + _META_CACHE_SECONDS, dict(mapping))
+        return mapping
 
-    def citation_documents(self, source_id: str, citations: list[dict]) -> dict[int, CitationDocument]:
-        documents = self.documents(source_id)
-        if not documents:
-            return {}
+    def _cached_graph_events(self, source_id: str) -> list[dict]:
+        now = time.monotonic()
+        with self._meta_lock:
+            cached = self._graph_cache.get(source_id)
+            if cached is not None and now < cached[0]:
+                return list(cached[1])
         source_path = f"/sources/{quote(source_id, safe='')}"
         try:
             events = self._request("GET", f"{source_path}/graph", timeout=5,
                                    params={"entity_limit": 1})["events"]
         except httpx.HTTPError:
-            events = []
+            return []
+        with self._meta_lock:
+            self._graph_cache[source_id] = (time.monotonic() + _META_CACHE_SECONDS, list(events))
+        return events
+
+    def _cached_outline_chunks(self, source_id: str, document_id: str) -> set[str]:
+        now = time.monotonic()
+        cache_key = (source_id, document_id)
+        with self._meta_lock:
+            cached = self._outline_cache.get(cache_key)
+            if cached is not None and now < cached[0]:
+                return set(cached[1])
+        source_path = f"/sources/{quote(source_id, safe='')}"
+        try:
+            result = self._request("GET", f"{source_path}/outline", timeout=5,
+                                   params={"document_id": document_id})
+        except httpx.HTTPError:
+            return set()
+        chunks = {item["chunk_id"] for item in result["outline"]} if result.get("document_id") == document_id else set()
+        with self._meta_lock:
+            self._outline_cache[cache_key] = (time.monotonic() + _META_CACHE_SECONDS, set(chunks))
+        return chunks
+
+    def citation_documents(self, source_id: str, citations: list[dict]) -> dict[int, CitationDocument]:
+        documents = self.documents(source_id)
+        if not documents:
+            return {}
+        events = self._cached_graph_events(source_id)
         by_citation = {}
         for citation in citations:
             event_ids = {event["id"] for event in citation.get("event_refs", [])}
@@ -149,18 +229,137 @@ class SagClient:
                       and not by_citation[citation["n"]]]
         if unresolved and len(documents) <= 5:
             for document_id in documents:
-                try:
-                    result = self._request("GET", f"{source_path}/outline", timeout=5,
-                                           params={"document_id": document_id})
-                except httpx.HTTPError:
-                    continue
-                if result["document_id"] == document_id:
-                    chunks = {item["chunk_id"] for item in result["outline"]}
-                    for citation in unresolved:
-                        if citation["chunk_id"] in chunks:
-                            by_citation[citation["n"]].add(document_id)
+                chunks = self._cached_outline_chunks(source_id, document_id)
+                for citation in unresolved:
+                    if citation["chunk_id"] in chunks:
+                        by_citation[citation["n"]].add(document_id)
         return {n: CitationDocument(doc_id, documents[doc_id])
                 for n, ids in by_citation.items() if len(ids) == 1 for doc_id in ids}
+
+    def search_sections(self, query: str, source_ids: list[str], *, top_k: int = 20) -> list[RetrievedEvidence]:
+        """无状态只读检索：走 /api/v1/search/stream 取首帧 result 即断流，零写锁、零多余 LLM。"""
+        scope = list(dict.fromkeys(s for s in source_ids if isinstance(s, str) and s.strip()))
+        if not scope:
+            raise ValueError("SAG search requires an explicit source scope")
+        collected: list[RetrievedEvidence] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        for offset in range(0, len(scope), _MAX_SEARCH_SOURCES):
+            batch = scope[offset:offset + _MAX_SEARCH_SOURCES]
+            payload = self._search_stream_result(query, batch, top_k=top_k)
+            allowed_batch = set(batch)
+            # 优先使用 result 帧自带 events 中的 chunk_id -> document_id 映射，避免额外查 /graph。
+            chunk_docs: dict[tuple[str, str], set[str]] = {}
+            for event in payload.get("events") or []:
+                src_id = event.get("source_id") or ""
+                chk_id = event.get("chunk_id") or ""
+                doc_id = event.get("document_id") or ""
+                if src_id in allowed_batch and chk_id and doc_id:
+                    chunk_docs.setdefault((src_id, chk_id), set()).add(doc_id)
+
+            doc_names_by_source: dict[str, dict[str, str]] = {}
+            sections = payload.get("sections") or []
+            unresolved_by_source: dict[str, list[dict]] = {}
+            raw_items: list[tuple[dict, str]] = []
+            for idx, section in enumerate(sections):
+                src_id = str(section.get("source_id") or "")
+                content = str(section.get("content") or "").strip()
+                if not content or src_id not in allowed_batch:
+                    continue
+                chk_id = str(section.get("chunk_id") or "")
+                doc_ids = chunk_docs.get((src_id, chk_id), set())
+                doc_id = next(iter(doc_ids)) if len(doc_ids) == 1 else ""
+                if not doc_id and chk_id:
+                    unresolved_by_source.setdefault(src_id, []).append({"n": idx, "chunk_id": chk_id})
+                raw_items.append((section, doc_id))
+
+            resolved_fallback: dict[tuple[str, int], CitationDocument] = {}
+            for src_id, pending in unresolved_by_source.items():
+                try:
+                    found = self.citation_documents(src_id, pending)
+                    for idx, doc in found.items():
+                        resolved_fallback[(src_id, idx)] = doc
+                except Exception:
+                    continue
+
+            for idx, (section, doc_id) in enumerate(raw_items):
+                src_id = str(section.get("source_id") or "")
+                chk_id = str(section.get("chunk_id") or "")
+                filename = ""
+                if doc_id:
+                    if src_id not in doc_names_by_source:
+                        try:
+                            doc_names_by_source[src_id] = self.documents(src_id)
+                        except Exception:
+                            doc_names_by_source[src_id] = {}
+                    filename = doc_names_by_source[src_id].get(doc_id, "")
+                elif (src_id, idx) in resolved_fallback:
+                    doc_id = resolved_fallback[(src_id, idx)].id
+                    filename = resolved_fallback[(src_id, idx)].filename
+                content = str(section.get("content") or "").strip()
+                dedup_key = (src_id, chk_id, content[:160])
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                collected.append(RetrievedEvidence(
+                    source_id=src_id,
+                    source_name=str(section.get("source_name") or ""),
+                    chunk_id=chk_id,
+                    heading=str(section.get("heading") or "").strip(),
+                    content=content,
+                    score=float(section.get("score") or 0.0),
+                    document_id=doc_id,
+                    filename=" ".join(filename.split())[:100] if filename else "",
+                ))
+        collected.sort(key=lambda item: item.score, reverse=True)
+        return collected[:top_k]
+
+    def _search_stream_result(self, query: str, source_ids: list[str], *, top_k: int) -> dict:
+        token = self._access_token()
+        for attempt in range(2):
+            with self._http.stream(
+                "POST", f"{self._base}/search/stream",
+                headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
+                json={
+                    "query": query,
+                    "source_ids": source_ids,
+                    "top_k": max(1, min(int(top_k), 50)),
+                    "save_exploration": False,
+                },
+                timeout=httpx.Timeout(float(_SEARCH_SECONDS), connect=3.0),
+            ) as response:
+                if attempt or response.status_code != 401:
+                    response.raise_for_status()
+                    return self._read_search_result_frame(response)
+            token = self._access_token(rejected=token)
+        raise RuntimeError("SAG search authentication failed")
+
+    @staticmethod
+    def _read_search_result_frame(response: httpx.Response) -> dict:
+        if response.headers.get("content-type", "").split(";", 1)[0] != "text/event-stream":
+            raise ValueError("SAG search stream did not return an event stream")
+        deadline = time.monotonic() + _SEARCH_SECONDS
+        event_name = ""
+        data_lines: list[str] = []
+        for line in response.iter_lines():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("SAG search timed out")
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+            elif not line:
+                if data_lines:
+                    raw = "\n".join(data_lines)
+                    data_lines.clear()
+                    if event_name == "result":
+                        parsed = json.loads(raw)
+                        if not isinstance(parsed, dict):
+                            raise ValueError("SAG search result payload invalid")
+                        return parsed
+                    if event_name == "error":
+                        raise RuntimeError("SAG search stream reported error")
+                event_name = ""
+        raise ValueError("SAG search stream ended without a result frame")
 
     def _enterprise_agent_id(self) -> str:
         with self._agent_lock:

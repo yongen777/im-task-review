@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path as FilePath
 import re
 from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, constr
 from starlette.concurrency import run_in_threadpool
 
@@ -19,12 +20,14 @@ from .bot import KnowledgeBot
 from .management import KnowledgeManagement, MAX_BATCH_FILES, MAX_FILE_BYTES, UPLOAD_EXTENSIONS
 from .management_routes import create_management_routes
 from .settings import valid_api_url
+from .storage import KnowledgeBotStore
 
 logger = logging.getLogger(__name__)
 
 CALLBACK_PATH = "/api/kb/zdxlz/callback"
 ADMIN_PATH = "/api/admin/channel-config/kb"
 _MAX_CALLBACK_BYTES = 65536
+_KB_ANSWER_HTML = FilePath(__file__).resolve().parent.parent / "h5" / "kb-answer.html"
 
 SourceId = constr(strict=True, min_length=1, max_length=128)
 DepartmentId = constr(strict=True, min_length=1, max_length=1024)
@@ -235,4 +238,34 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
         return JSONResponse(repository.scope_options(), headers={"Cache-Control": "no-store"})
 
     router.include_router(create_management_routes(ADMIN_PATH, manager, authorize))
+    return router
+
+
+def create_knowledge_answer_routes(repository: KnowledgeBotStore) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/h5/kb-answer", response_class=HTMLResponse)
+    def kb_answer_page():
+        html = _KB_ANSWER_HTML.read_text(encoding="utf-8") if _KB_ANSWER_HTML.is_file() else (
+            "<!DOCTYPE html><html><body><p>页面资源缺失</p></body></html>"
+        )
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/kb/answer/{token}")
+    def kb_answer_detail(token: str):
+        status, data = repository.get_answer_snapshot(token)
+        if status == "not_found":
+            return JSONResponse(
+                {"ok": False, "code": "KB_ANSWER_NOT_FOUND", "message": "完整回答链接不存在或已失效。"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        if status == "expired" or data is None:
+            return JSONResponse(
+                {"ok": False, "code": "KB_ANSWER_EXPIRED", "message": "该完整回答链接已过期，请重新提问获取最新内容。"},
+                status_code=410,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})
+
     return router

@@ -132,15 +132,16 @@ class KnowledgeManagement:
             state._insert_audit_unlocked(actor, action, "kb_source", source_id, {"source_id": source_id, **detail})
             state.conn.commit()
 
-    def invalidate_sources(self) -> None:
+    def invalidate_sources(self, source_id: str | None = None) -> None:
         if self.bot is not None:
-            self.bot.invalidate_sources()
+            self.bot.invalidate_sources(source_id)
 
     def save_scope(self, source_id: str, mode: str, departments: list[dict], members: list[dict], actor: str) -> None:
         with self._source_operation(source_id), self.sag_for(self.config()) as sag:
             if not any(source["id"] == source_id and source["status"] not in DELETING for source in sag.sources()):
                 raise BizError(404, "KB_SOURCE_NOT_FOUND", "所选信源已不存在或正在删除，请刷新后重试")
             self.repository.replace_scope(source_id, mode, departments, members, actor)
+            self.invalidate_sources(source_id)
 
     def delete_source(self, sag: SagClient, engine: str, source_id: str, actor: str) -> dict:
         with self._source_operation(source_id):
@@ -170,6 +171,7 @@ class KnowledgeManagement:
     def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str) -> dict:
         with self._source_operation(source_id):
             document = sag.upload_document(source_id, filename, stream)
+            self.invalidate_sources(source_id)
             self.audit(actor, "kb.document.upload", source_id, filename=filename, document_id=document["id"])
             return document_view(document)
 
@@ -190,6 +192,7 @@ class KnowledgeManagement:
                 logger.exception("登记知识库文档替换任务失败")
                 raise BizError(503, "KB_REPLACEMENT_SAVE_FAILED",
                                "无法登记替换任务，原文档已保留。请刷新文档列表核对新文件状态。") from None
+            self.invalidate_sources(source_id)
             return document_view(document)
 
     def delete_document(self, sag: SagClient, engine: str, source_id: str, document_id: str, actor: str) -> dict:
@@ -200,6 +203,7 @@ class KnowledgeManagement:
             if document is None:
                 raise BizError(404, "KB_DOCUMENT_NOT_FOUND", "所选文档不存在，请刷新后重试")
             job = sag.delete_document(source_id, document_id)
+            self.invalidate_sources(source_id)
             self.audit(actor, "kb.document.delete", source_id, filename=document["filename"], document_id=document_id)
             return job_view(job)
 
@@ -213,6 +217,7 @@ class KnowledgeManagement:
     def _finish_job(self, operation: Operation, job: dict) -> None:
         if job["status"] == "succeeded":
             self.store.finish(operation)
+            self.invalidate_sources(operation.source_id)
         elif job["status"] in {"failed", "paused"}:
             message = "旧文档删除未完成，新旧文档均保留" if operation.document_id else "SAG 信源清理未完成"
             self._fail(operation, message)

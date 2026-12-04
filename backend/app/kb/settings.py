@@ -13,17 +13,27 @@ from ..channel_config import ChannelConfigStore, mask_value
 from ..channels.zdxlz import ZdxlzChannel
 from ..config import Config, KnowledgeBotConfig
 from ..state import StateStore
+from .pipeline import ChatLlmClient, RerankClient
 from .sag import SagClient
 
 CONFIG_KEY = "kb"
 _CALLBACK_WITHOUT_OVERRIDE = "signed"
+_CLEARED_OPTIONAL = "__cleared__"
 FIELDS = [
-    {"key": "app_id", "label": "发信 AppID", "secret": True, "required": True},
-    {"key": "app_secret", "label": "发信 AppSecret", "secret": True, "required": True},
-    {"key": "verify_token", "label": "回调 Token", "secret": True, "required": True},
-    {"key": "encrypt_key", "label": "回调 EncryptKey", "secret": True, "required": True},
-    {"key": "sag_user", "label": "SAG 固定登录名", "secret": False, "required": True},
+    {"key": "app_id", "label": "发信 AppID", "secret": True, "required": True, "group": "channel"},
+    {"key": "app_secret", "label": "发信 AppSecret", "secret": True, "required": True, "group": "channel"},
+    {"key": "verify_token", "label": "回调 Token", "secret": True, "required": True, "group": "channel"},
+    {"key": "encrypt_key", "label": "回调 EncryptKey", "secret": True, "required": True, "group": "channel"},
+    {"key": "sag_user", "label": "SAG 固定登录名", "secret": False, "required": True, "group": "channel"},
+    {"key": "llm_base_url", "label": "问答模型接口地址（OpenAI 兼容，可选）", "secret": False, "required": False, "group": "model"},
+    {"key": "llm_model", "label": "问答模型名称（如 qwen-plus，可选）", "secret": False, "required": False, "group": "model"},
+    {"key": "llm_api_key", "label": "问答模型 API Key（可选）", "secret": True, "required": False, "group": "model"},
+    {"key": "rerank_url", "label": "精排 Rerank 接口地址（可选）", "secret": False, "required": False, "group": "model"},
+    {"key": "rerank_model", "label": "精排模型名称（如 qwen3.7-text-rerank，可选）", "secret": False, "required": False, "group": "model"},
+    {"key": "rerank_api_key", "label": "精排模型 API Key（可选）", "secret": True, "required": False, "group": "model"},
+    {"key": "rerank_min_score", "label": "精排拒答阈值（0~1，默认 0.25）", "secret": False, "required": False, "group": "model"},
 ]
+_OPTIONAL_CLEARABLE = {field["key"] for field in FIELDS if not field["required"] and not field["secret"]}
 _CONFIG_KEYS = {field["key"] for field in FIELDS} | {"callback_app_id", "api_base", "api_url"}
 
 
@@ -108,7 +118,15 @@ class KnowledgeSettings:
 
     def read(self, *, for_update: bool = False) -> KnowledgeBotConfig:
         saved = self.store.read(CONFIG_KEY, for_update=for_update) or {}
-        changes = {key: saved[key] for key in _CONFIG_KEYS if key in saved}
+        changes = {}
+        for key in _CONFIG_KEYS:
+            if key not in saved:
+                continue
+            val = saved[key]
+            if key in _OPTIONAL_CLEARABLE and val == _CLEARED_OPTIONAL:
+                changes[key] = "0.25" if key == "rerank_min_score" else ""
+            else:
+                changes[key] = val
         if changes.get("callback_app_id") == _CALLBACK_WITHOUT_OVERRIDE:
             changes["callback_app_id"] = ""
         if saved.get("enabled") in {"0", "1"}:
@@ -134,8 +152,16 @@ class KnowledgeSettings:
 
     def candidate(self, existing: KnowledgeBotConfig, changes: dict[str, str], enabled: bool | None,
                   *, probe: bool = False) -> KnowledgeBotConfig:
-        updates = {key: value.strip() for key, value in changes.items() if key in _CONFIG_KEYS and value.strip()}
-        for key in ("api_url", "api_base"):
+        updates: dict[str, str] = {}
+        for key, value in changes.items():
+            if key not in _CONFIG_KEYS:
+                continue
+            cleaned = value.strip()
+            if cleaned:
+                updates[key] = cleaned
+            elif key in _OPTIONAL_CLEARABLE:
+                updates[key] = "0.25" if key == "rerank_min_score" else ""
+        for key in ("api_url", "api_base", "llm_base_url", "rerank_url"):
             if key in updates:
                 updates[key] = updates[key].rstrip("/")
         for address, credential, message in (
@@ -144,9 +170,22 @@ class KnowledgeSettings:
         ):
             if address in updates and updates[address] != getattr(existing, address).rstrip("/") and not updates.get(credential):
                 raise ValueError(message)
+        for address, credential, message in (
+            ("llm_base_url", "llm_api_key", "修改问答模型接口地址时须重新填写问答模型 API Key"),
+            ("rerank_url", "rerank_api_key", "修改精排接口地址时须重新填写精排模型 API Key"),
+        ):
+            old_addr = getattr(existing, address).rstrip("/")
+            if (address in updates and updates[address] and old_addr
+                    and updates[address] != old_addr and getattr(existing, credential)
+                    and not updates.get(credential)):
+                raise ValueError(message)
         kb = replace(existing, **updates)
         if kb.app_id != existing.app_id and "callback_app_id" not in updates:
             kb = replace(kb, callback_app_id="")
+        if not kb.llm_base_url and not kb.llm_model:
+            kb = replace(kb, llm_api_key="")
+        if not kb.rerank_url and not kb.rerank_model:
+            kb = replace(kb, rerank_api_key="")
         if enabled is not None:
             kb = replace(kb, enabled=enabled)
         if self.conflicts_with_main(kb, include_saved=True):
@@ -154,6 +193,20 @@ class KnowledgeSettings:
         for key, label in (("api_url", "SAG API 地址"), ("api_base", "量子密信 API 地址")):
             if not valid_api_url(getattr(kb, key)):
                 raise ValueError(f"{label}必须是有效的 HTTP 或 HTTPS 地址")
+        if bool(kb.llm_base_url) != bool(kb.llm_model):
+            raise ValueError("问答模型接口地址与模型名称需同时填写，或同时留空以使用默认 SAG 问答")
+        if kb.llm_base_url and not valid_api_url(kb.llm_base_url):
+            raise ValueError("问答模型接口地址必须是有效的 HTTP 或 HTTPS 地址")
+        if bool(kb.rerank_url) != bool(kb.rerank_model):
+            raise ValueError("精排接口地址与精排模型名称需同时填写，或同时留空以关闭精排")
+        if kb.rerank_url and not valid_api_url(kb.rerank_url):
+            raise ValueError("精排接口地址必须是有效的 HTTP 或 HTTPS 地址")
+        try:
+            threshold = float(kb.rerank_min_score)
+        except ValueError as exc:
+            raise ValueError("精排拒答阈值必须是 0 到 1 之间的数字") from exc
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("精排拒答阈值必须在 0 到 1 之间")
         for field in FIELDS:
             required = field["required"] and (kb.enabled or probe)
             if required and not getattr(kb, field["key"]).strip():
@@ -165,7 +218,13 @@ class KnowledgeSettings:
         with self._save_lock, self.state.lock, conn:
             existing = self.read(for_update=True)
             kb = self.candidate(existing, changes, enabled)
-            payload = {key: getattr(kb, key) for key in _CONFIG_KEYS if getattr(kb, key)}
+            payload: dict[str, str] = {}
+            for key in _CONFIG_KEYS:
+                val = getattr(kb, key)
+                if val:
+                    payload[key] = val
+                elif key in _OPTIONAL_CLEARABLE:
+                    payload[key] = _CLEARED_OPTIONAL
             payload["callback_app_id"] = kb.callback_app_id or _CALLBACK_WITHOUT_OVERRIDE
             payload["enabled"] = "1" if kb.enabled else "0"
             self.store.write_payload(CONFIG_KEY, payload, now_str=self.state.now_str())
@@ -183,6 +242,8 @@ class KnowledgeSettings:
                          follow_redirects=False, timeout=10.0) as channel_http,
             httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
                          follow_redirects=False, timeout=httpx.Timeout(30.0, connect=3.0)) as sag_http,
+            httpx.Client(transport=_ProbeTransport(trust_env=False), trust_env=False,
+                         follow_redirects=False, timeout=httpx.Timeout(12.0, connect=3.0)) as model_http,
         ):
             sag = SagClient(kb.api_url, kb.sag_user, http=sag_http)
             channel = ZdxlzChannel(channel_config(self.config, kb), http_client=channel_http)
@@ -195,4 +256,17 @@ class KnowledgeSettings:
                 sag_ok = True
             except Exception:
                 sag_ok = False
-        return {"zdxlz": token_ok, "sag": sag_ok}
+            checks: dict[str, bool] = {"zdxlz": token_ok, "sag": sag_ok}
+            if kb.has_direct_llm:
+                try:
+                    llm_client = ChatLlmClient(kb.llm_base_url, kb.llm_model, kb.llm_api_key, http=model_http)
+                    checks["llm"] = llm_client.ping()
+                except Exception:
+                    checks["llm"] = False
+            if kb.has_rerank:
+                try:
+                    rerank_client = RerankClient(kb.rerank_url, kb.rerank_model, kb.rerank_api_key, http=model_http)
+                    checks["rerank"] = bool(rerank_client.rerank("测试", ["测试文档"], top_n=1))
+                except Exception:
+                    checks["rerank"] = False
+        return checks

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import secrets
 from dataclasses import dataclass
 from datetime import timedelta
 from threading import Lock
 
-from ..config import format_dt
+from ..config import format_dt, parse_dt
 from ..state import StateStore
 
 _CREATE_SCOPE = """
@@ -24,6 +25,17 @@ CREATE TABLE IF NOT EXISTS kb_question_log (
     created_at VARCHAR(32) NOT NULL,
     UNIQUE KEY uk_kb_event (event_hash),
     KEY ix_kb_event_created_at (created_at)
+) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+"""
+_CREATE_SNAPSHOT = """
+CREATE TABLE IF NOT EXISTS kb_answer_snapshot (
+    token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    question TEXT NOT NULL,
+    answer_text MEDIUMTEXT NOT NULL,
+    references_json JSON NOT NULL,
+    created_at VARCHAR(32) NOT NULL,
+    expires_at VARCHAR(32) NOT NULL,
+    KEY ix_kb_snapshot_expires_at (expires_at)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
 
@@ -68,6 +80,7 @@ class KnowledgeBotStore:
             with self.state.lock, conn:
                 conn.execute(_CREATE_SCOPE)
                 conn.execute(_CREATE_LOG)
+                conn.execute(_CREATE_SNAPSHOT)
                 old_log = conn.execute(
                     "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
                     "AND table_name = 'kb_question_log' AND column_name = 'question_length'"
@@ -236,5 +249,62 @@ class KnowledgeBotStore:
             if not _table_exists(conn, "kb_question_log"):
                 return 0
             removed = conn.execute("DELETE FROM kb_question_log WHERE created_at < ?", (cutoff,)).rowcount
+            conn.commit()
+        return removed
+
+    def save_answer_snapshot(
+        self, question: str, answer_text: str, references: list[dict], *, ttl_days: int = 7,
+    ) -> str:
+        self.init_schema()
+        now = self.state.now()
+        token = secrets.token_urlsafe(32)
+        created_at = format_dt(now)
+        expires_at = format_dt(now + timedelta(days=max(1, int(ttl_days))))
+        conn = self.state.conn
+        with self.state.lock, conn:
+            conn.execute(
+                "INSERT INTO kb_answer_snapshot(token, question, answer_text, references_json, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (token, question[:4000], answer_text, json.dumps(references, ensure_ascii=False), created_at, expires_at),
+            )
+            conn.commit()
+        return token
+
+    def get_answer_snapshot(self, token: str) -> tuple[str, dict | None]:
+        cleaned = (token or "").strip()
+        if not cleaned or len(cleaned) > 64 or not cleaned.isascii():
+            return "not_found", None
+        self.init_schema()
+        conn = self.state.conn
+        with self.state.lock, conn:
+            row = conn.execute(
+                "SELECT question, answer_text, references_json, created_at, expires_at "
+                "FROM kb_answer_snapshot WHERE token = ?",
+                (cleaned,),
+            ).fetchone()
+            conn.commit()
+        if not row:
+            return "not_found", None
+        try:
+            expires_dt = parse_dt(row["expires_at"])
+        except Exception:
+            return "expired", None
+        if self.state.now() >= expires_dt:
+            return "expired", None
+        return "ok", {
+            "question": row["question"],
+            "answer_text": row["answer_text"],
+            "references": json.loads(row["references_json"] or "[]"),
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def cleanup_answer_snapshots(self) -> int:
+        conn = self.state.conn
+        now_s = format_dt(self.state.now())
+        with self.state.lock, conn:
+            if not _table_exists(conn, "kb_answer_snapshot"):
+                return 0
+            removed = conn.execute("DELETE FROM kb_answer_snapshot WHERE expires_at <= ?", (now_s,)).rowcount
             conn.commit()
         return removed

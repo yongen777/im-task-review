@@ -150,6 +150,7 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
 
         def update(sag, _engine):
             source = sag.update_source(source_id, fields)
+            manager.invalidate_sources(source_id)
             manager.audit(session["username"], "kb.source.update", source_id, fields=sorted(fields))
             return {"source": source}
 

@@ -415,7 +415,7 @@ def create_apps(
 
     from .kb.bot import configure_knowledge_bot
     from .kb.management import KnowledgeManagement
-    from .kb.routes import create_knowledge_admin, create_knowledge_callback
+    from .kb.routes import create_knowledge_admin, create_knowledge_answer_routes, create_knowledge_callback
     from .kb.settings import KnowledgeSettings
     from .kb.storage import KnowledgeBotStore
 
@@ -505,6 +505,7 @@ def create_apps(
             require_directory=True, knowledge_bot_enabled=True,
         )
     )
+    public_app.include_router(create_knowledge_answer_routes(kb_repository))
     if kb_bot is not None:
         public_app.include_router(create_knowledge_callback(
             kb_bot, callback_app_id=kb_config.callback_app_id, main_app_id=chan.config.app_id,

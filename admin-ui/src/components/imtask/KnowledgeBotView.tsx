@@ -21,7 +21,7 @@ interface BotConfig {
   enabled: boolean;
   running: boolean;
   restart_required: boolean;
-  fields: Array<{ key: string; label: string; secret: boolean; required: boolean }>;
+  fields: Array<{ key: string; label: string; secret: boolean; required: boolean; group?: 'channel' | 'model' }>;
   values: Record<string, string>;
 }
 
@@ -67,7 +67,7 @@ export function KnowledgeBotView() {
   const [payload, setPayload] = useState<Record<string, string>>({});
   const [enabled, setEnabled] = useState(false);
   const [configAction, setConfigAction] = useState<'save' | 'test' | null>(null);
-  const [probe, setProbe] = useState<{ zdxlz: boolean; sag: boolean } | null>(null);
+  const [probe, setProbe] = useState<{ zdxlz: boolean; sag: boolean; llm?: boolean; rerank?: boolean } | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
   const [sourceId, setSourceId] = useState('');
   const [draft, setDraft] = useState<SourceScope | null>(null);
@@ -136,9 +136,12 @@ export function KnowledgeBotView() {
 
   const config = data?.config;
   const configDirty = Boolean(config && (enabled !== config.enabled ||
-    Object.entries(payload).some(([key, value]) => value.trim() && (config.fields.some(
-      field => field.key === key && field.secret,
-    ) || value.trim() !== config.values[key]))));
+    Object.entries(payload).some(([key, value]) => {
+      const field = config.fields.find(item => item.key === key);
+      if (!field) return false;
+      if (field.secret) return Boolean(value.trim());
+      return value.trim() !== (config.values[key] ?? '');
+    })));
   const storedScope = data?.scopes[sourceId] ?? defaultScope;
   const selectedSource = data?.sources.find(source => source.id === sourceId && !unavailableSource.has(source.status));
   const scope = draft ?? storedScope;
@@ -227,7 +230,9 @@ export function KnowledgeBotView() {
     setConfigError('');
     setProbe(null);
     try {
-      const result = await api.post<{ checks: { zdxlz: boolean; sag: boolean } }>(endpoint + '/test', { payload });
+      const result = await api.post<{ checks: { zdxlz: boolean; sag: boolean; llm?: boolean; rerank?: boolean } }>(
+        endpoint + '/test', { payload },
+      );
       setProbe(result.checks);
     } catch (err) {
       setConfigError(plainError((err as Error).message));
@@ -306,8 +311,21 @@ export function KnowledgeBotView() {
                   onChange={event => setEnabled(event.target.checked)} />启用知识库机器人
               </label>
               <div className="grid gap-3 sm:grid-cols-2">
-                {config.fields.map(configField)}
+                {config.fields.filter(field => field.group !== 'model').map(configField)}
               </div>
+              {config.fields.some(field => field.group === 'model') && (
+                <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-800">问答大模型与精排配置（可选，私有化通用）</h4>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      支持任意 OpenAI 兼容对话模型与标准 Rerank 接口。留空时自动平滑降级（无精排退回 SAG 粗排，无独立模型退回 SAG 默认问答）。
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {config.fields.filter(field => field.group === 'model').map(configField)}
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap items-end gap-2">
                 <label className="min-w-0 flex-1 space-y-1 text-sm font-medium text-slate-700">
                   <span>公网回调地址</span>
@@ -320,8 +338,10 @@ export function KnowledgeBotView() {
               </div>
               {configError && <p role="alert" className="text-sm text-rose-700">{configError}</p>}
               {probe && (
-                <p role="status" className={`text-sm ${probe.zdxlz && probe.sag ? 'text-emerald-700' : 'text-amber-800'}`}>
-                  量子密信{probe.zdxlz ? '获取令牌成功' : '获取令牌失败'}，SAG {probe.sag ? '登录和访问成功' : '登录或访问失败'}。
+                <p role="status" className={`text-sm ${Object.values(probe).every(Boolean) ? 'text-emerald-700' : 'text-amber-800'}`}>
+                  量子密信{probe.zdxlz ? '获取令牌成功' : '获取令牌失败'}，SAG {probe.sag ? '登录和访问成功' : '登录或访问失败'}
+                  {probe.llm !== undefined && `，问答模型${probe.llm ? '连通正常' : '连接失败'}`}
+                  {probe.rerank !== undefined && `，精排模型${probe.rerank ? '连通正常' : '连接失败'}`}。
                 </p>
               )}
               {(config.restart_required || restartRequired) &&

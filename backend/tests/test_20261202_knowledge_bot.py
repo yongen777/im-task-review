@@ -414,7 +414,7 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
         assert sources == ["s1", "s2"]
         if query == "out of scope":
             return {**sag_response("s3"), "output": "未引用的越权证据也必须拦截"}
-        if query == "你好":
+        if query == "请问你是谁":
             return {"output": "**您好！**", "citations": []}
         if query == "无关问题":
             return {**sag_response(), "output": "暂无足够依据。"}
@@ -446,7 +446,7 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
             assert post_event(client, config.kb, "Q2", question="out of scope").status_code == 200
             wait_for(lambda: len(sent) == 2)
             assert "越权证据" not in sent[1] and "稍后再试" in sent[1]
-            assert post_event(client, config.kb, "Q3", question="你好").status_code == 200
+            assert post_event(client, config.kb, "Q3", question="请问你是谁").status_code == 200
             wait_for(lambda: len(sent) == 3)
             assert post_event(client, config.kb, "Q4", question="无关问题").status_code == 200
             wait_for(lambda: len(sent) == 4)

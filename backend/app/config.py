@@ -116,6 +116,27 @@ def is_valid_public_base_url(url: str) -> bool:
     return scheme in ("http", "https") and bool(host)
 
 
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, min(maximum, int(raw)))
+    except ValueError:
+        return default
+
+
+def _parse_rerank_min_score(raw: str, default: float = 0.25) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        val = float(text)
+    except ValueError:
+        return default
+    return max(0.0, min(1.0, val))
+
+
 @dataclass(frozen=True)
 class KnowledgeBotConfig:
     enabled: bool = False
@@ -127,6 +148,29 @@ class KnowledgeBotConfig:
     verify_token: str = field(default="", repr=False)
     api_base: str = "https://imtwo.zdxlz.com"
     callback_app_id: str = ""
+    # 2026-12-04 企业级问答编排（私有化通用配置，留空自动平滑降级）
+    llm_base_url: str = ""
+    llm_api_key: str = field(default="", repr=False)
+    llm_model: str = ""
+    rerank_url: str = ""
+    rerank_api_key: str = field(default="", repr=False)
+    rerank_model: str = ""
+    rerank_min_score: str = "0.25"
+    max_workers: int = 16
+    max_pending: int = 256
+    cache_ttl_seconds: int = 600
+
+    @property
+    def has_direct_llm(self) -> bool:
+        return bool(self.llm_base_url.strip() and self.llm_model.strip())
+
+    @property
+    def has_rerank(self) -> bool:
+        return bool(self.rerank_url.strip() and self.rerank_model.strip())
+
+    @property
+    def rerank_min_score_value(self) -> float:
+        return _parse_rerank_min_score(self.rerank_min_score, 0.25)
 
     @classmethod
     def from_env(cls) -> "KnowledgeBotConfig":
@@ -141,6 +185,16 @@ class KnowledgeBotConfig:
             verify_token=os.environ.get("IMT_KB_ZDXLZ_VERIFY_TOKEN", "").strip(),
             api_base=os.environ.get("IMT_KB_ZDXLZ_API_BASE", "").strip().rstrip("/")
             or cls.api_base,
+            llm_base_url=os.environ.get("IMT_KB_LLM_BASE_URL", "").strip().rstrip("/"),
+            llm_api_key=os.environ.get("IMT_KB_LLM_API_KEY", "").strip(),
+            llm_model=os.environ.get("IMT_KB_LLM_MODEL", "").strip(),
+            rerank_url=os.environ.get("IMT_KB_RERANK_URL", "").strip().rstrip("/"),
+            rerank_api_key=os.environ.get("IMT_KB_RERANK_API_KEY", "").strip(),
+            rerank_model=os.environ.get("IMT_KB_RERANK_MODEL", "").strip(),
+            rerank_min_score=os.environ.get("IMT_KB_RERANK_MIN_SCORE", "").strip() or cls.rerank_min_score,
+            max_workers=_env_int("IMT_KB_MAX_WORKERS", cls.max_workers, minimum=2, maximum=64),
+            max_pending=_env_int("IMT_KB_MAX_PENDING", cls.max_pending, minimum=16, maximum=1024),
+            cache_ttl_seconds=_env_int("IMT_KB_CACHE_TTL_SECONDS", cls.cache_ttl_seconds, minimum=0, maximum=86400),
         )
 
 

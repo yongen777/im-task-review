@@ -178,11 +178,15 @@ async def run_upload_cleanup_loop(state: StateStore, stop_event: asyncio.Event) 
         try:
             from .kb.storage import KnowledgeBotStore
 
-            removed = await asyncio.to_thread(KnowledgeBotStore(state).cleanup_replays)
+            kb_store = KnowledgeBotStore(state)
+            removed = await asyncio.to_thread(kb_store.cleanup_replays)
             if removed:
                 logger.info("知识库去重记录清理完成，移除 %d 条", removed)
+            removed_snap = await asyncio.to_thread(kb_store.cleanup_answer_snapshots)
+            if removed_snap:
+                logger.info("知识库完整回答快照清理完成，移除 %d 条", removed_snap)
         except Exception:
-            logger.exception("知识库去重记录清理失败")
+            logger.exception("知识库去重/快照记录清理失败")
 
 
 def _to_date(value: DateLike) -> date:
