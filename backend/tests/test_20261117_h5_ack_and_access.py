@@ -50,9 +50,40 @@ def test_completed_upload_with_header_is_rejected_without_reading_body():
         assert (response.status_code, response.json()["code"]) == (400, "ALREADY_SUBMITTED")
         assert "已提交完成" in response.json()["message"]
         with TestClient(_app(store)) as client:
-            legacy = client.post("/api/h5/upload", data={"token": token},
+            legacy = client.post("/api/h5/upload", params={"token": token},
                                  files={"file": ("photo.png", b"unused", "image/png")})
         assert (legacy.status_code, legacy.json()["code"]) == (400, "ALREADY_SUBMITTED")
+    finally:
+        store.close()
+
+
+def test_chunked_authenticated_upload_is_bounded(tmp_path, monkeypatch):
+    store = _store()
+    try:
+        inst = _instance(store, "zdxlz")
+        store.update_template(inst["template_id"], {"spec": {"upload_modules": ["fields", "image"]}})
+        monkeypatch.setattr("app.api.h5.task_upload_max_mb", lambda template: 1)
+        token = _token(store, inst)
+        app = FastAPI()
+        app.include_router(create_h5_router(store, tmp_path / "uploads"))
+
+        async def send_upload():
+            async def multipart():
+                yield (b"--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"large.png\"\r\n"
+                       b"Content-Type: image/png\r\n\r\n")
+                for _ in range(20):
+                    yield b"x" * (64 * 1024)
+                yield b"\r\n--fixture--\r\n"
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                return await client.post("/api/h5/task/upload", content=multipart(), headers={
+                    "Content-Type": "multipart/form-data; boundary=fixture",
+                    "X-H5-Token": token,
+                })
+
+        response = asyncio.run(send_upload())
+        assert (response.status_code, response.json()["code"]) == (413, "FILE_TOO_LARGE")
+        assert not list((tmp_path / "uploads").rglob("*"))
     finally:
         store.close()
 
@@ -123,10 +154,10 @@ def test_upload_rejection_logs_metadata_and_same_instance_without_favicon(tmp_pa
         token = _token(store, inst)
         with TestClient(mw) as client:
             assert client.post("/api/h5/task/info", json={"token": token}).status_code == 200
-            upload = client.post("/api/h5/upload", data={"token": token},
+            upload = client.post("/api/h5/upload", headers={"X-H5-Token": token},
                                  files={"file": ("private-photo.heic", b"x" * 1536, "image/heic")})
             assert (upload.status_code, upload.json()["code"]) == (400, "HEIC_NOT_SUPPORTED")
-            large = client.post("/api/h5/task/upload", data={"token": token},
+            large = client.post("/api/h5/task/upload", headers={"X-H5-Token": token},
                                 files={"file": ("private-photo.png", b"x" * (1024**2 + 512), "image/png")})
             assert (large.status_code, large.json()["code"]) == (400, "FILE_TOO_LARGE")
             reject = client.post("/api/h5/task/submit", json={"token": token, "fields": {"n": 1}})

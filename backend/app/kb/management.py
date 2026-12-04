@@ -6,7 +6,7 @@ import hashlib
 import logging
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
-from threading import Lock
+from threading import Condition
 from typing import BinaryIO
 
 import httpx
@@ -87,7 +87,21 @@ class KnowledgeManagement:
         self.store = ManagementStore(repository)
         self.bot = bot
         self.startup = startup
-        self._operations_lock = Lock()
+        self._operations_lock = Condition()
+        self._active_sources: set[str] = set()
+
+    @contextmanager
+    def _source_operation(self, source_id: str):
+        # 同一信源的删除需要与该信源的文档维护互斥。
+        with self._operations_lock:
+            self._operations_lock.wait_for(lambda: source_id not in self._active_sources)
+            self._active_sources.add(source_id)
+        try:
+            yield
+        finally:
+            with self._operations_lock:
+                self._active_sources.remove(source_id)
+                self._operations_lock.notify_all()
 
     def config(self, saved: KnowledgeBotConfig | None = None) -> KnowledgeBotConfig:
         if self.bot is not None:
@@ -123,13 +137,13 @@ class KnowledgeManagement:
             self.bot.invalidate_sources()
 
     def save_scope(self, source_id: str, mode: str, departments: list[dict], members: list[dict], actor: str) -> None:
-        with self._operations_lock, self.sag_for(self.config()) as sag:
+        with self._source_operation(source_id), self.sag_for(self.config()) as sag:
             if not any(source["id"] == source_id and source["status"] not in DELETING for source in sag.sources()):
                 raise BizError(404, "KB_SOURCE_NOT_FOUND", "所选信源已不存在或正在删除，请刷新后重试")
             self.repository.replace_scope(source_id, mode, departments, members, actor)
 
     def delete_source(self, sag: SagClient, engine: str, source_id: str, actor: str) -> dict:
-        with self._operations_lock:
+        with self._source_operation(source_id):
             operation = Operation(engine, source_id, "", actor)
             self.store.save(operation, "kb.source.delete")
             return job_view(self._submit_source_deletion(sag, operation))
@@ -154,13 +168,14 @@ class KnowledgeManagement:
         return [document_view(item, operations.get(item["id"])) for item in items if item["source_id"] == source_id]
 
     def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str) -> dict:
-        document = sag.upload_document(source_id, filename, stream)
-        self.audit(actor, "kb.document.upload", source_id, filename=filename, document_id=document["id"])
-        return document_view(document)
+        with self._source_operation(source_id):
+            document = sag.upload_document(source_id, filename, stream)
+            self.audit(actor, "kb.document.upload", source_id, filename=filename, document_id=document["id"])
+            return document_view(document)
 
     def replace_document(self, sag: SagClient, engine: str, source_id: str, document_id: str,
                          filename: str, stream: BinaryIO, actor: str) -> dict:
-        with self._operations_lock:
+        with self._source_operation(source_id):
             self._check_replacement(engine, source_id, document_id)
             old = sag.document(source_id, document_id)
             if old.get("status") in DELETING:
@@ -178,7 +193,7 @@ class KnowledgeManagement:
             return document_view(document)
 
     def delete_document(self, sag: SagClient, engine: str, source_id: str, document_id: str, actor: str) -> dict:
-        with self._operations_lock:
+        with self._source_operation(source_id):
             self._check_replacement(engine, source_id, document_id)
             document = next((item for item in sag.document_list(source_id)
                              if item["id"] == document_id and item["source_id"] == source_id), None)
@@ -248,19 +263,23 @@ class KnowledgeManagement:
         config = self.config()
         if not config.sag_user.strip() or not valid_api_url(config.api_url):
             return
-        with self._operations_lock:
-            operations = self.store.operations(self.engine_key(config))
-            deleting_sources = {item.source_id for item in operations if not item.document_id}
-            pending = [item for item in operations if not item.error
-                       and (not item.document_id or item.source_id not in deleting_sources)]
-            if not pending:
-                return
-            with self.sag_for(config) as sag:
-                for operation in pending:
-                    try:
-                        self._advance(sag, operation)
-                    except (httpx.HTTPError, ValueError, KeyError):
-                        logger.warning("知识库后台任务暂未同步，稍后重试")
+        engine = self.engine_key(config)
+        sources = dict.fromkeys(item.source_id for item in self.store.operations(engine) if not item.error)
+        if not sources:
+            return
+        with self.sag_for(config) as sag:
+            for source_id in sources:
+                with self._source_operation(source_id):
+                    # 前台操作可能在等待信源时完成，取得操作权后重新读取。
+                    operations = self.store.operations(engine, source_id)
+                    deleting_source = any(not item.document_id for item in operations)
+                    for operation in operations:
+                        if operation.error or (operation.document_id and deleting_source):
+                            continue
+                        try:
+                            self._advance(sag, operation)
+                        except (httpx.HTTPError, ValueError, KeyError):
+                            logger.warning("知识库后台任务暂未同步，稍后重试")
 
     @asynccontextmanager
     async def lifespan(self, _app):

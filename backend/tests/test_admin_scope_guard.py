@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mysql_testbank import mysql_test_cfg  # noqa: E402
-from admin_test_helpers import post_verified_admin
+from admin_test_helpers import change_test_password, post_verified_admin
 
 from app.api.admin import create_admin_router, register_admin_guard  # noqa: E402
 from app.state import StateStore  # noqa: E402
@@ -69,7 +69,7 @@ def _sub(app: FastAPI, username: str, platforms=None) -> TestClient:
     admin.headers.update({"X-CSRF-Token": r.json()["csrf_token"]})
     _mk_admin(admin, username, platforms)
     c = _login(app, username, PWD)
-    c.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+    change_test_password(c, PWD, "NewPass@2026")
     return c
 
 
@@ -160,7 +160,7 @@ def test_super_admin_cannot_create_business_data() -> None:
         assert upd.status_code == 200, upd.text
         # 授权改成「仅企微」后：该账号建企微角色允许、建密信角色被拒（授权收回即时生效）
         s = _login(app, "s1", PWD)
-        s.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(s, PWD, "NewPass@2026")
         assert s.post("/api/admin/roles", json={"name": "企微组", "platform": "wecom"}).status_code == 200
         denied = s.post("/api/admin/roles", json={"name": "密信组", "platform": "zdxlz"})
         assert denied.status_code == 403, denied.text

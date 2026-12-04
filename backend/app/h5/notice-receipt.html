@@ -208,7 +208,11 @@
       const response = await fetch(api + '/' + action, {
         method: 'POST', cache: 'no-store', headers: { 'Authorization': 'Bearer ' + token },
       });
-      const result = await response.json();
+      const result = await response.json().catch(() => null);
+      if (!result) {
+        if (response.status === 502 || response.status === 504) throw Error('服务暂时不可用，请稍后重试');
+        throw Error('通知暂不可用，请稍后重试');
+      }
       if (!response.ok) {
         const error = new Error(result.message || '通知暂不可用');
         error.code = result.code;

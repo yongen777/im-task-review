@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { api, plainError } from '../../lib/api';
 import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
-import { secondaryButton, usePanelQuery } from './StatisticsView';
+import { secondaryButton, usePanelQuery } from './statisticsShared';
 import { DepartmentTree, type DeptTreeNode } from './DepartmentTree';
 import { AdminScopeHeader } from './AdminScopeHeader';
 import { OrgPickerModal } from './OrgPickerModal';

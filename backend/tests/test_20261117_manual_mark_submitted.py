@@ -104,7 +104,7 @@ def test_mark_with_no_content_stores_submission_and_revokes_all_instance_tokens(
     assert not store.get_h5_token(other_token)["consumed"]
     info = owner.post("/api/h5/task/info", json={"token": tokens[0]})
     assert info.status_code == 200 and not info.json()["window_open"]
-    upload = owner.post("/api/h5/task/upload", data={"token": tokens[0]},
+    upload = owner.post("/api/h5/task/upload", headers={"X-H5-Token": tokens[0]},
                         files={"file": ("new.png", PNG, "image/png")})
     assert upload.status_code == 400 and upload.json()["code"] == "ALREADY_SUBMITTED"
     duplicate = owner.post("/api/h5/task/submit", json={"token": tokens[0]})

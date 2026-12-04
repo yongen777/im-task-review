@@ -524,10 +524,26 @@ def release_lock(connection: tuple) -> None:
         print(f"⚠ 发布锁清理失败，请核查 {REMOTE_DIR}/.release-lock")
 
 
+def _tar_admin_assets(tar_path: Path) -> list[str]:
+    """提取本次发布包内的全部前端静态资源名（含代码分割懒加载 chunk），防止清理步骤误删。"""
+    if not tar_path.is_file():
+        return []
+    try:
+        with tarfile.open(tar_path, "r:gz") as tf:
+            return sorted({
+                Path(m.name).name
+                for m in tf.getmembers()
+                if m.isfile() and m.name.startswith("app/admin_static/assets/")
+            })
+    except (OSError, tarfile.TarError):
+        return []
+
+
 def deploy_release(connection: tuple, tar_path: Path, *, skip_deps: bool, mysql_backup: bool) -> int:
     remote_dir = shlex.quote(REMOTE_DIR)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     backup = f"app.bak-{timestamp}"
+    current_assets = _tar_admin_assets(tar_path)
     print(f"③ 服务器备份（app → {backup}，并备份 VERSION 与 .env）")
     code, _ = ssh_run(
         *connection,
@@ -586,19 +602,21 @@ def deploy_release(connection: tuple, tar_path: Path, *, skip_deps: bool, mysql_
         print("✗ 发布连接或远端命令异常，自动回滚")
         return 2 if rollback_release(connection, backup, public_port) else 3
 
-    cleanup_release(connection)
+    cleanup_release(connection, current_assets=current_assets)
     print("\n✅ 部署完成且验收通过")
     print(f"   应用备份：{REMOTE_DIR}/{backup}（可用 rollback_remote.py --to {backup} 回切）")
     return 0
 
 
-def cleanup_release(connection: tuple) -> None:
+def cleanup_release(connection: tuple, *, current_assets: list[str] | None = None) -> None:
     remote_dir = shlex.quote(REMOTE_DIR)
     print("⑧ 清理生产目录：未被引用的历史构建产物 + tests/scripts 残留")
+    extra_keep = "\n".join(name for name in (current_assets or []) if re.fullmatch(r"[A-Za-z0-9._-]+", name))
     keep_cmd = (
         f"cd {remote_dir} || exit 1; "
         "KEEP=$( (cat app/admin_static/index.html; cat app.bak-*/admin_static/index.html 2>/dev/null) "
-        "| grep -o '/assets/[A-Za-z0-9._-]*' | sort -u | sed 's#^/assets/##' ); "
+        "| grep -o '/assets/[A-Za-z0-9._-]*' | sed 's#^/assets/##' ); "
+        "KEEP=$( printf '%s\\n%s\\n' \"$KEEP\" " + shlex.quote(extra_keep) + " | sed '/^$/d' | sort -u ); "
         "if [ -n \"$KEEP\" ]; then removed=0; for f in app/admin_static/assets/*; do "
         "[ -f \"$f\" ] || continue; b=$(basename \"$f\"); "
         "printf '%s\\n' \"$KEEP\" | grep -Fqx -- \"$b\" || { rm -f -- \"$f\"; removed=$((removed+1)); }; done; "

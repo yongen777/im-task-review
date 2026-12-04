@@ -376,13 +376,16 @@ def test_http_publish_upload_submit_and_private_attachment(portal):
     inst = next(i for i in items if i['template_id'] == task_id)
     opened = client.post('/api/h5/portal/open', headers=headers, json={'instance_id': inst['id']})
     raw = opened.json()['url'].split('#t=')[1]
+    upload_headers = {'X-H5-Token': raw}
     stream = BytesIO()
     Image.new('RGB', (2, 2), 'blue').save(stream, format='PNG')
-    uploaded = client.post('/api/h5/task/upload', data={'token': raw}, files={'file': ('photo.png', stream.getvalue(), 'image/png')})
+    uploaded = client.post('/api/h5/task/upload', headers=upload_headers,
+                           files={'file': ('photo.png', stream.getvalue(), 'image/png')})
     assert uploaded.status_code == 200, uploaded.text
     ref = uploaded.json()['ref']
     document = b'%PDF-1.4\n'
-    uploaded_file = client.post('/api/h5/task/upload', data={'token': raw}, files={'file': ('交接.pdf', document, 'application/pdf')})
+    uploaded_file = client.post('/api/h5/task/upload', headers=upload_headers,
+                                files={'file': ('交接.pdf', document, 'application/pdf')})
     assert uploaded_file.status_code == 200, uploaded_file.text
     file_ref = uploaded_file.json()['ref']
     submitted = client.post('/api/h5/task/submit', json={'token': raw, 'note': '现场正常', 'refs': [ref, file_ref]})

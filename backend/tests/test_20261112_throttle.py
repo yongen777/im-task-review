@@ -2,8 +2,8 @@
 """2026-11-12 晚 · 冲刺模块二地基单测：令牌桶（25 QPS 数学闸门）+ 熔断器。
 
 2665 人压测的**数学层**断言（零真实等待，注入虚拟时钟）：
-  · 25 QPS 桶放行 2665 条 ≥ 106.6s（理论下界）且 ≤ 120s（验收上界）→ 单轮投递规划达标；
-  · 突发容量 burst=25（1 秒存量）先放行 25 条再按速率匀速；
+  · 25 QPS 桶默认先放行 8 条，再以每秒 25 条放行剩余请求；
+  · 显式配置 burst=25 时，先放行 25 条再按速率匀速；
   · 多线程并发借桶仍严格守恒（放行总数 = 等待时间 × 速率 + 初始容量）。
 """
 from __future__ import annotations
@@ -40,22 +40,21 @@ class FakeClock:
 
 
 def test_bucket_25qps_2665_within_120s_gate() -> None:
-    """2665 人 · 25 QPS：前 25 条吃初始容量（burst），其后匀速——
-    理论总等待 = (2665-25)/25 = 105.6s，落在 (0, 120s] → 规范闸门数学层达标。"""
+    """2665 人 · 25 QPS：前 8 条使用默认容量，其余按速率放行。"""
     clk = FakeClock()
     bucket = TokenBucket(rate_per_sec=25.0, clock=clk.tick, sleep=clk.sleep)
     waited = 0.0
     for _ in range(2665):
         waited += bucket.acquire()
-    assert waited >= (2665 - 25) / 25.0 - 0.01, waited  # 速率守恒下界（允许初始突发）
+    assert waited >= (2665 - 8) / 25.0 - 0.01, waited
     assert waited <= 120.0 + 0.01, waited              # 验收上界：120 秒内必须放完
 
 
 def test_bucket_burst_then_smooth_rate() -> None:
-    """burst=速率（25 存量）：前 25 条零等待瞬间放行，其后严格按 0.04s/条匀速——
+    """显式 burst=25：前 25 条零等待瞬间放行，其后严格按 0.04s/条匀速——
     50 条总等待 ≈ 25×0.04 = 1.0s（平滑不触发 429）。"""
     clk = FakeClock()
-    bucket = TokenBucket(rate_per_sec=25.0, clock=clk.tick, sleep=clk.sleep)
+    bucket = TokenBucket(rate_per_sec=25.0, burst=25.0, clock=clk.tick, sleep=clk.sleep)
     w1 = bucket.acquire()   # 初始容量内 → 0 等待
     assert w1 == 0.0
     waited = sum(bucket.acquire() for _ in range(49))  # 存量还剩 24 条 → 25 条需匀速
@@ -64,13 +63,13 @@ def test_bucket_burst_then_smooth_rate() -> None:
 
 
 def test_bucket_conservation_math() -> None:
-    """放行守恒（数学层）：400 条 / 25 QPS / 存量 25 → 墙钟推进 ≥ 375/25 = 15s。
+    """放行守恒（数学层）：400 条 / 25 QPS / 存量 8 → 墙钟推进约 392/25 = 15.68s。
     桶本身是串行化资源，单线程顺序获取与多线程总时长守恒等价（多线程安全另用真实时钟用例验证）。"""
     clk = FakeClock()
     bucket = TokenBucket(rate_per_sec=25.0, clock=clk.tick, sleep=clk.sleep)
     for _ in range(400):
         bucket.acquire()
-    assert clk.now >= 1000.0 + (400 - 25) / 25.0 - 0.1, clk.now
+    assert clk.now >= 1000.0 + (400 - 8) / 25.0 - 0.1, clk.now
 
 
 def test_bucket_multithread_realtime_safe() -> None:

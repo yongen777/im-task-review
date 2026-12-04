@@ -17,6 +17,7 @@ try:
     from fastapi import APIRouter, Request
     from starlette.datastructures import UploadFile
     from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.formparsers import MultiPartException
     from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 except ImportError:  # pragma: no cover
     APIRouter = Request = UploadFile = HTMLResponse = JSONResponse = None  # type: ignore[assignment,misc]
@@ -30,12 +31,15 @@ from ..state import (
     format_deadline_rule, effective_h5_modules, h5_link_expired_message, is_rejected_submission, submission_expired_message,
     task_attachment_limits, task_upload_max_mb,
 )
+from .request_limits import content_length_exceeds
 
 
 # 2026-10-28：补齐日常拍照格式——jpeg（Windows/相机常见）与 webp（微信转发常见）
 ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "jpg", "jpeg", "png", "webp", "bmp", "gif"}
 IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp", "bmp", "gif"}
 UPLOAD_READ_CHUNK_BYTES = 64 * 1024
+UPLOAD_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+UPLOAD_BODY_TOO_LARGE = "上传请求体超出大小上限"
 NOTICE_ATTACHMENT_EXPIRED_MESSAGE = "附件链接已过期或不存在。"
 
 # 2026-10-29 P2-2：绑定接口按 IP 限流（内存计数，单进程生效；默认 5 次/分钟，设 0 关闭）
@@ -810,18 +814,33 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
     @router.post("/api/h5/task/edit-upload")
     async def api_h5_task_upload(request: Request):
         editing = request.url.path.endswith("/edit-upload")
-        raw_token = _extract_token_from_request(request)
-        if raw_token:
-            # New pages send the token in a header so closed tasks are rejected before multipart parsing.
-            _, _, err = _resolve_upload_target(state, raw_token, track_instance(request), editing=editing)
-            if err:
-                return JSONResponse(status_code=err[0], content=err[1])
+        raw_token = _extract_token_from_request(request) or request.query_params.get("token", "").strip()
+        _, template, err = _resolve_upload_target(state, raw_token, track_instance(request), editing=editing)
+        if err:
+            return JSONResponse(status_code=err[0], content=err[1])
+        assert template is not None
+        body_limit = task_upload_max_mb(template) * 1024 * 1024 + UPLOAD_MULTIPART_OVERHEAD_BYTES
+        too_large_response = {"code": "FILE_TOO_LARGE", "message": UPLOAD_BODY_TOO_LARGE}
+        if content_length_exceeds(request, body_limit):
+            return JSONResponse(status_code=413, content=too_large_response)
+
+        bytes_received = 0
+
+        async def receive_bounded():
+            nonlocal bytes_received
+            message = await request.receive()
+            bytes_received += len(message.get("body", b""))
+            if bytes_received > body_limit:
+                # 让 multipart 解析器关闭已创建的临时文件。
+                raise MultiPartException(UPLOAD_BODY_TOO_LARGE)
+            return message
+
         try:
-            async with request.form() as form:
+            upload_request = Request(request.scope, receive=receive_bounded)
+            async with upload_request.form(max_files=1) as form:
                 file = form.get("file")
                 if not isinstance(file, UploadFile):
                     return JSONResponse(status_code=422, content={"code": "VALIDATION_FAILED", "message": "请选择上传文件"})
-                raw_token = raw_token or _extract_token_from_request(request, form.get("token"))
                 filename = file.filename or ""
                 metadata = request.scope.setdefault(H5_ACCESS_META, {})
                 basename = os.path.basename(filename.replace("\\", "/"))
@@ -846,6 +865,8 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
                 )
                 return JSONResponse(status_code=status_code, content=content)
         except StarletteHTTPException as exc:
+            if exc.detail == UPLOAD_BODY_TOO_LARGE:
+                return JSONResponse(status_code=413, content=too_large_response)
             return JSONResponse(status_code=exc.status_code, content={"code": "VALIDATION_FAILED", "message": "上传请求格式错误"})
 
     @router.post("/api/h5/task/attachment")

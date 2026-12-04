@@ -7,6 +7,7 @@ import { api, setCsrfToken } from './lib/api.ts';
 import { registerOnUnauthorized } from './lib/realApi.ts';
 import { ToastProvider } from './lib/toast.tsx';
 import { BrandingProvider } from './lib/branding';
+import { ErrorBoundary } from './components/system/ErrorBoundary';
 import './index.css';
 
 interface MeResponse {
@@ -65,7 +66,10 @@ const RootRouter = () => {
     return <div className="min-h-screen w-full bg-[#f7f8fa]" />;
   }
   if (path === '/change-password' || state.me.must_change_password) {
-    return <ChangePasswordPage onChanged={() => setState({ phase: 'unauthed' })} />;
+    return <ChangePasswordPage onChanged={() => {
+      if (path === '/change-password') window.history.replaceState(null, '', '/');
+      setState({ phase: 'authed', me: { ...state.me, must_change_password: false } });
+    }} />;
   }
   return (
     <App
@@ -80,10 +84,12 @@ const RootRouter = () => {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <BrandingProvider>
-      <ToastProvider>
-        <RootRouter />
-      </ToastProvider>
-    </BrandingProvider>
+    <ErrorBoundary>
+      <BrandingProvider>
+        <ToastProvider>
+          <RootRouter />
+        </ToastProvider>
+      </BrandingProvider>
+    </ErrorBoundary>
   </StrictMode>,
 );

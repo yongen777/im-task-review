@@ -10,7 +10,7 @@ import {
   Save,
   ShieldCheck,
 } from 'lucide-react';
-import { getCsrfToken } from '../../lib/api';
+import { requestJson } from '../../lib/realApi';
 import { copyText } from '../../lib/clipboard';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
@@ -54,22 +54,8 @@ interface ChannelConfigResp {
   enc_key_desc: string;
 }
 
-/* 这个接口把「连通性结果」放在 ok 字段里（ok=false 表示连接失败，但请求本身成功），
-   与全局 api 封装「ok===false 就抛错」的约定冲突，所以这里单独发请求。 */
-async function postJson<T>(url: string, body: unknown): Promise<{ status: number; data: T }> {
-  const res = await fetch(url, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
-    body: JSON.stringify(body),
-  });
-  let data: any = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  return { status: res.status, data: data as T };
+function postJson<T>(url: string, body: unknown, acceptFalse = false): Promise<T> {
+  return requestJson<T>(url, { method: 'POST', body, acceptFalse });
 }
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -97,10 +83,7 @@ const ChannelSettingsView: React.FC = () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await fetch('/api/admin/channel-config', { credentials: 'same-origin' });
-      if (res.status === 401) throw new Error('登录已过期，请重新登录');
-      const data = (await res.json()) as ChannelConfigResp & { ok?: boolean; message?: string };
-      if (!res.ok || data?.ok === false) throw new Error(data?.message || `HTTP_${res.status}`);
+      const data = await requestJson<ChannelConfigResp>('/api/admin/channel-config');
       setState(data);
       // 多通道：默认选中「当前启用平台」（active_channel）；没有则选已启用列表第一个，再退第一个。
       setPicked((prev) => prev
@@ -162,12 +145,10 @@ const ChannelSettingsView: React.FC = () => {
     setTesting(true);
     setTestResult(null);
     try {
-      const { status, data } = await postJson<{ ok: boolean; detail: string }>(
+      const data = await postJson<{ ok: boolean; detail: string }>(
         '/api/admin/channel-config/test',
-        { channel: current.channel, payload: form },
+        { channel: current.channel, payload: form }, true,
       );
-      if (status === 401) throw new Error('登录已过期，请重新登录');
-      if (status >= 400) throw new Error((data as any)?.message || `HTTP_${status}`);
       setTestResult({ ok: !!data.ok, detail: data.detail || (data.ok ? '连接成功' : '连接失败') });
     } catch (err) {
       setTestResult({ ok: false, detail: err instanceof Error ? err.message : '测试请求失败' });
@@ -184,14 +165,10 @@ const ChannelSettingsView: React.FC = () => {
     }
     setSaving(true);
     try {
-      const { status, data } = await postJson<{ ok: boolean; message?: string; masked?: Record<string, string> }>(
+      const data = await postJson<{ ok: boolean; message?: string; masked?: Record<string, string> }>(
         '/api/admin/channel-config',
         { channel: current.channel, payload: form },
       );
-      if (status === 401) throw new Error('登录已过期，请重新登录');
-      if (status >= 400 || data?.ok === false) {
-        throw new Error((data as any)?.message || `HTTP_${status}`);
-      }
       setSavedHint(data.message || '重启服务后生效');
       setForm({});
       toast.success('凭证已加密保存，重启服务后生效', '保存成功');
@@ -209,12 +186,10 @@ const ChannelSettingsView: React.FC = () => {
       ? currentEnabled.filter((x) => x !== channel)
       : [...currentEnabled, channel];
     try {
-      const { status, data } = await postJson<{ ok: boolean; message?: string; enabled_channels?: string[] }>(
+      await postJson(
         '/api/admin/channel-config/enabled',
         { channels: next },
       );
-      if (status === 401) throw new Error('登录已过期，请重新登录');
-      if (status >= 400 || data?.ok === false) throw new Error((data as any)?.message || `HTTP_${status}`);
       toast.success('通道启用状态已更新，重启服务后生效', '已保存');
       await load();
     } catch (err) {

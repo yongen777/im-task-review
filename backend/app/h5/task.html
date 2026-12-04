@@ -43,6 +43,7 @@
       width: 100%;
       max-width: 480px;
       min-height: 100vh;
+      min-height: 100vh;
       min-height: 100dvh;
       margin: 0 auto;
       background: var(--canvas);
@@ -54,6 +55,7 @@
       html, body { background: var(--backdrop); }
       body { padding: 20px 16px; }
       .shell {
+        min-height: calc(100vh - 40px);
         min-height: calc(100vh - 40px);
         min-height: calc(100dvh - 40px);
         border-radius: 16px;
@@ -587,16 +589,89 @@
         history.replaceState(null, "", "#" + params.toString());
         location.reload();
       }
+      function responseError(status) {
+        if (status === 413) return "文件过大，请缩小后重试";
+        if (status === 502 || status === 504) return "服务暂时不可用，请稍后重试";
+        if (status === 401) return "链接已失效，请重新打开任务";
+        return "服务器响应异常，请稍后重试";
+      }
+
       async function taskRequest(route, options, timeout = 20000) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeout);
         try {
           const response = await fetch(route, { ...options, signal: controller.signal, cache: "no-store" });
-          const data = response.ok && route.endsWith("/attachment") ? await response.blob() : await response.json();
-          return { ok: response.ok, data };
+          if (response.ok && route.endsWith("/attachment")) return { ok: true, data: await response.blob() };
+          const data = await response.json().catch(() => null);
+          if (controller.signal.aborted) throw Error("操作超时，请重试");
+          return { ok: response.ok && Boolean(data), data: data || { message: responseError(response.status) } };
         } catch (error) {
           throw Error(controller.signal.aborted ? "操作超时，请重试" : "网络请求失败，请重试");
         } finally { clearTimeout(timer); }
+      }
+
+      async function optimizeImage(file) {
+        const original = { blob: file, name: file.name };
+        if (/\.gif$/i.test(file.name) || /^image\/gif$/i.test(file.type)) return original;
+        if (!/\.(jpe?g|png|webp|bmp)$/i.test(file.name)) return original;
+        let objectUrl;
+        try {
+          objectUrl = URL.createObjectURL(file);
+          const img = new Image();
+          await new Promise((resolve, reject) => {
+            img.onload = resolve;
+            img.onerror = reject;
+            img.src = objectUrl;
+          });
+          const longestSide = Math.max(img.naturalWidth, img.naturalHeight);
+          if (file.size <= 2 * 1024 * 1024 && longestSide <= 2048) return original;
+          const ratio = Math.min(1, 2048 / longestSide);
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * ratio));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * ratio));
+          const context = canvas.getContext("2d");
+          if (!context || !canvas.toBlob) return original;
+          context.fillStyle = "#fff";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.82));
+          canvas.width = canvas.height = 1;
+          if (blob && blob.type === "image/jpeg" && blob.size > 0 && blob.size < file.size) {
+            return { blob, name: file.name.replace(/\.[^.]+$/, ".jpg") };
+          }
+        } catch (error) { /* 不支持解码或压缩时保留原图 */ }
+        finally { if (objectUrl) URL.revokeObjectURL(objectUrl); }
+        return original;
+      }
+
+      function uploadTaskFile(file, onProgress) {
+        const body = new FormData();
+        body.append("file", file.blob, file.name);
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", editing ? "/api/h5/task/edit-upload" : "/api/h5/task/upload");
+          xhr.setRequestHeader("X-H5-Token", token);
+          xhr.timeout = 300000;
+          xhr.upload.onprogress = event => {
+            if (event.lengthComputable) onProgress(Math.round(event.loaded * 100 / event.total));
+          };
+          xhr.onload = () => {
+            let data;
+            try { data = JSON.parse(xhr.responseText); } catch (error) { /* 网关可能返回 HTML */ }
+            if (xhr.status >= 200 && xhr.status < 300 && data && data.ref) {
+              resolve(data);
+              return;
+            }
+            if (data && data.code === "FILE_TYPE_REJECTED" && /^image\//i.test(file.blob.type)) {
+              reject(Error("图片校验未通过，请改用 JPG、PNG、WEBP、BMP 或 GIF"));
+              return;
+            }
+            reject(Error((data && data.message) || responseError(xhr.status)));
+          };
+          xhr.onerror = () => reject(Error("网络异常，请重试"));
+          xhr.ontimeout = () => reject(Error("上传超时，请重试"));
+          xhr.send(body);
+        });
       }
       function showTaskTime(instance, publishedAt) {
         const time = document.getElementById("taskTime");
@@ -978,6 +1053,11 @@
             uploadStatus.className = "upload-status";
             uploadStatus.setAttribute("role", "status");
             body.appendChild(uploadStatus);
+            const uploadProgress = document.createElement("progress");
+            uploadProgress.max = 100;
+            uploadProgress.hidden = true;
+            uploadProgress.setAttribute("aria-label", title + "进度");
+            body.appendChild(uploadProgress);
 
             const refList = document.createElement("div");
             refList.className = "ref-list";
@@ -1036,61 +1116,100 @@
               }
             }
             renderUploads();
-            fileInp.addEventListener("change", async () => {
-              const chosen = Array.from(fileInp.files);
-              fileInp.value = "";
-              if (!chosen.length) return;
-              if (chosen.length + (limit > 1 ? uploaded.length : 0) > limit) {
+            const failedList = document.createElement("div");
+            failedList.className = "ref-list";
+            body.appendChild(failedList);
+            const failed = new Set();
+            const hardLimit = data.template.kind === "image" ? 9 : 20;
+            const maxMB = Math.min(Number(data.template.max_file_mb) || hardLimit, hardLimit);
+
+            function renderFailures() {
+              failedList.replaceChildren();
+              failed.forEach(item => {
+                const row = document.createElement("div");
+                row.className = "attachment-row";
+                const message = document.createElement("span");
+                message.className = "filename";
+                message.textContent = item.file.name + " · " + item.error;
+                const retry = document.createElement("button");
+                retry.type = "button";
+                retry.className = "secondary";
+                retry.textContent = "重试";
+                retry.onclick = () => uploadFiles([item]);
+                const remove = document.createElement("button");
+                remove.type = "button";
+                remove.className = "secondary";
+                remove.textContent = "移除";
+                remove.onclick = () => {
+                  if (fileInp.disabled || submitBtn.disabled) return;
+                  failed.delete(item);
+                  renderFailures();
+                };
+                row.append(message, retry, remove);
+                failedList.appendChild(row);
+              });
+            }
+
+            async function uploadFiles(items) {
+              if (fileInp.disabled || submitBtn.disabled || !items.length) return;
+              if (items.length + (limit > 1 ? uploaded.length : 0) > limit) {
                 showMsg("最多上传 " + limit + " " + unit, "error");
                 return;
               }
               fileInp.disabled = true;
               activeUploads++;
-              uploadStatus.textContent = "正在上传…";
               try {
-                for (const f of chosen) {
-                  const fname = (f.name || "").toLowerCase();
-                  const ftype = (f.type || "").toLowerCase();
-                  if (fname.endsWith(".heic") || fname.endsWith(".heif") || /hei[cf]/.test(ftype)) {
-                    showMsg("暂不支持 HEIC 原图格式，请截图或转为 JPG/PNG 后上传", "error");
-                    continue;
+                for (const item of items) {
+                  failed.delete(item);
+                  renderFailures();
+                  const file = item.file;
+                  try {
+                    if (/\.(heic|heif)$/i.test(file.name) || /hei[cf]/i.test(file.type)) {
+                      throw Error("暂不支持 HEIC 原图格式，请截图或转为 JPG/PNG 后上传");
+                    }
+                    uploadProgress.hidden = true;
+                    if (!item.payload && previewImages) uploadStatus.textContent = "正在准备 " + file.name + "…";
+                    const payload = item.payload || (previewImages ? await optimizeImage(file) : { blob: file, name: file.name });
+                    if (payload.blob.size > maxMB * 1024 * 1024) throw Error("大小超过 " + maxMB + " MB");
+                    item.payload = payload;
+                    const updateProgress = percent => {
+                      uploadProgress.value = percent;
+                      uploadStatus.textContent = "正在上传 " + file.name + " · " + percent + "%";
+                    };
+                    updateProgress(0);
+                    uploadProgress.hidden = false;
+                    const result = await uploadTaskFile(payload, updateProgress);
+                    if (Boolean(String(result.mime || "").startsWith("image/")) !== previewImages) {
+                      throw Error(previewImages ? "请选择图片格式" : "请选择文档文件");
+                    }
+                    let preview = "";
+                    if (previewImages) {
+                      try { preview = URL.createObjectURL(payload.blob); } catch (error) { /* 预览不可用时仍保留附件 */ }
+                    }
+                    if (limit === 1) {
+                      uploaded.forEach(entry => { if (entry.preview) URL.revokeObjectURL(entry.preview); });
+                      uploaded = [];
+                    }
+                    uploaded.push({ ref: result.ref, name: result.file_name || payload.name, preview });
+                    renderUploads();
+                  } catch (error) {
+                    item.error = error.message;
+                    failed.add(item);
+                    renderFailures();
                   }
-                  const fd = new FormData();
-                  fd.append("file", f);
-                  const r = await taskRequest(editing ? "/api/h5/task/edit-upload" : "/api/h5/task/upload", {
-                    method: "POST", headers: { "X-H5-Token": token }, body: fd
-                  }, 90000);
-                  const res = r.data;
-                  if (!r.ok) {
-                    showMsg(
-                      previewImages && res.code === "FILE_TYPE_REJECTED"
-                        ? "图片校验未通过：请改用 JPG/PNG/WEBP/BMP/GIF 格式（HEIC 原图可截图后上传）"
-                        : (res.message || "上传失败"),
-                      "error",
-                    );
-                    break;
-                  }
-                  if (Boolean(String(res.mime || "").startsWith("image/")) !== previewImages) {
-                    showMsg(previewImages ? "请选择图片格式" : "请选择文档文件", "error");
-                    break;
-                  }
-                  if (limit === 1) {
-                    uploaded.forEach(item => { if (item.preview) URL.revokeObjectURL(item.preview); });
-                    uploaded = [];
-                  }
-                  uploaded.push({
-                    ref: res.ref, name: res.file_name || f.name,
-                    preview: previewImages ? URL.createObjectURL(f) : "",
-                  });
-                  renderUploads();
                 }
-              } catch (e) {
-                showMsg(e.message, "error");
               } finally {
                 activeUploads--;
                 uploadStatus.textContent = "";
+                uploadProgress.hidden = true;
                 fileInp.disabled = false;
               }
+            }
+
+            fileInp.addEventListener("change", () => {
+              const items = Array.from(fileInp.files || [], file => ({ file }));
+              fileInp.value = "";
+              uploadFiles(items);
             });
             return fileInp;
           }
@@ -1181,7 +1300,7 @@
         if (!taskInfo || submitBtn.disabled) return;
         if (activeUploads) return showMsg("请等待附件上传完成", "error");
         let payload = {};
-        const fieldsObj = {};
+        const fieldsObj = Object.create(null);
         document.querySelectorAll("[data-field-key]").forEach(el => { fieldsObj[el.dataset.fieldKey] = el.value; });
         /* 字段 + 文字说明 + 多附件一起提交（文字说明走 note，图片/文件走 refs） */
         payload = { fields: fieldsObj, refs: uploadedRefs, file_ref: uploadedRefs[0] || "" };
@@ -1191,8 +1310,7 @@
            不要让用户点完提交才看到服务端报错（服务端同样有硬校验兜底）。 */
         for (const f of h5Schema) {
           if (!f || !f.required) continue;
-          const el = document.querySelector('[data-field-key="' + f.key + '"]');
-          if (el && !String(el.value || "").trim()) {
+          if (Object.prototype.hasOwnProperty.call(fieldsObj, f.key) && !String(fieldsObj[f.key] || "").trim()) {
             return showMsg("请填写「" + (f.label || f.key) + "」后再提交", "error");
           }
         }

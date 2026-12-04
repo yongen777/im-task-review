@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mysql_testbank import mysql_test_cfg  # noqa: E402
-from admin_test_helpers import post_verified_admin
+from admin_test_helpers import change_test_password, post_verified_admin
 
 from app.api.admin import create_admin_router, register_admin_guard  # noqa: E402
 from app.scheduler import FakeNotifier, Scheduler  # noqa: E402
@@ -85,8 +85,7 @@ def _sub_ready(app: FastAPI, admin: TestClient, username: str) -> tuple:
     """建号 → 返回 (admin_id, 改密后的已登录 client)。业务数据只能由分级管理员建（超管只读）。"""
     aid = _sub(app, admin, username)
     c = _login(app, username, TEST_INITIAL_PASSWORD)
-    c.post("/api/admin/change-password",
-           json={"old_password": TEST_INITIAL_PASSWORD, "new_password": "NewPass@2026"})
+    change_test_password(c, TEST_INITIAL_PASSWORD, "NewPass@2026")
     return aid, c
 
 
@@ -389,7 +388,7 @@ def test_departments_read_only_for_all_admins() -> None:
         admin = _login(app, "admin", "Admin@2026")
         _sub(app, admin, "sa")
         sub = _login(app, "sa", TEST_INITIAL_PASSWORD)
-        sub.post("/api/admin/change-password", json={"old_password": TEST_INITIAL_PASSWORD, "new_password": "NewPass@2026"})
+        change_test_password(sub, TEST_INITIAL_PASSWORD, "NewPass@2026")
 
         for client in (admin, sub):
             assert client.post("/api/admin/departments", json={"name": "市场部"}).status_code == 403

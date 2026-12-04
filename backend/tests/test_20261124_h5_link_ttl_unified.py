@@ -111,7 +111,7 @@ def test_reject_link_preserves_previous_submission_after_business_cutoff(ctx, ha
         change_deadline(state, template, None)
     original_token = task_link(scheduler, instance)
     pdf = b"%PDF-1.4\n"
-    uploaded = client.post("/api/h5/task/upload", data={"token": original_token},
+    uploaded = client.post("/api/h5/task/upload", headers={"X-H5-Token": original_token},
                            files={"file": ("原始附件.pdf", pdf, "application/pdf")})
     assert uploaded.status_code == 200, uploaded.text
     ref = uploaded.json()["ref"]
@@ -147,7 +147,7 @@ def test_reject_link_preserves_previous_submission_after_business_cutoff(ctx, ha
 
 
 @pytest.mark.parametrize("kind", ["normal", "variable", "leader"])
-def test_notice_expires_after_thirty_days_but_portal_can_reissue(leader, kind):
+def test_notice_expires_after_seven_days_but_portal_can_reissue(leader, kind):
     portal, identity, _, (state, scheduler, notifier, _, client, _, template, _) = leader
     receipt = {"enabled": True, "mode": "link", "button_label": "确认已读"}
     if kind == "leader":
@@ -173,9 +173,9 @@ def test_notice_expires_after_thirty_days_but_portal_can_reissue(leader, kind):
                  if msg.receive_id == MEMBER_B and "/h5/notice-receipt#t=" in msg.text]
     raw = message.text.split("#t=")[-1]
     portal_raw = portal.issue(MEMBER_B, "zdxlz")
-    assert state.get_h5_token(raw)["expires_at"] == format_dt(NOW + timedelta(days=30))
-    assert stored_expiry(state, raw) == format_dt(NOW + timedelta(days=30))
-    at(state, scheduler, NOW + timedelta(days=30))
+    assert state.get_h5_token(raw)["expires_at"] == format_dt(NOW + timedelta(days=7))
+    assert stored_expiry(state, raw) == format_dt(NOW + timedelta(days=7))
+    at(state, scheduler, NOW + timedelta(days=7))
     state.advance_instance_statuses()
     expired = client.post(NOTICE_API + "/info", headers=auth(raw))
     assert expired.status_code == 401 and expired.json()["message"] == NOTICE_EXPIRED
@@ -188,7 +188,7 @@ def test_notice_expires_after_thirty_days_but_portal_can_reissue(leader, kind):
     opened = client.post(PORTAL_API + "/notice-open", headers=headers, json={"instance_id": item["id"]})
     assert opened.status_code == 200, opened.text
     fresh = opened.json()["url"].split("#t=")[-1]
-    assert fresh != raw and state.get_h5_token(fresh)["expires_at"] == format_dt(NOW + timedelta(days=60))
+    assert fresh != raw and state.get_h5_token(fresh)["expires_at"] == format_dt(NOW + timedelta(days=14))
     confirm = client.post(NOTICE_API + "/confirm", headers=auth(fresh))
     assert confirm.status_code == 200, confirm.text
     replay = client.post(NOTICE_API + "/info", headers=auth(fresh)).json()
@@ -206,7 +206,7 @@ def test_adhoc_portal_history_and_attachment_token_lifetimes(ctx):
     }, owner_id=template["owner_id"])
     adhoc = state.issue_adhoc_report(adhoc_template["template_id"], phone, "zdxlz")
     portal_raw = portal.issue(phone, "zdxlz")
-    assert state.get_h5_token(adhoc)["expires_at"] == format_dt(NOW + timedelta(days=30))
+    assert state.get_h5_token(adhoc)["expires_at"] == format_dt(NOW + timedelta(days=7))
     assert state.get_h5_token(portal_raw)["expires_at"] == format_dt(NOW + timedelta(days=7))
     asset_query = urlsplit(scheduler._notice_asset_url(instance, "fake")).query
     asset = parse_qs(asset_query)["token"][0]

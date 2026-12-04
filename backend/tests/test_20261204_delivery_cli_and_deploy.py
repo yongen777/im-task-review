@@ -38,7 +38,7 @@ def run_cli(*args, env=None):
 
 def test_delivery_templates_contain_only_examples():
     assert (ROOT / "VERSION").read_text(encoding="utf-8").strip() == "1.3.0"
-    allowed = [ipaddress.ip_network(cidr) for cidr in ("127.0.0.0/8", "192.0.2.0/24")]
+    allowed = [ipaddress.ip_network(cidr) for cidr in ("0.0.0.0/32", "127.0.0.0/8", "192.0.2.0/24")]
     forbidden = ("德" + "阳", "春" + "促", "Hds" + "22999" + "!")
     for relative in DELIVERY_TEMPLATES:
         content = (ROOT / relative).read_text(encoding="utf-8")

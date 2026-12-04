@@ -25,9 +25,20 @@ from fastapi.responses import PlainTextResponse
 
 from ..state import StateStore
 from .events import handle_inbound_text
+from .request_limits import read_callback_body
 from ..channels.wecom_crypto import WXBizMsgCrypt, error_text
 
 logger = logging.getLogger(__name__)
+
+_CALLBACK_TIMESTAMP_WINDOW_SECONDS = 300
+
+
+def _timestamp_is_fresh(timestamp: str) -> bool:
+    return (
+        0 < len(timestamp) <= 20
+        and timestamp.isascii() and timestamp.isdecimal()
+        and abs(int(time.time()) - int(timestamp)) <= _CALLBACK_TIMESTAMP_WINDOW_SECONDS
+    )
 
 
 # ── 报文解析 ────────────────────────────────────────────────────────
@@ -39,7 +50,7 @@ def parse_wecom_xml(xml_bytes: Any) -> Dict[str, str]:
 
 # ── 幂等：企微 5 秒超时会重试 3 次，同一条消息可能重复进来 ──────────────
 _SEEN: Dict[str, float] = {}
-_SEEN_TTL = 300.0
+_SEEN_TTL = 2 * _CALLBACK_TIMESTAMP_WINDOW_SECONDS
 _SEEN_MAX = 2000
 _seen_lock = threading.Lock()
 
@@ -141,6 +152,8 @@ def create_wecom_router(
         crypt = _crypt()
         if crypt is None:
             return PlainTextResponse("wecom callback not configured", status_code=503)
+        if not _timestamp_is_fresh(timestamp):
+            return PlainTextResponse("", status_code=401)
         ret, plain = crypt.VerifyURL(msg_signature, timestamp, nonce, echostr)
         if ret != 0 or plain is None:
             logger.warning("企微回调 URL 验证失败 ret=%s %s", ret, error_text(ret))
@@ -156,10 +169,12 @@ def create_wecom_router(
         timestamp: str = Query("", alias="timestamp"),
         nonce: str = Query("", alias="nonce"),
     ):
+        raw = (await read_callback_body(request)).decode("utf-8", errors="replace")
         crypt = _crypt()
         if crypt is None:
             return PlainTextResponse("wecom callback not configured", status_code=503)
-        raw = (await request.body()).decode("utf-8", errors="replace")
+        if not _timestamp_is_fresh(timestamp):
+            return PlainTextResponse("", status_code=401)
         ret, plain = crypt.DecryptMsg(raw, msg_signature, timestamp, nonce)
         if ret != 0 or plain is None:
             logger.warning("企微回调解密失败 ret=%s %s", ret, error_text(ret))

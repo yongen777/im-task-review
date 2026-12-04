@@ -44,6 +44,7 @@
       width: 100%;
       max-width: 480px;
       min-height: 100vh;
+      min-height: 100vh;
       min-height: 100dvh;
       margin: 0 auto;
       background: var(--canvas);
@@ -55,6 +56,7 @@
       html, body { background: var(--backdrop); }
       body { padding: 20px 16px; }
       .shell {
+        min-height: calc(100vh - 40px);
         min-height: calc(100vh - 40px);
         min-height: calc(100dvh - 40px);
         border-radius: 16px;
@@ -1177,6 +1179,7 @@
     const toastBox = document.getElementById('toast');
     let toastTimer;
     let expired = false, busy = false, scope = null, activeMode = 'upload';
+    let releaseNoticePreviews = null;
     const selected = new Set();
     function toast(text) {
       toastBox.textContent = text;
@@ -1190,6 +1193,12 @@
         if (history.length > 1) { history.back(); setTimeout(() => { location.href = fallback; }, 800); }
         else location.href = fallback;
       } catch (e) { location.href = fallback; }
+    }
+    function responseError(status) {
+      if (status === 413) return '文件过大，请缩小后重试';
+      if (status === 502 || status === 504) return '服务暂时不可用，请稍后重试';
+      if (status === 401) return '链接已过期，请重新打开工作台';
+      return '服务器响应异常，请稍后重试';
     }
     async function api(action, data = {}, attachment = false) {
       const controller = new AbortController();
@@ -1205,8 +1214,9 @@
           const filename = encoded ? decodeURIComponent(encoded[1]) : /filename="([^"]+)"/i.exec(disposition)?.[1];
           return { blob: await r.blob(), filename: filename || '附件' };
         }
-        const v = await r.json();
         if (r.status === 401) expired = true;
+        const v = await r.json().catch(() => null);
+        if (!v) throw Error(responseError(r.status));
         if (!r.ok) throw Error(v.message || '请求失败');
         return v;
       } catch (error) {
@@ -1675,11 +1685,9 @@
           toast('任务已发布');
           setTimeout(leaveToPortal, 500);
         } catch (error) {
-          toast(error.message);
-        } finally {
           busy = false;
-          const button = document.getElementById('publish');
-          if (button) button.disabled = false;
+          document.getElementById('publish').disabled = false;
+          toast(error.message);
         }
       };
     }
@@ -1690,7 +1698,10 @@
       if (!scope && !await loadScope()) return;
       selected.clear();
       const requestId = newRequestId();
-      const assets = [];  // {format, asset_id, file_name, file_size, url?}
+      const assets = [];
+      releaseNoticePreviews = () => {
+        assets.forEach(asset => { if (asset.url) URL.revokeObjectURL(asset.url); });
+      };
       let receiptMode = 'link';
 
       main.innerHTML = '<form class="card form-card" id="form" novalidate>' +
@@ -1710,6 +1721,11 @@
         '    <input type="file" id="pick-video" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" multiple hidden>' +
         '  </div>' +
         '  <p class="field-hint">图片 ≤9MB / 文件 ≤64MB / 视频 ≤100MB；与后台通知模板同一套校验与存储。</p>' +
+        '  <div id="notice-upload" class="hidden">' +
+        '    <span id="notice-upload-status" role="status"></span>' +
+        '    <progress id="notice-upload-progress" max="100" value="0" aria-label="附件上传进度" style="display:block;width:100%"></progress>' +
+        '    <button type="button" id="notice-upload-cancel" class="mini-btn">取消上传</button>' +
+        '  </div>' +
         '  <div id="notice-items" class="notice-items"></div>' +
         '</div>' +
         '<div class="form-section">' +
@@ -1750,6 +1766,11 @@
           ? '成员会收到一条 H5 确认链接；打开并点击确认按钮后自动登记回执，待办里自动移除。'
           : '成员直接回复该短语即可登记回执；H5 待办同步显示「待回复」与回复指引。';
       }
+      function formatSize(bytes) {
+        const kb = Number(bytes || 0) / 1024;
+        return kb < 1024 ? Math.ceil(kb) + ' KB' : (kb / 1024).toFixed(2) + ' MB';
+      }
+
       function renderAssets() {
         const box = document.getElementById('notice-items');
         const count = id => assets.filter(a => a.format === id).length;
@@ -1760,11 +1781,12 @@
           (asset.url ? '<img class="notice-thumb" alt="" src="' + esc(asset.url) + '">' : '<span class="notice-icon">' + ATTACHMENT_ICON_SVG + '</span>') +
           '<div class="notice-meta"><strong>' + esc(asset.file_name) + '</strong>' +
           '<span class="muted">' + (asset.format === 'image' ? '图片' : asset.format === 'file' ? '文件' : '视频') +
-          ' · ' + (Math.round((Number(asset.file_size || 0) / 1024 / 10) / 100) || 0) + ' MB</span></div>' +
+          ' · ' + formatSize(asset.file_size) + '</span></div>' +
           '<button type="button" class="remove-btn" data-adel="' + index + '">移除</button></div>').join('')
           : '<p class="muted">暂未添加图片 / 文件 / 视频（仅发送文本正文）</p>';
         box.querySelectorAll('[data-adel]').forEach(btn => {
           btn.onclick = () => {
+            if (busy) return;
             const index = Number(btn.dataset.adel);
             const [removed] = assets.splice(index, 1);
             if (removed && removed.url) URL.revokeObjectURL(removed.url);
@@ -1774,46 +1796,95 @@
       }
       renderAssets();
 
-      async function uploadOne(kind, file) {
+      const uploadPanel = document.getElementById('notice-upload');
+      const uploadStatus = document.getElementById('notice-upload-status');
+      const uploadProgress = document.getElementById('notice-upload-progress');
+      const pickerButtons = document.querySelectorAll('[data-pick]');
+      let uploadRequest = null, uploadCancelled = false;
+      document.getElementById('notice-upload-cancel').onclick = () => {
+        uploadCancelled = true;
+        if (uploadRequest) uploadRequest.abort();
+      };
+
+      function uploadOne(kind, file, index, total) {
         const form = new FormData();
         form.append('kind', kind);
         form.append('file', file, file.name);
-        const response = await fetch(prefix + '/api/h5/portal-asset/upload', {
-          method: 'POST', headers: { 'Authorization': 'Bearer ' + token }, body: form, cache: 'no-store',
+        const caption = '正在上传 ' + (index + 1) + '/' + total + ' · ' + file.name + ' · ';
+        uploadStatus.textContent = caption + '0%';
+        uploadProgress.value = 0;
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          uploadRequest = xhr;
+          xhr.open('POST', prefix + '/api/h5/portal-asset/upload');
+          xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+          xhr.timeout = 300000;
+          xhr.upload.onprogress = event => {
+            if (!event.lengthComputable) return;
+            const percent = Math.round(event.loaded * 100 / event.total);
+            uploadProgress.value = percent;
+            uploadStatus.textContent = caption + percent + '%';
+          };
+          xhr.onload = () => {
+            let result;
+            try { result = JSON.parse(xhr.responseText); } catch (error) { /* 网关可能返回 HTML */ }
+            if (xhr.status === 401) expired = true;
+            if (xhr.status < 200 || xhr.status >= 300 || !result || !result.asset) {
+              reject(Error((result && result.message) || responseError(xhr.status)));
+              return;
+            }
+            resolve(result.asset);
+          };
+          xhr.onabort = () => reject(Error('已取消上传'));
+          xhr.ontimeout = () => reject(Error('附件上传超时，请重试'));
+          xhr.onerror = () => reject(Error('网络异常，附件上传失败，请重试'));
+          xhr.send(form);
+        }).then(asset => {
+          const item = { format: kind, asset_id: asset.asset_id, file_name: asset.file_name, file_size: asset.file_size };
+          if (kind === 'image') {
+            try { item.url = URL.createObjectURL(file); } catch (error) { /* 预览不可用时仍保留附件 */ }
+          }
+          assets.push(item);
+          renderAssets();
         });
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok) throw Error(result.message || '附件上传失败');
-        const asset = result.asset;
-        const item = { format: kind, asset_id: asset.asset_id, file_name: asset.file_name, file_size: asset.file_size };
-        if (kind === 'image') {
-          try {
-            const thumb = await fetch(prefix + '/api/h5/portal-asset/' + asset.asset_id,
-              { headers: { 'Authorization': 'Bearer ' + token }, cache: 'no-store' });
-            if (thumb.ok) item.url = URL.createObjectURL(await thumb.blob());
-          } catch (e) { /* 缩略图失败不影响发布 */ }
-        }
-        assets.push(item);
       }
 
-      document.querySelectorAll('[data-pick]').forEach(btn => {
-        btn.onclick = () => document.getElementById('pick-' + btn.dataset.pick).click();
+      pickerButtons.forEach(btn => {
+        btn.onclick = () => { if (!busy && !expired) document.getElementById('pick-' + btn.dataset.pick).click(); };
       });
-      ['image', 'file', 'video'].forEach(kind => {
+      const maxMB = { image: 9, file: 64, video: 100 };
+      Object.keys(maxMB).forEach(kind => {
         const input = document.getElementById('pick-' + kind);
         input.onchange = async () => {
-          const files = [...(input.files || [])];
+          const selectedFiles = Array.from(input.files || []);
           input.value = '';
+          if (busy || expired || !selectedFiles.length) return;
+          const files = selectedFiles.filter(file => file.size <= maxMB[kind] * 1024 * 1024);
+          const errors = selectedFiles.length === files.length ? [] :
+            ['有 ' + (selectedFiles.length - files.length) + ' 个附件超过 ' + maxMB[kind] + ' MB'];
+          if (errors.length) toast(errors[0]);
           if (!files.length) return;
+          const publish = document.getElementById('publish');
+          uploadCancelled = false;
           busy = true;
-          toast('正在上传 ' + files.length + ' 个附件…');
+          publish.disabled = true;
+          pickerButtons.forEach(button => { button.disabled = true; });
+          uploadPanel.classList.remove('hidden');
           try {
-            for (const file of files) await uploadOne(kind, file);
-            toast('附件已添加');
-          } catch (error) {
-            toast(error.message);
+            for (let index = 0; index < files.length && !uploadCancelled && !expired; index++) {
+              try {
+                await uploadOne(kind, files[index], index, files.length);
+              } catch (error) {
+                errors.push(error.message);
+              }
+            }
+            toast(uploadCancelled ? '已取消上传' : errors.length ? errors.join('；') : '附件已添加');
           } finally {
+            uploadRequest = null;
+            uploadPanel.classList.add('hidden');
+            pickerButtons.forEach(button => { button.disabled = expired; });
+            publish.disabled = expired;
             busy = false;
-            renderAssets();
           }
         };
       });
@@ -1856,11 +1927,9 @@
           toast('通知已发布');
           setTimeout(leaveToPortal, 500);
         } catch (error) {
-          toast(error.message);
-        } finally {
           busy = false;
-          const button = document.getElementById('publish');
-          if (button) button.disabled = false;
+          document.getElementById('publish').disabled = false;
+          toast(error.message);
         }
       };
     }
@@ -1868,6 +1937,10 @@
     /* ── 模式切换 ─────────────────────────────────────────────────────── */
     async function switchMode(mode) {
       if (busy || (mode === activeMode && document.getElementById('form'))) return;
+      if (releaseNoticePreviews) {
+        releaseNoticePreviews();
+        releaseNoticePreviews = null;
+      }
       document.querySelectorAll('[data-mode]').forEach(btn => {
         const active = btn.dataset.mode === mode;
         btn.classList.toggle('active', active);

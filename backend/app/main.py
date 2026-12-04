@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .api.admin import create_admin_router, register_admin_guard
 from .api.events import create_events_router, handle_inbound_text
@@ -37,6 +39,45 @@ logger = logging.getLogger(__name__)
 SCHEDULER_TICK_SECONDS = 30
 ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
 VERSION_FILE = PROJECT_ROOT / "VERSION"
+
+
+class SecurityHeadersMiddleware:
+    def __init__(self, app: ASGIApp, *, admin: bool = False):
+        self.app = app
+        self.admin = admin
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                _apply_security_headers(MutableHeaders(scope=message), scope["path"], admin=self.admin)
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+def _apply_security_headers(headers: MutableHeaders, path: str, *, admin: bool) -> None:
+    headers["X-Content-Type-Options"] = "nosniff"
+    headers["Referrer-Policy"] = "no-referrer"
+    if admin:
+        headers["X-Frame-Options"] = "DENY"
+        if path.startswith("/api/admin/"):
+            headers.setdefault("Cache-Control", "private, no-store")
+
+
+def _register_security_headers(app: FastAPI, *, admin: bool = False) -> None:
+    app.add_middleware(SecurityHeadersMiddleware, admin=admin)
+
+    # Starlette 的 ServerErrorMiddleware 在应用中间件之外生成未处理异常的 500 响应。
+    async def server_error(request: Request, _exc: Exception) -> PlainTextResponse:
+        response = PlainTextResponse("Internal Server Error", status_code=500)
+        _apply_security_headers(response.headers, request.scope["path"], admin=admin)
+        return response
+
+    app.add_exception_handler(500, server_error)
 
 
 def load_admin_index_html() -> str:
@@ -470,6 +511,9 @@ def create_apps(
         ))
     admin_app.include_router(create_knowledge_admin(kb_management))
     _register_admin_spa_pages(admin_app)
+    # 最后注册，覆盖后台鉴权守卫提前返回的响应。
+    _register_security_headers(public_app)
+    _register_security_headers(admin_app, admin=True)
 
     return public_app, admin_app, store, chan
 
@@ -512,7 +556,7 @@ async def serve_dual_ports(config: Optional[Config] = None) -> None:
 
     pub_cfg = uvicorn.Config(
         app=public_app,
-        host="0.0.0.0",
+        host=os.getenv("IMT_PUBLIC_HOST", "").strip() or "0.0.0.0",
         port=cfg.public_port,
         log_level="info",
         access_log=False,
@@ -521,9 +565,10 @@ async def serve_dual_ports(config: Optional[Config] = None) -> None:
     )
     adm_cfg = uvicorn.Config(
         app=admin_app,
-        host="0.0.0.0",
+        host=os.getenv("IMT_ADMIN_HOST", "").strip() or "0.0.0.0",
         port=cfg.admin_port,
         log_level="info",
+        proxy_headers=False,  # 保留实际对端，由 IMT_TRUSTED_PROXIES 决定是否信任转发头
         timeout_graceful_shutdown=15,
     )
 

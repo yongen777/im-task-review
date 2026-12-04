@@ -30,6 +30,7 @@ from ..channels.zdxlz import SignatureVerificationError, ZdxlzChannel, is_event_
 from ..config import get_branding
 from ..scheduler import NotifierProtocol, format_deadline_display
 from ..state import StateStore, calc_h5_token_ttl_hours, effective_instance_deadline
+from .request_limits import read_callback_body
 
 logger = logging.getLogger(__name__)
 
@@ -327,7 +328,7 @@ def create_events_router(
         timestamp = (request.headers.get("X-CTQ-Timestamp") or request.headers.get("X-Timestamp") or "").strip()
         nonce = (request.headers.get("X-CTQ-Nonce") or request.headers.get("X-Nonce") or "").strip()
         signature = (request.headers.get("X-CTQ-Signature") or request.headers.get("X-Signature") or "").strip()
-        raw_bytes = await request.body()
+        raw_bytes = await read_callback_body(request)
         body_text = raw_bytes.decode("utf-8", errors="replace")
         status_code, content = await asyncio.to_thread(
             process_app_event,

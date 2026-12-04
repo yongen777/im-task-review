@@ -25,7 +25,7 @@ import sys as _sys
 from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 from mysql_testbank import mysql_test_cfg  # noqa: E402
-from admin_test_helpers import post_verified_admin
+from admin_test_helpers import change_test_password, post_verified_admin
 from app.api.admin import create_admin_router, register_admin_guard  # noqa: E402
 from app.state import StateStore  # noqa: E402
 
@@ -126,7 +126,7 @@ def test_data_isolation_between_sub_admins() -> None:
         for user, name in (("a1", "甲组"), ("b1", "乙组")):
             cc = _login2(c.app, user, PWD)
             # 首次登录强制改密 → 先改密
-            cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+            change_test_password(cc, PWD, "NewPass@2026")
             rr = cc.post("/api/admin/roles", json={"name": name, "platform": "zdxlz"})
             assert rr.status_code == 200, rr.text
         # 甲只看得到自己的角色
@@ -152,11 +152,11 @@ def test_sub_admin_cannot_touch_others_resources() -> None:
         post_verified_admin(c, {"password": PWD, "username": "a1", "display_name": "甲"})
         post_verified_admin(c, {"password": PWD, "username": "b1", "display_name": "乙"})
         cc = _login2(c.app, "b1", PWD)
-        cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(cc, PWD, "NewPass@2026")
         role_b = cc.post("/api/admin/roles", json={"name": "乙组", "platform": "zdxlz"}).json()["role_id"]
         # 甲账号登录后访问乙的角色 → 403
         ca = _login2(c.app, "a1", PWD)
-        ca.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(ca, PWD, "NewPass@2026")
         assert ca.get(f"/api/admin/roles/{role_b}/members").status_code == 403
         assert ca.post(f"/api/admin/roles/{role_b}/members",
                        json={"phone": PHONE, "name": "张三"}).status_code == 403
@@ -188,7 +188,7 @@ def test_platform_authorization_limits_sub_admin() -> None:
         post_verified_admin(c, {"password": PWD, "username": "only_zd", "display_name": "只密信",
                                            "allowed_platforms": ["zdxlz"]})
         cc = _login2(c.app, "only_zd", PWD)
-        cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(cc, PWD, "NewPass@2026")
         assert cc.post("/api/admin/roles", json={"name": "密信组", "platform": "zdxlz"}).status_code == 200
         assert cc.post("/api/admin/roles", json={"name": "企微组", "platform": "wecom"}).status_code == 403
         me = cc.get("/api/admin/me").json()
@@ -206,7 +206,7 @@ def test_global_activation_is_shared_across_admins() -> None:
         # 模拟"别的管理员/机器人已激活过该手机号"
         store.upsert_delivery_target(PHONE, "zdx_uid_1", platform="zdxlz")
         cc = _login2(c.app, "a1", PWD)
-        cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(cc, PWD, "NewPass@2026")
         role = cc.post("/api/admin/roles", json={"name": "甲组", "platform": "zdxlz"}).json()["role_id"]
         # 加成员 → 已激活（全局复用），无需二次激活
         resp = cc.post(f"/api/admin/roles/{role}/members", json={"phone": PHONE, "name": "张三"}).json()
@@ -256,7 +256,7 @@ def test_owner_filter_applies_to_templates_and_instances() -> None:
         c = _client(store, "admin", "Admin@2026")
         post_verified_admin(c, {"password": PWD, "username": "a1", "display_name": "甲"})
         cc = _login2(c.app, "a1", PWD)
-        cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(cc, PWD, "NewPass@2026")
         role = cc.post("/api/admin/roles", json={"name": "甲组", "platform": "zdxlz"}).json()["role_id"]
         tpl = cc.post("/api/admin/templates", json={
             "name": "甲的任务", "kind": "notice", "role_ids": [role],
@@ -294,7 +294,7 @@ def test_transfer_owner_moves_history() -> None:
         assert all(x["owner_id"] == acct["id"] for x in roles), roles
         # 转移后子账号看得到，超管按 owner 筛选也看得到
         cc = _login2(c.app, "zhengjia", PWD)
-        cc.post("/api/admin/change-password", json={"old_password": PWD, "new_password": "NewPass@2026"})
+        change_test_password(cc, PWD, "NewPass@2026")
         assert [x["name"] for x in cc.get("/api/admin/roles").json()["items"]] == ["历史组"]
     finally:
         store.close()

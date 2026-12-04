@@ -116,8 +116,22 @@ export function KnowledgeBotView() {
   const deletingSource = data?.sources.some(source => source.status === 'deleting');
   useEffect(() => {
     if (!deletingSource || loading || sourceSaving || scopeSaving || configAction) return;
-    const interval = window.setInterval(() => { void refresh(false); }, 4000);
-    return () => window.clearInterval(interval);
+    let inFlight = false;
+    const poll = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        await refresh(false);
+      } finally {
+        inFlight = false;
+      }
+    };
+    const interval = window.setInterval(poll, 4000);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', poll);
+    };
   }, [configAction, deletingSource, loading, refresh, scopeSaving, sourceSaving]);
 
   const config = data?.config;

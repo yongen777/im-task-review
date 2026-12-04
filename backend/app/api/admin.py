@@ -39,6 +39,7 @@ from ..channel_config import (
     validate_payload,
 )
 from ..config import format_dt
+from ..h5log import client_ip, is_trusted_proxy, trusted_proxy_networks
 from ..stats_export import build_stats_xlsx, export_filename
 from ..scheduler import canonical_period_key, period_key
 from ..state import (
@@ -48,6 +49,7 @@ from ..state import (
     StateStore,
     calc_resubmit_deadline,
     effective_h5_modules,
+    escape_like,
     task_attachment_limits,
     resolve_notice_image,
     verify_password,
@@ -58,6 +60,21 @@ from .h5 import prepare_task_upload, task_upload_limits
 
 COOKIE_NAME = "sid"
 CSRF_HEADER = "X-CSRF-Token"
+
+
+def _set_session_cookie(response: JSONResponse, request: Request, sid: str) -> None:
+    mode = os.getenv("IMT_COOKIE_SECURE", "auto").strip().lower()
+    secure = mode == "1"
+    if mode not in {"0", "1"}:
+        secure = request.url.scheme == "https" or (
+            request.client is not None
+            and is_trusted_proxy(request.client.host, trusted_proxy_networks())
+            and [proto.strip().lower() for proto in request.headers.getlist("X-Forwarded-Proto")] == ["https"]
+        )
+    response.set_cookie(
+        key=COOKIE_NAME, value=sid, max_age=SESSION_TTL_HOURS * 3600,
+        httponly=True, samesite="lax", path="/", secure=secure,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -669,8 +686,8 @@ def _instance_filter_sql(
         where.append("i.template_id = ?")
         params.append(template_id.strip())
     if template_name and template_name.strip():
-        where.append("t.name LIKE ?")
-        params.append(f"%{template_name.strip()}%")
+        where.append(r"t.name LIKE ? ESCAPE '\\'")
+        params.append(f"%{escape_like(template_name.strip())}%")
     if period_key and period_key.strip():
         key = period_key.strip()
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", key):
@@ -678,13 +695,13 @@ def _instance_filter_sql(
             day_start = key + " 00:00:00"
             day_end = (datetime.strptime(key, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d") + " 00:00:00"
             bounds = (day_start, day_end)
-            where.append("(i.period_key=? OR i.period_key LIKE ? "
+            where.append(r"(i.period_key=? OR i.period_key LIKE ? ESCAPE '\\' "
                          "OR (i.created_at>=? AND i.created_at<?) "
                          "OR (i.first_sent_at>=? AND i.first_sent_at<?) "
                          "OR (i.period_key LIKE 'adhoc-%' AND ((i.submitted_at>=? AND i.submitted_at<?) "
                          "OR (i.submitted_at IS NULL AND EXISTS (SELECT 1 FROM submission s "
                          "WHERE s.instance_id=i.id AND s.created_at>=? AND s.created_at<?)))))")
-            params.extend((key, key + "#%", *bounds, *bounds, *bounds, *bounds))
+            params.extend((key, escape_like(key) + "#%", *bounds, *bounds, *bounds, *bounds))
         elif (template_id or "").strip() and re.fullmatch(r"[1-9]\d{3}-(?:W(?:0[1-9]|[1-4]\d|5[0-3])|0[1-9]|1[0-2])", key):
             # 单任务周期查询纳入旧日键及其批次，与统计采用同一匹配范围，实例仍逐条返回。
             clause, cycle_params = state._stats_period_where(key)
@@ -693,8 +710,8 @@ def _instance_filter_sql(
         else:
             # 2026-11-20 切期改造：周/月/once 等归属周期键同时覆盖其重推批次
             # （`{key}#YYYYMMDDHHMMSS`），与统计面板的「整个归属周期」口径一致。
-            where.append("(i.period_key=? OR i.period_key LIKE ?)")
-            params.extend((key, key + "#%"))
+            where.append(r"(i.period_key=? OR i.period_key LIKE ? ESCAPE '\\')")
+            params.extend((key, escape_like(key) + "#%"))
     if status and status.strip():
         # 2026-10-29：支持逗号分隔多状态（「已提醒 / 已完成」= approved,sent），
         # 否则统计卡片上的数字与点进去的列表条数对不上。
@@ -738,11 +755,12 @@ def _instance_filter_sql(
             where.append("1 = 0")
 
     if phone and phone.strip():
-        where.append("i.phone LIKE ?")
-        params.append(f"%{phone.strip()}%")
+        where.append(r"i.phone LIKE ? ESCAPE '\\'")
+        params.append(f"%{escape_like(phone.strip())}%")
     if q and q.strip():
-        kw = f"%{q.strip()}%"
-        where.append("(i.name_snap LIKE ? OR i.phone LIKE ? OR COALESCE(i.dept_snap, '') LIKE ?)")
+        kw = f"%{escape_like(q.strip())}%"
+        where.append(r"(i.name_snap LIKE ? ESCAPE '\\' OR i.phone LIKE ? ESCAPE '\\' "
+                     r"OR COALESCE(i.dept_snap, '') LIKE ? ESCAPE '\\')")
         params.extend([kw, kw, kw])
 
     # 2026-11-02 多通道面板：任务归属平台 = 模板所选角色所属平台（角色已按办公软件隔离）。
@@ -832,6 +850,11 @@ def _query_instances(
             ).fetchall()
             last_push_failures = {r["instance_id"]: r["failed_at"] for r in failed_rows}
 
+        instance_ids = [r["id"] for r in rows]
+        latest_submissions = state.get_latest_valid_submissions_bulk(instance_ids)
+        histories = state.list_submissions_for_instances_bulk(
+            [instance_id for instance_id in instance_ids if instance_id not in latest_submissions]
+        )
         items: List[Dict[str, Any]] = []
         for r in rows:
             d = dict(r)
@@ -864,9 +887,9 @@ def _query_instances(
                 if d.get("status") == "rejected"
                 else None
             )
-            sub = state.get_latest_valid_submission(int(d["id"]))
+            sub = latest_submissions.get(d["id"])
             if sub is None:
-                subs = state.list_submissions_for_instance(int(d["id"]))
+                subs = histories.get(d["id"])
                 sub = subs[-1] if subs else None
             if d["is_adhoc"] and sub and not d["submitted_at"]:
                 d["submitted_at"] = sub["created_at"]
@@ -1023,8 +1046,8 @@ def create_admin_router(
             return error_response(401, "BAD_CREDENTIALS", "用户名或密码错误")
 
         # 2026-10-29 P2-3：连续失败锁定，挡在线爆破
-        client_ip = request.client.host if getattr(request, "client", None) else "unknown"
-        fail_key = f"login:{username}:{client_ip}"
+        remote_ip = client_ip(request.scope, trusted_proxy_networks())
+        fail_key = f"login:{username.lower()}:{remote_ip}"
         left = _login_locked_for(fail_key)
         if left > 0:
             return error_response(429, "RATE_LIMITED", f"账号已锁定，请 {max(1, left // 60)} 分钟后再试")
@@ -1037,7 +1060,10 @@ def create_admin_router(
         if not int(user.get("enabled") or 0):
             return error_response(403, "ACCOUNT_DISABLED", "该管理员账号已被停用，请联系超级管理员")
 
-        sess = state.create_admin_session(int(user["id"]))
+        try:
+            sess = state.create_admin_session(int(user["id"]), expected_pwd_hash=user["pwd_hash"])
+        except BizError as exc:
+            return biz_error_response(exc)
         state.write_audit(
             username=user["username"],
             action="admin.login",
@@ -1059,14 +1085,7 @@ def create_admin_router(
                 "is_super_admin": _prof.get("role_level") == SUPER_ADMIN_LEVEL,
             },
         )
-        resp.set_cookie(
-            key=COOKIE_NAME,
-            value=sess["sid"],
-            max_age=SESSION_TTL_HOURS * 3600,
-            httponly=True,
-            samesite="lax",
-            path="/",
-        )
+        _set_session_cookie(resp, request, sess["sid"])
         return resp
 
     @router.post("/logout")
@@ -1077,7 +1096,7 @@ def create_admin_router(
         if err is not None:
             return err
         assert sess is not None
-        state.delete_admin_session(sess["sid"])
+        state.delete_admin_session(sess.get("parent_sid") or sess["sid"], include_assumed=True)
         state.write_audit(
             username=sess["username"],
             action="admin.logout",
@@ -1130,7 +1149,11 @@ def create_admin_router(
             return error_response(400, "OLD_PASSWORD_WRONG", "旧密码不正确")
 
         try:
-            state.change_admin_password(sess["user_id"], new_password, expected_pwd_hash=user["pwd_hash"])
+            new_sess = state.change_admin_password(
+                sess["user_id"], new_password, expected_pwd_hash=user["pwd_hash"], current_sid=sess["sid"],
+            )
+        except BizError as exc:
+            return biz_error_response(exc)
         except ValueError as exc:
             return error_response(400, "VALIDATION_FAILED", str(exc))
         state.write_audit(
@@ -1139,7 +1162,10 @@ def create_admin_router(
             target_type="admin_user",
             target_id=sess["username"],
         )
-        return {"ok": True}
+        assert new_sess is not None
+        resp = JSONResponse({"ok": True, "csrf_token": new_sess["csrf"]})
+        _set_session_cookie(resp, request, new_sess["sid"])
+        return resp
 
     # ==================================================================
     # 2026-11-04 多管理员分级：管理员账号管理（仅超级管理员）
@@ -1259,7 +1285,7 @@ def create_admin_router(
         """超管免退出切换身份（2026-11-05 用户需求）：以超管权限为目标分级管理员签发新会话。
 
         切换后即以目标身份操作（可建模板/发消息），全程审计 admin.assume；
-        目标须启用、不能代超管；切回由前端用保存的原超管会话，不走本接口（代管身份是 sub_admin，重复调自然 403）。
+        目标须启用、不能代超管；切回走 unassume，并撤销本次代管会话。
 
         2026-11-09：加 platform 参数护栏 —— 超管当前选中的办公软件若**未授权给目标分级管理员**，
         则拒绝代登录（前端也按同一口径把这类账号隐藏了；这里做后端兜底，防绕过前端直接调接口）。
@@ -1293,7 +1319,10 @@ def create_admin_router(
                     403, "PLATFORM_NOT_ALLOWED",
                     f"目标账号未授权当前办公软件（{_tplat}），不能代登录",
                 )
-        new_sess = state.create_admin_session(int(target["id"]), parent_sid=str(sess["sid"]))
+        try:
+            new_sess = state.create_admin_session(int(target["id"]), parent_sid=str(sess["sid"]))
+        except BizError as exc:
+            return biz_error_response(exc)
         prof = state.parse_admin_account(target)
         state.write_audit(
             username=sess["username"], action="admin.assume", target_type="admin_user",
@@ -1309,8 +1338,7 @@ def create_admin_router(
                 "is_super_admin": False,
             },
         })
-        resp.set_cookie(key=COOKIE_NAME, value=new_sess["sid"], max_age=SESSION_TTL_HOURS * 3600,
-                        httponly=True, samesite="lax", path="/")
+        _set_session_cookie(resp, request, new_sess["sid"])
         return resp
 
     @router.post("/accounts/unassume")
@@ -1331,6 +1359,7 @@ def create_admin_router(
         parent_user = state.get_admin_by_id(int(parent_sess["user_id"]))
         if not parent_user or str(parent_user.get("role_level") or "") != SUPER_ADMIN_LEVEL:
             return error_response(400, "SESSION_EXPIRED", "原会话已不再属于超级管理员，请重新登录")
+        state.delete_admin_session(sess["sid"])
         prof = state.parse_admin_account(parent_user)
         state.write_audit(
             username=sess["username"], action="admin.unassume", target_type="admin_user",
@@ -1346,8 +1375,7 @@ def create_admin_router(
                 "is_super_admin": True,
             },
         })
-        resp.set_cookie(key=COOKIE_NAME, value=parent_sid, max_age=SESSION_TTL_HOURS * 3600,
-                        httponly=True, samesite="lax", path="/")
+        _set_session_cookie(resp, request, parent_sid)
         return resp
 
     @router.post("/accounts/{admin_id}/transfer")
@@ -3399,8 +3427,8 @@ def create_admin_router(
             where.append("r.instance_id = ?")
             params.append(int(instance_id))
         if phone and phone.strip():
-            where.append("r.phone LIKE ?")
-            params.append(f"%{phone.strip()}%")
+            where.append(r"r.phone LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(phone.strip())}%")
         if kind and kind.strip():
             where.append("r.kind = ?")
             params.append(kind.strip())
@@ -3455,11 +3483,11 @@ def create_admin_router(
             where.append("username = ?")
             params.append(str(sess.get("username") or ""))
         if username and username.strip():
-            where.append("username LIKE ?")
-            params.append(f"%{username.strip()}%")
+            where.append(r"username LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(username.strip())}%")
         if action and action.strip():
-            where.append("action LIKE ?")
-            params.append(f"%{action.strip()}%")
+            where.append(r"action LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(action.strip())}%")
 
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
         with state.lock:

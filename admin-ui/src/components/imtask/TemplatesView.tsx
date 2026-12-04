@@ -32,7 +32,7 @@ import { useBranding } from '../../lib/branding';
 import { api, plainError } from '../../lib/api';
 import { ApiRequestError } from '../../lib/realApi';
 import { AdminScopeHeader } from './AdminScopeHeader';
-import { secondaryButton, usePanelQuery } from './StatisticsView';
+import { secondaryButton, usePanelQuery } from './statisticsShared';
 import { DataInboxDraft, DataInboxFields, DataInboxMediaSummary, PersonalDataInboxTokenFields, VariableNoticeFields, VariableNoticeIssues, VariableNoticeValidation, normalizeVariableBody } from './VariableNoticeFields';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';

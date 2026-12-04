@@ -66,7 +66,7 @@ def test_link_notice_media_auth_and_receipt_lifecycle(ctx, movie, manual):
     assert len(set(tokens.values())) == 2 and all(tokens.values())
     token = tokens["test_recipient"]
     credentials = auth(token)
-    assert state.get_h5_token(token)["expires_at"] == format_dt(NOW + timedelta(days=30))
+    assert state.get_h5_token(token)["expires_at"] == format_dt(NOW + timedelta(days=7))
     assert "点击「确认已读」" in links["test_recipient"].text
     # 2026-11-20：确认链接不再拼正文摘要（正文已在上一步完整投递），只剩
     # 「您收到《…》通知。」+ 引导语 + 链接三行，既不重复正文也不再出现截断省略号。

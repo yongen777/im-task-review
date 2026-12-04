@@ -270,6 +270,8 @@ CREATE TABLE IF NOT EXISTS task_instance (
   UNIQUE KEY uk_inst_tpl_phone_period (template_id(64), phone, period_key),
   KEY ix_inst_status (status, deadline_at),
   KEY ix_inst_period (period_key),
+  KEY ix_inst_tpl_period_status (template_id(64), period_key, status),
+  KEY ix_inst_owner_period (owner_id, period_key),
   KEY ix_inst_receipt (phone, receipt_platform, receipt_at),
   KEY ix_inst_phone_status_dl (phone, status, deadline_at)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -326,7 +328,8 @@ CREATE TABLE IF NOT EXISTS reminder_log (
   PRIMARY KEY (id),
   UNIQUE KEY uk_rem_idem_retry (idem_key, retry),
   KEY ix_rem_idem (idem_key, result),
-  KEY ix_rem_instance_sent (instance_id, result, kind, sent_at)
+  KEY ix_rem_instance_sent (instance_id, result, kind, sent_at),
+  KEY ix_rem_tpl_kind_id (template_id(64), kind, id)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS upload_ref (
@@ -416,7 +419,8 @@ CREATE TABLE IF NOT EXISTS admin_audit (
   created_at  VARCHAR(32) NOT NULL,
   PRIMARY KEY (id),
   KEY ix_audit_user_time (username, id),
-  KEY ix_audit_target_action (target_type, target_id, action, id)
+  KEY ix_audit_target_action (target_type, target_id, action, id),
+  KEY ix_audit_type_action_id (target_type(32), action(64), id)
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS data_snapshot (
@@ -884,6 +888,15 @@ def _upgrade_mysql_schema(proxy: "MySQLConnProxy") -> None:
          "ALTER TABLE data_inbox_log ADD INDEX ix_inbox_recovery (status, archive_pending, planned_at)"),
         ("data_inbox_log", "ix_inbox_media_ref",
          "ALTER TABLE data_inbox_log ADD INDEX ix_inbox_media_ref (file_name(43), status)"),
+        # utf8mb4 下分别最多 640、260、388、388 字节，均低于 767 字节。
+        ("task_instance", "ix_inst_tpl_period_status",
+         "ALTER TABLE task_instance ADD INDEX ix_inst_tpl_period_status (template_id(64), period_key, status)"),
+        ("task_instance", "ix_inst_owner_period",
+         "ALTER TABLE task_instance ADD INDEX ix_inst_owner_period (owner_id, period_key)"),
+        ("reminder_log", "ix_rem_tpl_kind_id",
+         "ALTER TABLE reminder_log ADD INDEX ix_rem_tpl_kind_id (template_id(64), kind, id)"),
+        ("admin_audit", "ix_audit_type_action_id",
+         "ALTER TABLE admin_audit ADD INDEX ix_audit_type_action_id (target_type(32), action(64), id)"),
     ):
         exists = proxy.execute(
             "SELECT COUNT(1) AS cnt FROM information_schema.statistics "

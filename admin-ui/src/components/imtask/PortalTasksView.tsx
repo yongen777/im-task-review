@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Building2, ChevronDown, ChevronLeft, ChevronRight, Download, Pencil, RefreshCw, Search, Users, X } from 'lucide-react';
 import { plainError } from '../../lib/api';
+import { requestBlob, requestJson } from '../../lib/realApi';
 import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
 import { ImageViewer } from '../../lib/ImageViewer';
 import { useAppStore } from '../../lib/store';
@@ -11,18 +12,10 @@ import {
   KpiCard, SubmissionPreview, fieldClass, makeTree, panelClass, parentPath,
   secondaryButton, usePanelQuery,
   type PeriodicKpis, type RowItem, type TreeNode,
-} from './StatisticsView';
+} from './statisticsShared';
 
-export async function portalAdminRequest(path: string, method = 'GET', body?: unknown) {
-  const response = await fetch('/api/admin/' + path, {
-    method, credentials: 'same-origin', cache: 'no-store',
-    signal: AbortSignal.timeout(25000),
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': localStorage.getItem('imt_csrf') || '' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.message || '请求失败');
-  return data;
+export function portalAdminRequest(path: string, method = 'GET', body?: unknown) {
+  return requestJson('/api/admin/' + path, { method, body, cache: 'no-store', timeoutMs: 25000 });
 }
 
 type GrantDepartment = { dept_id: string; name: string; parent_id: string; member_count: number };
@@ -733,13 +726,9 @@ function PortalTaskMonitor({ task, refreshSignal, exportSignal, onExportingChang
     exportBusy.current = true;
     onExportingChange(true);
     try {
-      const response = await fetch(`${base}/export?` + scope, { credentials: 'same-origin', cache: 'no-store' });
-      if (!response.ok) {
-        const result = await response.json().catch(() => null);
-        throw new Error(result?.message || ('导出失败（HTTP ' + response.status + '）'));
-      }
-      const file = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition') || '');
-      const url = URL.createObjectURL(await response.blob());
+      const { blob, headers } = await requestBlob(base + '/export?' + scope, { cache: 'no-store' });
+      const file = /filename\*=UTF-8''([^;]+)/i.exec(headers.get('Content-Disposition') || '');
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = file ? decodeURIComponent(file[1]) : '授权任务统计.xlsx';

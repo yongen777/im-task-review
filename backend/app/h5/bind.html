@@ -92,6 +92,15 @@
         msgBox.className = "msg " + type;
       }
 
+      function readJson(response) {
+        return response.json().catch(function () {
+          if (response.status === 502 || response.status === 504) {
+            throw Error("服务暂时不可用，请稍后重试");
+          }
+          throw Error("服务器响应异常，请稍后重试");
+        });
+      }
+
       /* 2026-11-03：已登记/已提交后整页锁定，防退出重进后重复提交覆盖 */
       function lockForm(text) {
         nameInput.disabled = true;
@@ -105,7 +114,7 @@
       // 打开页面先查：该账号是否已登记（已绑定 / 已提交待分配）→ 直接锁定
       if (externalId) {
         fetch("/api/h5/bind/status?uid=" + encodeURIComponent(externalId) + "&platform=" + encodeURIComponent(platform))
-          .then(function (r) { return r.json(); })
+          .then(readJson)
           .then(function (d) {
             if (!d || !d.registered) return;
             if (d.bound) {
@@ -119,7 +128,7 @@
 
       // 部门选项由后台管理员配置；未配置时给出明确提示
       fetch("/api/h5/departments")
-        .then(function (r) { return r.json(); })
+        .then(readJson)
         .then(function (d) {
           var items = (d && d.items) || [];
           deptSelect.innerHTML = "";
@@ -164,7 +173,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ phone: phone, external_id: externalId, name: name, dept: dept, platform: platform })
         })
-          .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+          .then(function (r) { return readJson(r).then(function (d) { return { ok: r.ok, data: d }; }); })
           .then(function (res) {
             if (!res.ok) {
               bindBtn.disabled = false;
@@ -172,9 +181,9 @@
             }
             lockForm(res.data.message || "提交成功");
           })
-          .catch(function () {
+          .catch(function (error) {
             bindBtn.disabled = false;
-            showMsg("网络异常，请稍后重试", "error");
+            showMsg(error instanceof TypeError ? "网络异常，请稍后重试" : error.message, "error");
           });
       });
     })();

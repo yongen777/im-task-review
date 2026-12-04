@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List
@@ -151,7 +152,7 @@ def test_verify_url_returns_decrypted_plaintext() -> None:
     store = _mk_store()
     try:
         c = _client(store, FakeNotifier())
-        ts, nonce, echo_plain = "1600000000", "nonce123", "1234567890abcdef"
+        ts, nonce, echo_plain = str(int(time.time())), "nonce123", "1234567890abcdef"
         enc = _encrypt(echo_plain)
         sig = _sign(ts, nonce, enc)
         r = c.get(
@@ -172,7 +173,7 @@ def test_verify_url_rejects_bad_signature() -> None:
         enc = _encrypt("hello")
         r = c.get(
             "/api/wecom/callback",
-            params={"msg_signature": "deadbeef", "timestamp": "1600000000", "nonce": "n", "echostr": enc},
+            params={"msg_signature": "deadbeef", "timestamp": str(int(time.time())), "nonce": "n", "echostr": enc},
         )
         assert r.status_code == 401
     finally:
@@ -199,7 +200,7 @@ def test_post_text_message_bound_user_gets_todo_ack() -> None:
         notifier = FakeNotifier()
         c = _client(store, notifier)
 
-        ts, nonce = "1600000001", "nonce_abc"
+        ts, nonce = str(int(time.time())), "nonce_abc"
         enc = _encrypt(_text_plain("申请补交", msg_id="2000001"))
         body = _post_body(enc)
         sig = _sign(ts, nonce, enc)
@@ -226,12 +227,13 @@ def test_post_duplicate_msgid_handled_once() -> None:
         _mk_overdue(store)
         notifier = FakeNotifier()
         c = _client(store, notifier)
-        ts, nonce = "1600000003", "n3"
+        ts, nonce = str(int(time.time())), "n3"
         enc = _encrypt(_text_plain("申请补交", msg_id="4000001"))
         sig = _sign(ts, nonce, enc)
         params = {"msg_signature": sig, "timestamp": ts, "nonce": nonce}
         body = _post_body(enc)
 
+        assert c.post("/api/wecom/callback", params=params, content=body).status_code == 200
         assert c.post("/api/wecom/callback", params=params, content=body).status_code == 200
         assert c.post("/api/wecom/callback", params=params, content=body).status_code == 200
         assert len(notifier.sent) == 1, f"重复投递被回了 {len(notifier.sent)} 次"
@@ -246,7 +248,7 @@ def test_post_bad_signature_401() -> None:
         c = _client(store, FakeNotifier())
         enc = _encrypt(_text_plain("hi"))
         r = c.post("/api/wecom/callback",
-                   params={"msg_signature": "bad", "timestamp": "1", "nonce": "n"},
+                   params={"msg_signature": "bad", "timestamp": str(int(time.time())), "nonce": "n"},
                    content=_post_body(enc))
         assert r.status_code == 401
     finally:
@@ -258,7 +260,7 @@ def test_post_malformed_xml_401() -> None:
     try:
         c = _client(store, FakeNotifier())
         r = c.post("/api/wecom/callback",
-                   params={"msg_signature": "bad", "timestamp": "1", "nonce": "n"},
+                   params={"msg_signature": "bad", "timestamp": str(int(time.time())), "nonce": "n"},
                    content="not-xml-at-all")
         assert r.status_code in (400, 401)
     finally:
@@ -273,7 +275,7 @@ def test_post_wrong_corpid_fails_decrypt() -> None:
         ret, enc = Prpcrypt(_key()).encrypt(_text_plain("hi").encode(), b"other_corp")
         assert ret == 0
         enc_s = enc.decode()
-        ts, nonce = "1600000004", "n4"
+        ts, nonce = str(int(time.time())), "n4"
         sig = _sign(ts, nonce, enc_s)
         r = c.post("/api/wecom/callback", params={"msg_signature": sig, "timestamp": ts, "nonce": nonce},
                    content=_post_body(enc_s))

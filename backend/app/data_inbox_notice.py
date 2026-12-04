@@ -156,15 +156,15 @@ def store_notice(state, key, owner_id, manifest, files):
     folder = None
     commit_started = False
     try:
+        target = _batch_path(state, owner_id, key, batch_id)
+        target.mkdir(parents=True, exist_ok=False)
+        folder = target
+        for item, data in zip(media, payloads):
+            checked_path(folder, item["file"]).write_bytes(data)
         with state.lock, state.conn:
             state._lock_template_owner_unlocked(owner_id)
             state.require_data_inbox_notice_owner(key, state._active_inbox_token_admin(owner_id))
             stored_at = state.now_str()
-            target = _batch_path(state, owner_id, key, batch_id)
-            target.mkdir(parents=True, exist_ok=False)
-            folder = target
-            for item, data in zip(media, payloads):
-                checked_path(folder, item["file"]).write_bytes(data)
             batch = {"batch_id": batch_id, "source_key": key, "stored_at": stored_at,
                      "sha256": digest, "manifest_json": metadata.decode("utf-8")}
             receipt = _summary(batch)

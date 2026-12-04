@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { api, plainError } from '../../lib/api';
 import { useLoadMore, type ListPage } from '../../lib/useLoadMore';
-import { fieldClass, secondaryButton } from './StatisticsView';
+import { fieldClass, secondaryButton } from './statisticsShared';
 import { useAppStore } from '../../lib/store';
 import { useToast } from '../../lib/toast';
 import { PendingReviewItem } from '../../lib/types';

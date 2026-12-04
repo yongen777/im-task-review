@@ -44,6 +44,7 @@
       width: 100%;
       max-width: 480px;
       min-height: 100vh;
+      min-height: 100vh;
       min-height: 100dvh;
       margin: 0 auto;
       background: var(--canvas);
@@ -55,6 +56,7 @@
       html, body { background: var(--backdrop); }
       body { padding: 20px 16px; }
       .shell {
+        min-height: calc(100vh - 40px);
         min-height: calc(100vh - 40px);
         min-height: calc(100dvh - 40px);
         border-radius: 16px;
@@ -1212,9 +1214,13 @@
        原实现 `result.url + '&from=portal'` 会拼成 `/h5/task#t=xxx&from=portal`，
        hash 内容被污染 → 手机端 WebView 命中错误路径返回 {"detail":"Not Found"}。 */
     function portalJump(url) {
+      if (typeof url !== 'string' || url.charAt(0) !== '/' || url.charAt(1) === '/' ||
+          /[\\\x00-\x1f\x7f]/.test(url + prefix) || (prefix + url).startsWith('//')) {
+        throw Error('无法打开任务链接，请从工作台重试');
+      }
       const hashAt = url.indexOf('#');
-      if (hashAt < 0) return prefix + url + (url.includes('?') ? '&' : '?') + 'from=portal';
-      const path = url.slice(0, hashAt), hash = url.slice(hashAt);
+      const path = hashAt < 0 ? url : url.slice(0, hashAt);
+      const hash = hashAt < 0 ? '' : url.slice(hashAt);
       return prefix + path + (path.includes('?') ? '&' : '?') + 'from=portal' + hash;
     }
     let toastTimer;
@@ -1406,14 +1412,34 @@
           const filename = encoded ? decodeURIComponent(encoded[1]) : /filename="([^"]+)"/i.exec(disposition)?.[1];
           return { blob: await r.blob(), filename: filename || '附件' };
         }
-        const v = await r.json(); if (!r.ok) throw Error(v.message || '请求失败');
+        const v = await r.json().catch(() => null);
+        if (!v) {
+          if (r.status === 413) throw Error('请求内容过大，请缩小后重试');
+          if (r.status === 502 || r.status === 504) throw Error('服务暂时不可用，请稍后重试');
+          throw Error('服务器响应异常，请稍后重试');
+        }
+        if (!r.ok) throw Error(v.message || '请求失败');
         return v;
       } catch (error) {
         if (controller.signal.aborted) throw Error('操作超时，请稍后重试');
         throw error;
       } finally { clearTimeout(timeout); }
     }
-    async function refresh(render = true, preserveHistory = false) { try { info = await api('info'); if (adminDialog.open || adminDialog.classList.contains('fallback-open')) renderAdminBody(); if (render) show(preserveHistory); } catch (e) { if (!expired) { main.innerHTML = '<div class="card empty">加载失败</div>'; toast(e.message); } } }
+    let refreshVersion = 0;
+    async function refresh(render = true, preserveHistory = false) {
+      const version = ++refreshVersion;
+      try {
+        const latest = await api('info');
+        if (expired || version !== refreshVersion) return;
+        info = latest;
+        if (adminDialog.open || adminDialog.classList.contains('fallback-open')) renderAdminBody();
+        if (render) show(preserveHistory);
+      } catch (error) {
+        if (expired || version !== refreshVersion || (preserveHistory && info)) return;
+        main.innerHTML = '<div class="card empty">加载失败</div>';
+        toast(error.message);
+      }
+    }
     const reportStatus = { submitted: '待审核', approved: '已完成', rejected: '已驳回', cancelled: '已取消', expired: '已过期' };
     const reportTagClass = { submitted: 'tag-submitted', approved: 'tag-approved', rejected: 'tag-rejected', cancelled: 'tag-cancelled', expired: 'tag-expired' };
     function historyCards(items, showType) {
@@ -1436,8 +1462,11 @@
         };
       });
     }
+    function shanghaiTime(now = Date.now()) {
+      return new Date(now + 8 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+    }
     function shanghaiToday() {
-      return new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+      return shanghaiTime().slice(0, 10);
     }
     let historyDate = '', historyQuery = '';
     let todoQuery = '', adhocQuery = '', publishedQuery = '';
@@ -1567,14 +1596,8 @@
       try {
         const result = await api('history', { offset, date, q });
         if (!section.isConnected) return;
-        const items = result.items || [];
-        const matched = [...previousItems, ...items];
-        results.innerHTML = (matched.length ? historyCards(matched, true) : '<div class="card empty">' +
-          (q ? '没有匹配的提交记录' : date ? '这一天暂无提交记录' : '暂无提交记录') + '</div>') +
-          (result.has_more ? '<div class="pager"><button type="button" class="secondary">加载更多</button></div>' : '');
-        bindHistory(results);
-        const more = results.querySelector('.pager button');
-        if (more) more.onclick = () => showHistory(offset + items.length, matched);
+        renderHistoryResults(results, result, offset, previousItems, date, q);
+        section.dataset.canRefresh = String(offset === 0);
       } catch (error) {
         if (!section.isConnected) return;
         results.innerHTML = historyCards(previousItems, true) + '<div class="card empty"><p></p><button type="button" class="secondary">重试</button></div>';
@@ -1584,6 +1607,32 @@
         toast(error.message);
       }
     }
+    function renderHistoryResults(results, result, offset, previousItems, date, q) {
+      const items = result.items || [];
+      const matched = [...previousItems, ...items];
+      const snapshot = JSON.stringify([matched, result.has_more]);
+      if (results.dataset.snapshot === snapshot) return;
+      results.dataset.snapshot = snapshot;
+      results.innerHTML = (matched.length ? historyCards(matched, true) : '<div class="card empty">' +
+        (q ? '没有匹配的提交记录' : date ? '这一天暂无提交记录' : '暂无提交记录') + '</div>') +
+        (result.has_more ? '<div class="pager"><button type="button" class="secondary">加载更多</button></div>' : '');
+      bindHistory(results);
+      const more = results.querySelector('.pager button');
+      if (more) more.onclick = () => showHistory(offset + items.length, matched);
+    }
+
+    async function refreshHistory(section) {
+      const canRefresh = () => section.isConnected && section.dataset.canRefresh === 'true' &&
+        !section.contains(document.activeElement) && !historyCalendar.open &&
+        !historyCalendar.classList.contains('fallback-open') && !section.querySelector('[data-history][disabled]');
+      if (!canRefresh()) return;
+      const date = historyDate, q = historyQuery;
+      try {
+        const result = await api('history', { offset: 0, date, q });
+        if (canRefresh()) renderHistoryResults(section.querySelector('[data-history-results]'), result, 0, [], date, q);
+      } catch (error) { /* 静默刷新失败保留当前列表 */ }
+    }
+
     /* ── 2026-11-24 四种待办状态卡片统一骨架 ─────────────────────────────────
        第 1 行 = 任务标题 + 状态胶囊（已逾期浅红/待重交浅橙/待回复浅蓝/待确认浅琥珀，
        同一 .tag 尺寸圆角）+ 右侧统一对齐的操作按钮（纯文本回复无按钮）；
@@ -1705,6 +1754,17 @@
 
     function show(preserveHistory = false) {
       if (expired || !info) return;
+      if (preserveHistory) {
+        if (tab === 'create') return;
+        const historySection = document.getElementById('home-history');
+        if (tab === 'todo' && todoView === 'history' && historySection) {
+          main.querySelector('[data-view="todo"]').textContent = '当前待办 (' + (info.todos?.length || 0) + ')';
+          main.querySelector('[data-view="history"]').textContent = '提交记录 (' + (info.history_count ?? 0) + ')';
+          refreshHistory(historySection);
+          return;
+        }
+        if (main.contains(document.activeElement) && document.activeElement.matches('input[type="search"]')) return;
+      }
       if (tab === 'create') { creator(); return; }
       setPageBack(null);
       if (tab === 'todo') { renderTodoView(); return; }
@@ -1764,7 +1824,7 @@
     }
 
     function renderPeriod(container, task, period, opened) {
-      const now = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
+      const now = shanghaiTime();
       const isNotice = period.kind === 'notice' || task.kind === 'notice';
       const receiptMode = period.receipt_mode || task.receipt_mode || '';
       const pct = period.expected > 0 ? Math.min(100, Math.round((period.submitted / period.expected) * 100)) : 0;
@@ -1867,12 +1927,14 @@
       });
     }
 
-    async function stats() {
+    async function stats(silent = false) {
       const el = document.getElementById('tasks');
       try {
         const result = await api('tasks');
         if (!el || !el.isConnected) return;
-        const now = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
+        if (silent && main.contains(document.activeElement) &&
+            document.activeElement.matches('input[type="search"], select')) return;
+        const now = shanghaiTime();
         const overdue = result.items.map(task => task.periods.map(period =>
           period.members.map(member => member.status !== 'approved' && member.deadline_at < now)));
         const snapshot = JSON.stringify([result.items, overdue]);
@@ -1901,7 +1963,7 @@
           select.onchange = () => render(new Set());
           render(saved?.opened || new Set());
         });
-      } catch (error) { toast(error.message); }
+      } catch (error) { if (!silent) toast(error.message); }
     }
     function refs(s) {
       let items;
@@ -1913,11 +1975,11 @@
     setInterval(() => {
       if (document.hidden || expired) return;
       if (tab === 'create') {
-        if (document.getElementById('tasks')) stats();
-        else if (!document.getElementById('form')) refresh(false);
+        if (document.getElementById('tasks')) stats(true);
+        else if (!document.getElementById('form')) refresh(false, true);
       } else refresh(true, true);
     }, 30000);
-    window.addEventListener('pageshow', event => { if (event.persisted && !expired && tab !== 'create') refresh(); });
+    window.addEventListener('pageshow', event => { if (event.persisted && !expired && tab !== 'create') refresh(true, true); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden && !expired && tab === 'todo') refresh(true, true); });
   </script>
 </body>

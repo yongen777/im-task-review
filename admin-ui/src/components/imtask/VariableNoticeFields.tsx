@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { api, plainError } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
-import { getCsrfToken } from '../../lib/realApi';
+import { requestBlob } from '../../lib/realApi';
 import { DataInboxMedia, DataInboxRecord, VariableNoticeConfig, VariableNoticeIssue } from '../../lib/types';
 
 export interface VariableNoticeSample {
@@ -57,13 +57,10 @@ export function VariableNoticeFields({ body, issues, validation, busy, onUpload,
   async function downloadTemplate() {
     setDownloadError('');
     try {
-      const response = await fetch('/api/admin/variable-notices/template', {
-        method: 'POST', credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
-        body: JSON.stringify({ body, format }),
+      const { blob } = await requestBlob('/api/admin/variable-notices/template', {
+        method: 'POST', body: { body, format },
       });
-      if (!response.ok) throw new Error((await response.json()).message || '模板下载失败');
-      const url = URL.createObjectURL(await response.blob());
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
       link.download = `通知变量模板.${format}`;

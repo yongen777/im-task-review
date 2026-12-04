@@ -81,10 +81,10 @@ def _seed_2665(store: StateStore) -> str:
     return rid
 
 
-def _form_tpl(store: StateStore, rid: str) -> dict:
+def _form_tpl(store: StateStore, rid: str, *, name: str = "日报压测") -> dict:
     return store.create_template(
         {
-            "name": "日报压测", "kind": "form", "period": "day", "role_ids": [rid],
+            "name": name, "kind": "form", "period": "day", "role_ids": [rid],
             "remind_at": "16:30", "deadline": "18:00", "has_deadline": True,
             "deadline_type": "same_day", "deadline_time": "18:00",
             "text_tpl": "{姓名}请按时提交", "need_review": False, "enabled": True,
@@ -157,7 +157,7 @@ def test_engine_burst_mode_concurrent_beats_serial() -> None:
                     fresh.conn.executemany(
                         "INSERT INTO delivery_target(platform, phone, external_id, external_type, usable, activated_at, last_event_at) VALUES ('zdxlz', ?, ?, 'user', 1, ?, ?)",
                         [(ph, f"uid_b_{idx}", now_s, now_s) for idx, ph in enumerate(phones)])
-                tpl2 = _form_tpl(fresh, rid2)
+                tpl2 = _form_tpl(fresh, rid2, name=f"日报压测（{threads_env} 线程）")
                 tpl2["template_id"]  # noqa: B018
                 p_key = format_dt(CLOCK["now"])[:10]
                 fresh.ensure_template_instances(tpl2["template_id"], p_key, "2026-11-13 18:00:00")

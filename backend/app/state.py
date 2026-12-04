@@ -14,7 +14,7 @@ import shutil
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .config import NowFn, canonical_part, default_now, format_dt, get_branding, parse_dt
 from .db import Database, IntegrityError
@@ -34,7 +34,9 @@ H5_TOKEN_TTL_GRACE_HOURS = 24
 # 有效期下限（小时）：截止已过等极端场景仍保证链接能打开看到「任务已过期」提示，
 # 而不是「链接无效」；提交侧另有窗口硬拦截，这里只管链接寿命。
 H5_TOKEN_TTL_FLOOR_HOURS = 1.0
-H5_TOKEN_TTL_BY_PURPOSE = {"portal": 168, "notice_asset": 168, "report_history": 1}
+H5_TOKEN_TTL_BY_PURPOSE = {
+    "portal": 168, "notice_asset": 168, "notice_receipt": 168, "adhoc_submit": 168, "report_history": 1,
+}
 PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
 HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 FIELD_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -45,6 +47,10 @@ TEMPLATE_ROLE_MATCH_SQL = (
     "THEN JSON_CONTAINS(t.role_ids, JSON_QUOTE(r.role_id)) "
     "ELSE t.role_ids REGEXP CONCAT('(^|[^0-9A-Za-z_])', r.role_id, '([^0-9A-Za-z_]|$)') END)"
 )
+
+
+def escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def parse_role_ids(raw: Any) -> List[str]:
@@ -284,6 +290,9 @@ def hash_password(password: str, salt: Optional[str] = None) -> str:
     salt_val = salt or secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_val.encode("utf-8"), PBKDF2_ITERATIONS)
     return f"pbkdf2_sha256.{PBKDF2_ITERATIONS}.{salt_val}.{dk.hex()}".replace(".", "$")
+
+
+_DUMMY_ADMIN_PASSWORD_HASH = f"pbkdf2_sha256${PBKDF2_ITERATIONS}$imtask-missing-admin${'0' * 64}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
@@ -680,11 +689,12 @@ class StateStore:
 
     def verify_admin_credentials(self, username: str, password: str) -> Optional[Dict[str, Any]]:
         user = self.get_admin_by_username(username)
-        return user if (user and verify_password(password, user["pwd_hash"])) else None
+        verified = verify_password(password, user["pwd_hash"] if user else _DUMMY_ADMIN_PASSWORD_HASH)
+        return user if verified else None
 
     def change_admin_password(
-        self, user_id: int, new_password: str, *, expected_pwd_hash: str = "",
-    ) -> None:
+        self, user_id: int, new_password: str, *, expected_pwd_hash: str = "", current_sid: str = "",
+    ) -> Optional[Dict[str, str]]:
         new_password = self.normalize_admin_password(new_password)
         with self.lock, self.conn:
             row = self.conn.execute(
@@ -694,32 +704,71 @@ class StateStore:
                 raise ValueError("管理员账号不存在")
             if expected_pwd_hash and not hmac.compare_digest(expected_pwd_hash, row["pwd_hash"]):
                 raise ValueError("当前密码已变更，请重新登录")
+            current = None
+            if current_sid:
+                current = self.conn.execute(
+                    "SELECT parent_sid FROM admin_session WHERE sid = ? AND user_id = ? FOR UPDATE",
+                    (current_sid, user_id),
+                ).fetchone()
+                if current is None:
+                    raise BizError(401, "SESSION_EXPIRED", "当前会话已失效，请重新登录")
             pwd_err = validate_new_password(new_password, current_pwd_hash=row["pwd_hash"])
             if pwd_err:
                 raise ValueError(pwd_err)
             self.conn.execute("UPDATE admin_user SET pwd_hash = ?, must_change = 0 WHERE id = ?", (hash_password(new_password), user_id))
+            self.conn.execute(
+                "DELETE s FROM admin_session s LEFT JOIN admin_session p ON p.sid = s.parent_sid "
+                "WHERE s.user_id = ? OR p.user_id = ?", (user_id, user_id),
+            )
+            session = self._insert_admin_session(user_id, SESSION_TTL_HOURS, current["parent_sid"]) if current else None
             self.conn.commit()
+            return session
 
-    def create_admin_session(self, user_id: int, ttl_hours: int = SESSION_TTL_HOURS, parent_sid: Optional[str] = None) -> Dict[str, str]:
+    def create_admin_session(
+        self, user_id: int, ttl_hours: int = SESSION_TTL_HOURS, parent_sid: Optional[str] = None,
+        *, expected_pwd_hash: str = "",
+    ) -> Dict[str, str]:
         """签发管理会话。parent_sid：代登录（assume）时记录原超管会话，供 unassume 一键切回。
 
         HttpOnly Cookie 前端拿不到 sid，所以切回必须在服务端完成：新会话上挂 parent_sid，
         unassume 用当前代管会话反查原超管会话并重新下发 Cookie。
         """
+        with self.lock, self.conn:
+            if expected_pwd_hash:
+                user = self.conn.execute(
+                    "SELECT pwd_hash, enabled FROM admin_user WHERE id = ? FOR UPDATE", (user_id,),
+                ).fetchone()
+                if not user or not user["enabled"] or not hmac.compare_digest(user["pwd_hash"], expected_pwd_hash):
+                    raise BizError(401, "BAD_CREDENTIALS", "用户名或密码错误")
+            if parent_sid:
+                parent = self.conn.execute(
+                    "SELECT sid FROM admin_session WHERE sid = ? AND expires_at >= ? FOR UPDATE",
+                    (parent_sid, self.now_str()),
+                ).fetchone()
+                if not parent:
+                    raise BizError(401, "SESSION_EXPIRED", "原超级管理员会话已失效，请重新登录")
+            session = self._insert_admin_session(user_id, ttl_hours, parent_sid)
+            self.conn.commit()
+            return session
+
+    def _insert_admin_session(self, user_id: int, ttl_hours: int, parent_sid: Optional[str]) -> Dict[str, str]:
         sid, csrf = secrets.token_hex(32), secrets.token_hex(24)
         now_dt = self.now()
         created_at, expires_at = format_dt(now_dt), format_dt(now_dt + timedelta(hours=ttl_hours))
-        with self.lock, self.conn:
-            self.conn.execute(
-                "INSERT INTO admin_session(sid, user_id, csrf, created_at, last_seen, expires_at, parent_sid) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (sid, user_id, csrf, created_at, created_at, expires_at, (parent_sid or None)),
-            )
+        self.conn.execute(
+            "INSERT INTO admin_session(sid, user_id, csrf, created_at, last_seen, expires_at, parent_sid) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (sid, user_id, csrf, created_at, created_at, expires_at, (parent_sid or None)),
+        )
         return {"sid": sid, "csrf": csrf, "created_at": created_at, "expires_at": expires_at}
 
     def get_admin_session(self, sid: str) -> Optional[Dict[str, Any]]:
         if not sid:
             return None
+        try:
+            idle_minutes = int(os.getenv("IMT_SESSION_IDLE_MINUTES", "0"))
+        except ValueError:
+            idle_minutes = 0
         now_s = self.now_str()
         with self.lock, self.conn:
             row = self.conn.execute(
@@ -727,26 +776,33 @@ class StateStore:
                 # update_admin_account 停用时已主动删会话，这里是查询口的兜底（防其它路径改库绕过）。
                 "SELECT s.sid, s.user_id, s.csrf, s.parent_sid, s.created_at, s.last_seen, s.expires_at, u.username, u.must_change "
                 "FROM admin_session s JOIN admin_user u ON u.id = s.user_id "
-                "WHERE s.sid = ? AND u.enabled = 1",
+                "WHERE s.sid = ? AND u.enabled = 1" + (" FOR UPDATE" if idle_minutes > 0 else ""),
                 (sid,),
             ).fetchone()
             if not row:
                 return None
             if row["expires_at"] < now_s:
                 self.conn.execute("DELETE FROM admin_session WHERE sid = ?", (sid,))
+                self.conn.commit()
                 return None
             last_seen = row["last_seen"]
             try:
                 seen_at = parse_dt(last_seen) if last_seen else None
             except ValueError:
                 seen_at = None
-            if seen_at is None or parse_dt(now_s) - seen_at >= timedelta(seconds=60):
+            elapsed = (parse_dt(now_s) - seen_at).total_seconds() if seen_at else None
+            if idle_minutes > 0 and (elapsed is None or elapsed > idle_minutes * 60):
+                self.conn.execute("DELETE FROM admin_session WHERE sid = ?", (sid,))
+                self.conn.commit()
+                return None
+            if elapsed is None or (elapsed > 0 if idle_minutes > 0 else elapsed >= 60):
                 updated = self.conn.execute(
                     "UPDATE admin_session SET last_seen = ? WHERE sid = ? AND last_seen <=> ?",
                     (now_s, sid, last_seen),
                 )
                 if updated.rowcount:
                     last_seen = now_s
+                self.conn.commit()
             return {
                 "sid": row["sid"], "user_id": int(row["user_id"]), "csrf": row["csrf"],
                 "parent_sid": row["parent_sid"],
@@ -754,10 +810,15 @@ class StateStore:
                 "username": row["username"], "must_change": bool(row["must_change"]),
             }
 
-    def delete_admin_session(self, sid: str) -> None:
+    def delete_admin_session(self, sid: str, *, include_assumed: bool = False) -> None:
         if sid:
             with self.lock, self.conn:
-                self.conn.execute("DELETE FROM admin_session WHERE sid = ?", (sid,))
+                if include_assumed:
+                    self.conn.execute("SELECT sid FROM admin_session WHERE sid = ? FOR UPDATE", (sid,))
+                    self.conn.execute("DELETE FROM admin_session WHERE sid = ? OR parent_sid = ?", (sid, sid))
+                else:
+                    self.conn.execute("DELETE FROM admin_session WHERE sid = ?", (sid,))
+                self.conn.commit()
 
     def _insert_audit_unlocked(self, username: str, action: str, target_type: Optional[str] = None, target_id: Optional[str] = None, detail: Optional[Dict[str, Any]] = None, created_at: Optional[str] = None) -> int:
         detail_str = json.dumps(detail, ensure_ascii=False) if detail is not None else None
@@ -1295,12 +1356,11 @@ class StateStore:
             if use_plat:
                 where_sql = ("WHERE EXISTS (SELECT 1 FROM member x JOIN role xr ON xr.role_id = x.role_id "
                         "WHERE x.phone = m.phone AND xr.platform = :plat "
-                        "AND (x.name LIKE :qname OR x.phone LIKE :qphone)) ")
+                        r"AND (x.name LIKE :qname ESCAPE '\\' OR x.phone LIKE :qphone ESCAPE '\\')) ")
             else:
                 where_sql = ("WHERE EXISTS (SELECT 1 FROM member x WHERE x.phone = m.phone "
-                        "AND (x.name LIKE :qname OR x.phone LIKE :qphone)) ")
-            params["qname"] = f"%{clean_q}%"
-            params["qphone"] = f"%{clean_q}%"
+                        r"AND (x.name LIKE :qname ESCAPE '\\' OR x.phone LIKE :qphone ESCAPE '\\')) ")
+            params["qname"] = params["qphone"] = f"%{escape_like(clean_q)}%"
         sql += from_sql + profile_join + where_sql + "GROUP BY m.phone ORDER BY display_name ASC, m.phone ASC LIMIT :size OFFSET :offset"
         out: List[Dict[str, Any]] = []
         with self.conn:
@@ -1801,7 +1861,7 @@ class StateStore:
         按姓名搜索的 EXISTS 子查询同样按平台收口，避免搜到别的平台的名字。
         """
         plat = (platform or "").strip().lower()
-        like = f"%{(q or '').strip()}%"
+        like = f"%{escape_like((q or '').strip())}%"
         where = ["dt.usable = 1", "dt.external_id IS NOT NULL", "dt.external_id != ''"]
         params: List[Any] = []
         if plat:
@@ -1809,8 +1869,8 @@ class StateStore:
             params.append(plat)
         if (q or "").strip():
             where.append(
-                "(dt.phone LIKE ? OR EXISTS (SELECT 1 FROM member m JOIN role r ON r.role_id = m.role_id "
-                "WHERE m.phone = dt.phone AND r.platform = dt.platform AND m.name LIKE ?))"
+                r"(dt.phone LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM member m JOIN role r ON r.role_id = m.role_id "
+                r"WHERE m.phone = dt.phone AND r.platform = dt.platform AND m.name LIKE ? ESCAPE '\\'))"
             )
             params.extend([like, like])
         page, size = _clamp_page_size(page, size)
@@ -2176,8 +2236,10 @@ class StateStore:
                 raise BizError(404, "NOT_FOUND", "角色不存在")
             where_sql, params = "WHERE m.role_id = ?", [clean_role_id]
             if kw:
-                where_sql += " AND (m.name LIKE ? OR m.phone LIKE ? OR COALESCE(m.dept, '') LIKE ?)"
-                params.extend([f"%{kw}%", f"%{kw}%", f"%{kw}%"])
+                where_sql += (r" AND (m.name LIKE ? ESCAPE '\\' OR m.phone LIKE ? ESCAPE '\\' "
+                              r"OR COALESCE(m.dept, '') LIKE ? ESCAPE '\\')")
+                like = f"%{escape_like(kw)}%"
+                params.extend([like, like, like])
             total = int(self.conn.execute(f"SELECT COUNT(1) AS cnt FROM member m {where_sql}", tuple(params)).fetchone()["cnt"] or 0)
             pagination = ""
             if size != 0:
@@ -4471,8 +4533,8 @@ class StateStore:
             where_clauses.append("source_key IN (SELECT template_id FROM task_template WHERE owner_id = ?)")
             params.append(int(owner_id))
         if source_key and source_key.strip():
-            where_clauses.append("source_key LIKE ?")
-            params.append(f"%{source_key.strip()}%")
+            where_clauses.append(r"source_key LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(source_key.strip())}%")
         if period_key and period_key.strip():
             where_clauses.append("period_key = ?")
             params.append(period_key.strip())
@@ -4672,24 +4734,54 @@ class StateStore:
             d["consumed"] = bool(d["consumed"])
             return d
 
+    @staticmethod
+    def _submission_with_fields(row) -> Dict[str, Any]:
+        item = dict(row)
+        item["fields"] = json.loads(item["fields_json"]) if item.get("fields_json") else None
+        return item
+
     def get_latest_valid_submission(self, instance_id: int) -> Optional[Dict[str, Any]]:
         with self.lock:
             row = self.conn.execute("SELECT * FROM submission WHERE instance_id = ? AND status != 'rejected' ORDER BY id DESC LIMIT 1", (int(instance_id),)).fetchone()
-            if not row:
-                return None
-            d = dict(row)
-            d["fields"] = json.loads(d["fields_json"]) if d.get("fields_json") else None
-            return d
+            return self._submission_with_fields(row) if row else None
 
     def list_submissions_for_instance(self, instance_id: int) -> List[Dict[str, Any]]:
         with self.lock:
             rows = self.conn.execute("SELECT * FROM submission WHERE instance_id = ? ORDER BY id ASC", (int(instance_id),)).fetchall()
-            items: List[Dict[str, Any]] = []
-            for r in rows:
-                d = dict(r)
-                d["fields"] = json.loads(d["fields_json"]) if d.get("fields_json") else None
-                items.append(d)
-            return items
+            return [self._submission_with_fields(row) for row in rows]
+
+    def get_latest_valid_submissions_bulk(self, instance_ids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+        ids = list(dict.fromkeys(map(int, instance_ids)))
+        latest = {}
+        with self.lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    "SELECT s.* FROM submission s JOIN ("
+                    "SELECT MAX(id) AS id FROM submission WHERE status != 'rejected' "
+                    f"AND instance_id IN ({placeholders}) GROUP BY instance_id"
+                    ") newest ON newest.id = s.id",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    latest[row["instance_id"]] = self._submission_with_fields(row)
+        return latest
+
+    def list_submissions_for_instances_bulk(self, instance_ids: Sequence[int]) -> Dict[int, List[Dict[str, Any]]]:
+        ids = list(dict.fromkeys(map(int, instance_ids)))
+        histories: Dict[int, List[Dict[str, Any]]] = {instance_id: [] for instance_id in ids}
+        with self.lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"SELECT * FROM submission WHERE instance_id IN ({placeholders}) ORDER BY instance_id, id",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    histories[row["instance_id"]].append(self._submission_with_fields(row))
+        return histories
 
     def submission_timeline(self, instance_id: int, submissions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         submission_ids = {item['id'] for item in submissions}
@@ -5595,7 +5687,7 @@ class StateStore:
         except BizError:
             # 自主上报等独立实例键继续按原键匹配其批次。
             column = f"{alias}.period_key" if alias else "period_key"
-            return f"({column} = ? OR {column} LIKE ?)", [canonical, self._stats_like_escape(canonical) + "#%"]
+            return rf"({column} = ? OR {column} LIKE ? ESCAPE '\\')", [canonical, escape_like(canonical) + "#%"]
 
     def period_completed_phones(self, template_id: str, period_key: str) -> set:
         """本归属周期内已完成（upload）/已回执（notice）的手机号集合。
@@ -6393,11 +6485,6 @@ class StateStore:
             (tpl["template_id"], *params, *roster_params),
         ).fetchall()]
 
-    @staticmethod
-    def _stats_like_escape(text: str) -> str:
-        t = str(text or "")
-        return t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
     def _stats_period_keys_for(self, period_key: str) -> Dict[str, Any]:
         """统计周期 → 实例 period_key 匹配范围（统计视角与实例生成视角解耦）。
 
@@ -6440,8 +6527,8 @@ class StateStore:
             ph = ",".join("?" for _ in info["keys"])
             clauses.append(f"{prefix}period_key IN ({ph})")
         for like in info.get("likes") or []:
-            clauses.append(f"{prefix}period_key LIKE ?")
-            params.append(like + "%")
+            clauses.append(rf"{prefix}period_key LIKE ? ESCAPE '\\'")
+            params.append(escape_like(like) + "%")
         if not clauses:
             return "1=0", []
         return "(" + " OR ".join(clauses) + ")", params
@@ -6921,8 +7008,8 @@ class StateStore:
             params += ex_params
         kw = str(q or "").strip()
         if kw:
-            like = f"%{self._stats_like_escape(kw)}%"
-            where.append("(i.name_snap LIKE ? OR i.phone LIKE ?)")
+            like = f"%{escape_like(kw)}%"
+            where.append(r"(i.name_snap LIKE ? ESCAPE '\\' OR i.phone LIKE ? ESCAPE '\\')")
             params += [like, like]
         where_sql = "WHERE " + " AND ".join(where)
         p_no, p_size = _clamp_page_size(page, size)

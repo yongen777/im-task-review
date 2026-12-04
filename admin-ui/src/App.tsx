@@ -1,6 +1,5 @@
 import { BrandLogo, useBranding } from './lib/branding';
-import { PortalTasksView } from './components/imtask/PortalTasksView';
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import {
   ClipboardCheck,
   BarChart3,
@@ -13,13 +12,17 @@ import {
 } from 'lucide-react';
 import { AppProvider, useAppStore } from './lib/store';
 import { AdminMe, AdminUserCard } from './components/system/AdminUserCard';
-import { TemplatesView } from './components/imtask/TemplatesView';
-import { RolesMembersView } from './components/imtask/RolesMembersView';
-import { InstancesView } from './components/imtask/InstancesView';
-import { StatisticsView } from './components/imtask/StatisticsView';
-import { AdminAccountsView } from './components/imtask/AdminAccountsView';
-import ChannelSettingsView from './components/imtask/ChannelSettingsView';
-import { KnowledgeBotView } from './components/imtask/KnowledgeBotView';
+
+import { ErrorBoundary } from './components/system/ErrorBoundary';
+
+const ChannelSettingsView = React.lazy(() => import('./components/imtask/ChannelSettingsView'));
+const InstancesView = React.lazy(() => import('./components/imtask/InstancesView').then(module => ({ default: module.InstancesView })));
+const TemplatesView = React.lazy(() => import('./components/imtask/TemplatesView').then(module => ({ default: module.TemplatesView })));
+const RolesMembersView = React.lazy(() => import('./components/imtask/RolesMembersView').then(module => ({ default: module.RolesMembersView })));
+const StatisticsView = React.lazy(() => import('./components/imtask/StatisticsView').then(module => ({ default: module.StatisticsView })));
+const PortalTasksView = React.lazy(() => import('./components/imtask/PortalTasksView').then(module => ({ default: module.PortalTasksView })));
+const AdminAccountsView = React.lazy(() => import('./components/imtask/AdminAccountsView').then(module => ({ default: module.AdminAccountsView })));
+const KnowledgeBotView = React.lazy(() => import('./components/imtask/KnowledgeBotView').then(module => ({ default: module.KnowledgeBotView })));
 
 type TabKey = 'instances' | 'templates' | 'roles' | 'stats' | 'accounts' | 'channels' | 'portal' | 'knowledge-bot';
 
@@ -31,20 +34,56 @@ interface MainAppProps {
 const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
   const branding = useBranding();
   const { loading, templateCounts, roles, stats, platform, statsFocus, tabFocus } = useAppStore();
-  const [activeTab, setActiveTab] = useState<TabKey>('instances');
-
-  /* 2026-11-16 模板行「统计」按钮：跨面板联动切到统计页并选中该任务 */
-  useEffect(() => {
-    if (statsFocus.seq > 0) setActiveTab('stats');
-  }, [statsFocus.seq]);
-
-  /* 2026-11-23 授权成员发布任务空状态 →「前往成员名册配置授权」跨页签跳转 */
-  useEffect(() => {
-    if (tabFocus.seq > 0 && tabFocus.tab) setActiveTab(tabFocus.tab as TabKey);
-  }, [tabFocus.seq, tabFocus.tab]);
-
   const isSuperAdmin = me.role_level === 'super_admin';
   const showKnowledgeBot = isSuperAdmin && me.knowledge_bot_enabled === true;
+  const resolveTab = useCallback((tab: string | null): TabKey => {
+    switch (tab) {
+      case 'instances': case 'templates': case 'roles': case 'stats': case 'portal':
+        return tab;
+      case 'accounts': case 'channels':
+        return isSuperAdmin ? tab : 'instances';
+      case 'knowledge-bot':
+        return showKnowledgeBot ? tab : 'instances';
+      default:
+        return 'instances';
+    }
+  }, [isSuperAdmin, showKnowledgeBot]);
+
+  const [activeTab, setActiveTab] = useState(() => resolveTab(new URLSearchParams(window.location.search).get('tab')));
+  const navigateTab = useCallback((tab: string) => {
+    const next = resolveTab(tab);
+    const url = new URL(window.location.href);
+    if (resolveTab(url.searchParams.get('tab')) !== next) {
+      url.searchParams.set('tab', next);
+      window.history.pushState(null, '', url);
+    }
+    setActiveTab(next);
+  }, [resolveTab]);
+
+  useEffect(() => {
+    const syncTab = () => {
+      const url = new URL(window.location.href);
+      const requested = url.searchParams.get('tab');
+      const next = resolveTab(requested);
+      if (requested !== null && requested !== next) {
+        url.searchParams.set('tab', next);
+        window.history.replaceState(window.history.state, '', url);
+      }
+      setActiveTab(next);
+    };
+    syncTab();
+    window.addEventListener('popstate', syncTab);
+    return () => window.removeEventListener('popstate', syncTab);
+  }, [resolveTab]);
+
+  useEffect(() => {
+    if (statsFocus.seq > 0) navigateTab('stats');
+  }, [statsFocus.seq, navigateTab]);
+
+  useEffect(() => {
+    if (tabFocus.seq > 0 && tabFocus.tab) navigateTab(tabFocus.tab);
+  }, [tabFocus.seq, tabFocus.tab, navigateTab]);
+
   const submittedCount = stats?.by_status?.submitted || 0;
 
   const navItems: Array<{
@@ -125,7 +164,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => navigateTab(item.id)}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
                     isActive
                       ? 'bg-blue-600 text-white shadow-xs font-semibold'
@@ -161,7 +200,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
                 系统设置
               </div>
               <button
-                onClick={() => setActiveTab('accounts')}
+                onClick={() => navigateTab('accounts')}
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'accounts'
                     ? 'bg-blue-600 text-white shadow-xs font-semibold'
@@ -177,7 +216,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
               </button>
 
               <button
-                onClick={() => setActiveTab('channels')}
+                onClick={() => navigateTab('channels')}
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
                   activeTab === 'channels'
                     ? 'bg-blue-600 text-white shadow-xs font-semibold'
@@ -193,7 +232,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
               </button>
               {showKnowledgeBot && (
                 <button
-                  onClick={() => setActiveTab('knowledge-bot')}
+                  onClick={() => navigateTab('knowledge-bot')}
                   className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition-all cursor-pointer ${
                     activeTab === 'knowledge-bot'
                       ? 'bg-blue-600 text-white shadow-xs font-semibold'
@@ -217,23 +256,27 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
       {/* 右侧主内容画布 */}
       <main className="flex-1 overflow-y-auto">
         <div className="max-w-[1760px] mx-auto p-6">
-          {loading ? (
-            <div className="space-y-4">
-              <div className="h-20 bg-white rounded-2xl border border-slate-200/80 animate-pulse" />
-              <div className="h-96 bg-white rounded-2xl border border-slate-200/80 animate-pulse" />
-            </div>
-          ) : (
-            <>
-              {activeTab === 'instances' && <InstancesView />}
-              {activeTab === 'templates' && <TemplatesView />}
-              {activeTab === 'roles' && <RolesMembersView />}
-              {activeTab === 'portal' && <PortalTasksView />}
-              {activeTab === 'stats' && <StatisticsView />}
-              {activeTab === 'accounts' && isSuperAdmin && <AdminAccountsView />}
-              {activeTab === 'channels' && isSuperAdmin && <ChannelSettingsView />}
-              {activeTab === 'knowledge-bot' && showKnowledgeBot && <KnowledgeBotView />}
-            </>
-          )}
+          <ErrorBoundary key={activeTab}>
+            <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-600">正在加载页面…</div>}>
+              {loading ? (
+                <div role="status" aria-label="正在加载工作区" className="space-y-4">
+                  <div className="h-20 bg-white rounded-2xl border border-slate-200/80 animate-pulse" />
+                  <div className="h-96 bg-white rounded-2xl border border-slate-200/80 animate-pulse" />
+                </div>
+              ) : (
+                <>
+                  {activeTab === 'instances' && <InstancesView />}
+                  {activeTab === 'templates' && <TemplatesView />}
+                  {activeTab === 'roles' && <RolesMembersView />}
+                  {activeTab === 'portal' && <PortalTasksView />}
+                  {activeTab === 'stats' && <StatisticsView />}
+                  {activeTab === 'accounts' && isSuperAdmin && <AdminAccountsView />}
+                  {activeTab === 'channels' && isSuperAdmin && <ChannelSettingsView />}
+                  {activeTab === 'knowledge-bot' && showKnowledgeBot && <KnowledgeBotView />}
+                </>
+              )}
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </main>
 

@@ -63,7 +63,7 @@ def _mask_qs(query: str) -> str:
     return "&".join(f"{k}={v}" for k, v in out)
 
 
-def _trusted_proxies():
+def trusted_proxy_networks():
     networks = []
     for entry in os.getenv("IMT_TRUSTED_PROXIES", "").split(","):
         if entry.strip():
@@ -74,15 +74,20 @@ def _trusted_proxies():
     return tuple(networks)
 
 
-def _client_ip(scope: Dict[str, Any], trusted_proxies) -> str:
-    client = scope.get("client")
-    peer = str(client[0]) if client else "-"
-    if not trusted_proxies:
-        return peer
+def is_trusted_proxy(peer: str, networks) -> bool:
     try:
         address = ip_address(peer)
-        if not any(address in network for network in trusted_proxies):
-            return peer
+    except ValueError:
+        return False
+    return any(address in network for network in networks)
+
+
+def client_ip(scope: Dict[str, Any], trusted_proxies) -> str:
+    client = scope.get("client")
+    peer = str(client[0]) if client else "-"
+    if not is_trusted_proxy(peer, trusted_proxies):
+        return peer
+    try:
         forwarded = ",".join(value.decode("latin-1") for name, value in scope.get("headers", ())
                              if name == b"x-forwarded-for")
         if not forwarded:
@@ -129,7 +134,7 @@ class H5AccessLogMiddleware:
     def __init__(self, app, log_dir: Optional[os.PathLike | str] = None, slow_ms: float = SLOW_MS) -> None:
         self.app = app
         self.log_dir = Path(log_dir) if log_dir else Path(os.environ.get("IMT_H5_LOG_DIR", "data/logs"))
-        self._trusted_proxies = _trusted_proxies()
+        self._trusted_proxies = trusted_proxy_networks()
         self.slow_ms = slow_ms
         self._lock = threading.Lock()
         self._current_day: Optional[str] = None
@@ -174,9 +179,9 @@ class H5AccessLogMiddleware:
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             return await self.app(scope, receive, send)
-        client_ip = _client_ip(scope, self._trusted_proxies)
-        if scope.get("client") and client_ip != scope["client"][0]:
-            scope = dict(scope, client=(client_ip, 0))
+        remote_ip = client_ip(scope, self._trusted_proxies)
+        if scope.get("client") and remote_ip != scope["client"][0]:
+            scope = dict(scope, client=(remote_ip, 0))
         start = time.perf_counter()
         status = 0
         written = False
@@ -195,7 +200,7 @@ class H5AccessLogMiddleware:
             qs = _mask_qs(bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs))
             target = f"{path}?{qs}" if qs else path
             line = (
-                f"{ts} | {_log_field(client_ip)} | {str(scope.get('method') or 'GET')} {_log_field(target)} | "
+                f"{ts} | {_log_field(remote_ip)} | {str(scope.get('method') or 'GET')} {_log_field(target)} | "
                 f"{status} | {elapsed_ms:.0f}ms"
             )
             if status >= 400:

@@ -64,57 +64,66 @@ class TokenBucket:
         if rate_per_sec <= 0:
             raise ValueError("rate_per_sec must be > 0")
         self.rate = float(rate_per_sec)
-        self.capacity = float(burst if burst and burst > 0 else rate_per_sec)
+        self.capacity = min(self.rate, 8.0) if burst is None else float(burst)
         self._clock = clock
         self._sleep = sleep
-        self._virtual = sleep is not None
         self._tokens = self.capacity
         self._last = self._clock()
+        self._paused_until = self._last
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
 
     def _refill_locked(self, now: float) -> None:
-        elapsed = max(0.0, now - self._last)
-        self._tokens = min(self.capacity, self._tokens + elapsed * self.rate)
-        self._last = now
+        if now > self._last:
+            self._tokens = min(self.capacity, self._tokens + (now - self._last) * self.rate)
+            self._last = now
+
+    def backoff(self, seconds: float) -> None:
+        """延后令牌放行，暂停期间停止补充令牌。"""
+        if seconds <= 0:
+            return
+        with self._cond:
+            now = self._clock()
+            self._refill_locked(now)
+            self._paused_until = max(self._paused_until, now + seconds)
+            self._last = self._paused_until
+            self._tokens = min(self._tokens, 1.0)
+            self._cond.notify_all()
+
+    def _take_or_wait_locked(self, need: float, now: float) -> float:
+        if now < self._paused_until:
+            return self._paused_until - now
+        self._refill_locked(now)
+        missing = need - self._tokens
+        # 浮点时钟在令牌边界可能产生无法推进虚拟时钟的微小误差。
+        if missing > 1e-9:
+            return missing / self.rate
+        self._tokens = max(0.0, self._tokens - need)
+        return 0.0
 
     def acquire(self, n: float = 1.0) -> float:
         """阻塞获取 n 个令牌，返回累计等待秒数（压测断言用）。"""
         need = max(1.0, float(n))
+        if need > self.capacity:
+            raise ValueError("requested tokens must fit in bucket capacity")
         waited = 0.0
-        if self._virtual:
-            # 虚拟时钟路径（单测）：缺多少睡多少（推进虚拟时钟），醒来折算入账并放行
-            with self._lock:
-                self._refill_locked(self._clock())
-                if self._tokens >= need:
-                    self._tokens -= need
-                    return waited
-                wait_s = (need - self._tokens) / self.rate
-                self._tokens = 0.0
-                self._last = self._clock() + wait_s  # 预支到醒来时刻（单线程语义安全）
-            assert self._sleep is not None
-            self._sleep(wait_s)
-            waited += wait_s
-            with self._lock:
-                self._tokens = min(self.capacity, self._tokens + wait_s * self.rate)
-                self._tokens = max(0.0, self._tokens - need)
-            return waited
         # 真实路径：Condition 等待 + 尾段自旋。
         # 2026-11-16 方案B：Windows 定时器粒度 ~15ms 会把 25QPS 的 40ms 令牌周期
         # 实际拉长到 ~46-56ms（2665 人实测发送段 123s vs 理论 106.6s，超 120s 闸门）——
         # 长等待照旧走 cond.wait（让出 CPU），残余 ≤3ms 用自旋补精确，令牌节奏回到亚毫秒。
         while True:
             with self._cond:
-                self._refill_locked(self._clock())
-                if self._tokens >= need:
-                    self._tokens -= need
+                wait_s = self._take_or_wait_locked(need, self._clock())
+                if wait_s == 0:
                     return waited
-                wait_s = (need - self._tokens) / self.rate
-            if wait_s > 0.003:
-                t0 = time.monotonic()
-                with self._cond:
+                if self._sleep is None and wait_s > 0.003:
+                    t0 = time.monotonic()
                     self._cond.wait(timeout=max(wait_s - 0.002, 0.001))
-                waited += time.monotonic() - t0
+                    waited += time.monotonic() - t0
+                    continue
+            if self._sleep is not None:
+                self._sleep(wait_s)
+                waited += wait_s
             else:
                 # 尾段自旋（≤3ms/次）：消除定时器粒度，不改变限流语义
                 deadline2 = time.monotonic() + wait_s
@@ -124,44 +133,23 @@ class TokenBucket:
     def try_acquire(self, n: float = 1.0, timeout: float = 0.0) -> bool:
         """带超时让位的获取：熔断开启时批次收尾线程用它退出，不无限挂桶。"""
         need = max(1.0, float(n))
-        deadline = time.monotonic() + max(0.0, timeout)
-        if self._virtual:
-            with self._lock:
-                self._refill_locked(self._clock())
-                if self._tokens >= need:
-                    self._tokens -= need
-                    return True
-                if timeout <= 0:
-                    return False
-                wait_s = min((need - self._tokens) / self.rate, timeout)
-                self._last = self._clock() + wait_s
-            assert self._sleep is not None
-            self._sleep(wait_s)
-            with self._lock:
-                self._tokens = min(self.capacity, self._tokens + wait_s * self.rate)
-                if self._tokens >= need:
-                    self._tokens -= need
-                    return True
+        if need > self.capacity:
             return False
+        deadline = self._clock() + max(0.0, timeout)
         while True:
             with self._cond:
-                self._refill_locked(self._clock())
-                if self._tokens >= need:
-                    self._tokens -= need
+                now = self._clock()
+                wait_s = self._take_or_wait_locked(need, now)
+                if wait_s == 0:
                     return True
-                remaining = deadline - time.monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
                     return False
-                wait_s = min((need - self._tokens) / self.rate, remaining, 0.25)
-            with self._cond:
-                self._cond.wait(timeout=max(wait_s, 0.001))
-            if time.monotonic() >= deadline:
-                with self._cond:
-                    self._refill_locked(self._clock())
-                    if self._tokens >= need:
-                        self._tokens -= need
-                        return True
-                return False
+                wait_s = min(wait_s, remaining)
+                if self._sleep is None:
+                    self._cond.wait(timeout=max(wait_s, 0.001))
+                    continue
+            self._sleep(wait_s)
 
     def tokens(self) -> float:
         with self._lock:

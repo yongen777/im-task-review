@@ -98,8 +98,22 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
   const pending = documents.some(doc => progressing.has(doc.status) || (doc.replacement && !doc.replacement.error));
   useEffect(() => {
     if (!pending || action) return;
-    const interval = window.setInterval(() => { void load(); }, 3000);
-    return () => window.clearInterval(interval);
+    let inFlight = false;
+    const poll = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        await load();
+      } finally {
+        inFlight = false;
+      }
+    };
+    const interval = window.setInterval(poll, 3000);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', poll);
+    };
   }, [action, load, pending]);
 
   const maxMiB = limits.max_file_bytes / (1024 * 1024);

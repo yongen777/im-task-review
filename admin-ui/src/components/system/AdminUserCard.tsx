@@ -89,21 +89,10 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         old_password: oldPassword,
         new_password: newPassword,
       });
-      const doneText = '密码已修改，请用新密码重新登录';
+      const doneText = '密码已修改';
       setSuccessMsg(doneText);
       toast.success(doneText, '密码修改成功');
-      try {
-        await api.post('/api/admin/logout');
-      } catch {
-        // ignore
-      }
-      window.setTimeout(() => {
-        setCsrfToken('');
-        onChanged();
-        if (window.location.pathname === '/change-password') {
-          window.history.replaceState(null, '', '/');
-        }
-      }, 900);
+      onChanged();
     } catch (err) {
       const friendly = err instanceof Error ? plainError(err.message) : '密码修改未成功';
       setErrorMsg(friendly);
@@ -222,7 +211,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
               disabled={busy}
               className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold shadow-xs cursor-pointer disabled:opacity-60"
             >
-              {busy ? '正在提交…' : forced ? '确认重设密码并重新登录' : '确认修改'}
+              {busy ? '正在提交…' : forced ? '确认重设密码' : '确认修改'}
             </button>
           </div>
         </div>
@@ -488,10 +477,7 @@ export const AdminUserCard: React.FC<AdminUserCardProps> = ({ me, onLoggedOut })
       <ChangePasswordModal
         isOpen={modal === 'password'}
         onClose={() => setModal('none')}
-        onChanged={() => {
-          setModal('none');
-          onLoggedOut();
-        }}
+        onChanged={() => setModal('none')}
       />
 
       {modal === 'logout' && (

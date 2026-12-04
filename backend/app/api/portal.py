@@ -144,12 +144,13 @@ def create_portal_router(state, scheduler=None, uploads_dir=None):
 def attachment_response(state, task, ref, uploads_dir):
     import json
     valid = set()
-    for row in state.conn.execute('SELECT id FROM task_instance WHERE template_id=?', (task['template_id'],)).fetchall():
-        sub = state.get_latest_valid_submission(row['id'])
-        if sub:
-            valid.update(json.loads(sub.get('refs_json') or '[]'))
-            if sub.get('file_ref'):
-                valid.add(sub['file_ref'])
+    with state.lock:
+        rows = state.conn.execute('SELECT id FROM task_instance WHERE template_id=?', (task['template_id'],)).fetchall()
+        submissions = state.get_latest_valid_submissions_bulk([row['id'] for row in rows])
+    for sub in submissions.values():
+        valid.update(json.loads(sub.get('refs_json') or '[]'))
+        if sub.get('file_ref'):
+            valid.add(sub['file_ref'])
     upload = state.get_upload_ref(ref) if ref in valid else None
     if not upload:
         raise BizError(404, 'NOT_FOUND', '附件不存在')

@@ -602,9 +602,11 @@ class PortalService:
 
         is_notice = task.get('kind') == 'notice'
         receipt_mode, receipt_phrase = notice_receipt_config(task) if is_notice else (None, None)
-        rows = [dict(r) for r in self.s.conn.execute(
-            "SELECT * FROM task_instance WHERE template_id=? AND status != 'cancelled' "
-            "ORDER BY period_key DESC,id", (task['template_id'],)).fetchall()]
+        with self.s.lock:
+            rows = [dict(r) for r in self.s.conn.execute(
+                "SELECT * FROM task_instance WHERE template_id=? AND status != 'cancelled' "
+                "ORDER BY period_key DESC,id", (task['template_id'],)).fetchall()]
+        submissions = {} if is_notice else self.s.get_latest_valid_submissions_bulk([row['id'] for row in rows])
         periods = {}
         for inst in rows:
             if is_notice:
@@ -612,7 +614,7 @@ class PortalService:
                 inst['delivered'] = inst['status'] in ('sent', 'approved')
                 inst['replied'] = bool(inst.get('receipt_at'))
             else:
-                inst['submission'] = self.s.get_latest_valid_submission(inst['id'])
+                inst['submission'] = submissions.get(inst['id'])
             group = periods.setdefault(inst['period_key'], {
                 'period_key': inst['period_key'], 'expected': 0, 'submitted': 0, 'members': [],
                 'kind': 'notice' if is_notice else 'upload'})

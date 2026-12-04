@@ -65,42 +65,109 @@ const dataKeysCache = new Map<string, Array<{ key: string; label: string; unit: 
 
 /* ---------- 基础请求 ---------- */
 export class ApiRequestError extends Error {
-  constructor(message: string, readonly issues?: import('./types').VariableNoticeIssue[]) {
+  readonly issues?: import('./types').VariableNoticeIssue[];
+
+  constructor(message: string, issues?: import('./types').VariableNoticeIssue[]) {
     super(message);
+    this.issues = issues;
   }
 }
 
-async function rawFetch<T = any>(method: string, url: string, body?: any): Promise<T> {
-  const opt: RequestInit = { method, credentials: 'same-origin', headers: {} as Record<string, string> };
-  if (body instanceof FormData) {
-    opt.body = body;
-  } else if (body !== undefined) {
-    (opt.headers as Record<string, string>)['Content-Type'] = 'application/json';
-    opt.body = JSON.stringify(body);
-  }
-  if (method !== 'GET') {
-    (opt.headers as Record<string, string>)['X-CSRF-Token'] = getCsrfToken();
-  }
-  const res = await fetch(url, opt);
-  let data: any = null;
+interface RequestOptions extends Omit<RequestInit, 'body' | 'credentials' | 'signal'> {
+  body?: unknown;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function responseMessage(status: number): string {
+  if (status === 502 || status === 504) return '服务暂时无法响应，请稍后重试';
+  if (status === 413) return '请求内容过大，请缩小文件后重试';
+  return '服务器响应异常，请稍后重试（HTTP ' + status + '）';
+}
+
+async function readJson(response: Response) {
+  const text = await response.text();
   try {
-    data = await res.json();
+    return JSON.parse(text);
   } catch {
-    /* 非 JSON 响应 */
+    return null;
   }
-  if (res.status === 401) {
-    if (method === 'POST' && url === '/api/admin/login' && data?.code === 'BAD_CREDENTIALS') {
-      throw new ApiRequestError('INVALID_CREDENTIALS');
+}
+
+function responseError(response: Response, data: any) {
+  return new ApiRequestError(data?.message || data?.error?.message || responseMessage(response.status), data?.issues);
+}
+
+async function request<T>(url: string, options: RequestOptions, read: (response: Response) => Promise<T>): Promise<T> {
+  const { body, timeoutMs, signal, ...init } = options;
+  const method = (init.method || 'GET').toUpperCase();
+  const headers = new Headers(init.headers);
+  let payload: BodyInit | undefined;
+  if (body instanceof FormData) {
+    payload = body;
+  } else if (body !== undefined) {
+    headers.set('Content-Type', 'application/json');
+    payload = JSON.stringify(body);
+  }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) headers.set('X-CSRF-Token', getCsrfToken());
+
+  const controller = timeoutMs === undefined ? undefined : new AbortController();
+  const relayAbort = () => controller?.abort(signal?.reason);
+  if (controller && signal?.aborted) relayAbort();
+  else if (controller) signal?.addEventListener('abort', relayAbort, { once: true });
+  let timedOut = false;
+  const timer = controller && setTimeout(() => {
+    if (controller.signal.aborted) return;
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const response = await fetch(url, {
+      ...init, method, headers, body: payload, signal: controller?.signal ?? signal, credentials: 'include',
+    });
+    if (response.status === 401) {
+      if (method === 'POST' && url === '/api/admin/login') {
+        const data = await readJson(response);
+        if (data?.code === 'BAD_CREDENTIALS') throw new ApiRequestError('INVALID_CREDENTIALS');
+      }
+      setCsrfToken('');
+      onUnauthorized?.();
+      throw new ApiRequestError('UNAUTHORIZED');
     }
-    setCsrfToken('');
-    onUnauthorized?.();
-    throw new Error('UNAUTHORIZED');
+    return await read(response);
+  } catch (error) {
+    if (timedOut) throw new ApiRequestError('请求超时，请稍后重试');
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (controller) signal?.removeEventListener('abort', relayAbort);
   }
-  if (!res.ok || (data && data.ok === false)) {
-    const msg = (data && (data.message || (data.error && data.error.message))) || `HTTP_${res.status}`;
-    throw new ApiRequestError(msg, data?.issues);
-  }
-  return data as T;
+}
+
+export function requestJson<T = any>(
+  url: string,
+  { acceptFalse = false, ...options }: RequestOptions & { acceptFalse?: boolean } = {},
+): Promise<T> {
+  return request(url, options, async response => {
+    if (response.status === 204) return null as T;
+    const data = await readJson(response);
+    if (!response.ok || (!acceptFalse && data?.ok === false) || data == null) throw responseError(response, data);
+    return data as T;
+  });
+}
+
+export function requestBlob(url: string, options: RequestOptions = {}): Promise<{ blob: Blob; headers: Headers }> {
+  return request(url, options, async response => {
+    const contentType = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+    if (!response.ok || contentType === 'text/html' || contentType === 'application/json') {
+      throw responseError(response, await readJson(response));
+    }
+    return { blob: await response.blob(), headers: response.headers };
+  });
+}
+
+function rawFetch<T = any>(method: string, url: string, body?: unknown): Promise<T> {
+  return requestJson<T>(url, { method, body });
 }
 
 /* ---------- 字段映射：后端 → 前端 ---------- */
@@ -536,6 +603,9 @@ export async function realApi<T = any>(method: 'GET' | 'POST' | 'PUT' | 'DELETE'
   }
 
   const d = await rawFetch<any>(method, url, reqBody);
+  if (method === 'POST' && rawPath === '/api/admin/change-password' && d.csrf_token) {
+    setCsrfToken(d.csrf_token);
+  }
 
   /* 响应映射（后端结构 → 前端结构） */
   /* 2026-11-10 修复「批量导入失败」的第二处：导入接口旧映射把后端返回

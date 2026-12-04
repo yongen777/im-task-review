@@ -1032,6 +1032,9 @@ class Scheduler:
                         and not self._instance_still_deliverable(int(task["instance_id"]), task["kind"])):
                     return SendResult(ok=False, result="skipped", error="TASK_CLOSED"), format_dt(self.now())
                 res = task["send_fn"](task["external_id"], task["msg_text"], task["idem_key"])
+                if res.status_code == 429:
+                    bucket.backoff(2.0)
+                    logger.warning("投递通道返回 HTTP 429，暂停放行 2 秒")
             except Exception as exc:  # noqa: BLE001 - 发送或前置检查失败时继续处理同批其他任务
                 completed_at = format_dt(self.now())
                 logger.warning("delivery worker exception idem=%s: %s", task["idem_key"], exc)
@@ -1052,7 +1055,7 @@ class Scheduler:
                         breaker.record_success()
                     elif res is None and breaker.is_open():
                         breaker.record_failure()
-                    elif (res is not None and not res.ok and res.result != "skipped"
+                    elif (res is not None and not res.ok and res.status_code != 429 and res.result != "skipped"
                           and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))):
                         breaker.record_failure()
                     if outcomes is not None:
