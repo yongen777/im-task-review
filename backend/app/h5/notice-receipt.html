@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-  <title>IMTask</title>
+  <title>{{BRAND_NAME}}</title>
   <style>
     :root {
       color-scheme: light;
@@ -139,7 +139,7 @@
     <button type="button" id="page-back" class="page-back" aria-label="返回上一级" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
     </button>
-    <span class="topbar-brand">德阳量密助手</span>
+    <span class="topbar-brand">{{BOT_NAME}}</span>
     <span class="topbar-sub">通知确认</span>
   </header>
   <main>
@@ -147,7 +147,7 @@
     <article id="notice" hidden>
       <section class="notice-card">
         <header>
-          <p class="source"><span class="tag">德阳量密助手</span><span aria-hidden="true">/</span><span>通知公告</span></p>
+          <p class="source"><span class="tag">{{BOT_NAME}}</span><span aria-hidden="true">/</span><span>通知公告</span></p>
           <h1 id="title"></h1>
         </header>
         <div class="rule" aria-hidden="true"></div>
@@ -407,7 +407,7 @@
     async function render() {
       try {
         data = await request('info');
-        /* 2026-11-24：网页标题统一 IMTask，不再按通知标题动态改页头标题 */
+        /* 网页标题由服务端按当前品牌渲染 */
         $('title').textContent = data.title;
         $('body').textContent = data.body;
         $('body-card').hidden = !data.body;

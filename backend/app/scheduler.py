@@ -21,7 +21,8 @@ from threading import Lock, Timer
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
 
 from .channels.zdxlz import SendResult
-from .config import SHANGHAI_TZ, NowFn, canonical_part, default_now, format_dt, parse_dt
+from .config import SHANGHAI_TZ, NowFn, canonical_part, default_now, format_dt, get_branding, parse_dt, resolve_logs_dir
+from .h5log import cleanup_old_h5_logs
 from .notice_media import MEDIA_DELIVERY, cleanup_inbox_assets
 from .state import (  # calc_resubmit_deadline 在此处 re-export：旧用例与文档都从 scheduler 导入
     NO_DEADLINE_SENTINEL,
@@ -68,6 +69,72 @@ DateLike = Union[datetime, date, str]
 PERIOD_DISPLAY_MAP = {"day": "今日", "week": "本周", "month": "本月"}
 
 
+def _retention_days(name: str, default: int) -> int:
+    try:
+        days = int(os.getenv(name, str(default)))
+        if days >= 0:
+            return days
+    except ValueError:
+        pass
+    logger.warning("%s 无效，使用默认保留天数 %d", name, default)
+    return default
+
+
+def _remove_old_files(paths, cutoff: float) -> int:
+    removed = 0
+    for path in paths:
+        try:
+            if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("清理过期归档文件失败")
+    return removed
+
+
+def _inbox_archive_files(root: Path):
+    if root.is_symlink():
+        return
+    for source in root.glob("*"):
+        if source.is_symlink() or not source.is_dir():
+            continue
+        for name in ("processed", "failed"):
+            archive = source / name
+            if archive.is_symlink():
+                continue
+            for folder, _, files in os.walk(archive, followlinks=False):
+                for filename in files:
+                    yield Path(folder) / filename
+
+
+def cleanup_retained_data(state: StateStore) -> dict[str, int]:
+    """执行每日保留治理。单项失败后仍继续下一项。"""
+    now = state.now()
+    data_dir = state.data_dir
+    dashboards = data_dir / "dashboards"
+    jobs = (
+        ("admin_session", "IMT_RETAIN_EXPIRED_SESSIONS_DAYS", 7, state.cleanup_expired_admin_sessions),
+        ("portal_event", "IMT_RETAIN_PORTAL_EVENTS_DAYS", 30, state.cleanup_old_portal_events),
+        ("dashboards", "IMT_RETAIN_DASHBOARDS_DAYS", 30, lambda days: _remove_old_files(
+            () if dashboards.is_symlink() else dashboards.glob("*.png"), (now - timedelta(days=days)).timestamp(),
+        )),
+        ("inbox_archive", "IMT_RETAIN_INBOX_ARCHIVE_DAYS", 30, lambda days: _remove_old_files(
+            _inbox_archive_files(data_dir / "data_inbox"), (now - timedelta(days=days)).timestamp(),
+        )),
+        ("h5_access_logs", "IMT_RETAIN_H5_LOG_DAYS", 30, lambda days: cleanup_old_h5_logs(resolve_logs_dir(data_dir), days)),
+    )
+    counts = {}
+    for name, env, default, cleanup in jobs:
+        try:
+            counts[name] = cleanup(_retention_days(env, default))
+        except Exception:
+            logger.exception("每日保留治理失败，类别=%s", name)
+    logger.info("每日保留治理完成，移除计数=%s", counts)
+    return counts
+
+
 async def run_upload_cleanup_loop(state: StateStore, stop_event: asyncio.Event) -> None:
     """每天上海时间 03:00 执行，独立于派发扫描。"""
     async def clean_replaced() -> None:
@@ -92,6 +159,7 @@ async def run_upload_cleanup_loop(state: StateStore, stop_event: asyncio.Event) 
             pass
         if stop_event.is_set():
             return
+        await asyncio.to_thread(cleanup_retained_data, state)
         await clean_replaced()
         try:
             removed = await asyncio.to_thread(state.cleanup_orphan_uploads)
@@ -624,6 +692,9 @@ class Scheduler:
         if not public_base_url or not str(public_base_url).strip():
             raise ValueError("public_base_url 必须从 Config 传入，不得为空")
         self.state = state
+        self.running = False
+        self.last_tick_at: Optional[float] = None
+        self.cleanup_task: Optional[asyncio.Task] = None
         self.public_base_url = str(public_base_url).strip().rstrip("/")
         self._now_fn = now_fn or state.now
         self.notifier: NotifierProtocol = notifier or FakeNotifier(now_fn=self._now_fn)
@@ -1580,7 +1651,7 @@ class Scheduler:
             from .dashboard import render_snapshot_dashboard
 
             target = Path(self.state.data_dir).resolve() / "dashboards" / f"{tpl['template_id']}_{period}_{seq}.png"
-            render_snapshot_dashboard(title=f"{tpl['name']} · 数据看板", subtitle=f"{period} · 春促按角色提醒",
+            render_snapshot_dashboard(title=f"{tpl['name']} · 数据看板", subtitle=f"{period} · {get_branding()['brand_name']}",
                                       data_keys=data_keys, values=values, out_path=str(target),
                                       note=f"数据截至 {now_s} · 数据来源：人工填报")
         except Exception as exc:
@@ -1717,7 +1788,7 @@ class Scheduler:
                         if not phrase or (prior_prompt and (once or prior_prompt >= planned_str)):
                             continue
                         title = (inst.get("notice_view") or {}).get("title") or tpl["name"]
-                        message = (f"【德阳量密助手】以上为《{title}》通知内容，"
+                        message = (f"【{get_branding()['bot_name']}】以上为《{title}》通知内容，"
                                    f"查收后请直接回复「{phrase}」即可完成确认登记。")
                     else:
                         message = self._notice_body(tpl, inst, now, values)
@@ -1937,7 +2008,7 @@ class Scheduler:
                 guide = view.get("receipt_guide_text") or ""
             second_line = guide or f"请打开链接阅读完整通知，点击「{inst['receipt_phrase']}」确认。"
             link = self.public_base_url.rstrip("/") + issue_link(self.state, inst)
-            return (f"【德阳量密助手】您收到《{view['title']}》通知。\n"
+            return (f"【{get_branding()['bot_name']}】您收到《{view['title']}》通知。\n"
                     f"{second_line}\n{link}")
 
         return message

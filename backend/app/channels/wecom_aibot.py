@@ -50,6 +50,8 @@ class AibotBridge:
        另一个会被踢掉并收到断开事件。真要高可用得做主备切换，不要两个同时连。
     """
 
+    MEDIA_CACHE_MAX_KEYS = 500
+
     def __init__(self, bot_id: str, secret: str, *, client: Optional[Any] = None,
                  connect_timeout: float = 15.0,
                  on_text: Optional[Any] = None) -> None:
@@ -370,9 +372,16 @@ class AibotBridge:
         except OSError:
             return
         with self._media_lock:
+            now = time.time()
+            expired = [path for path, item in self._media_cache.items() if item[1] <= now]
+            for path in expired:
+                del self._media_cache[path]
+            self._media_cache.pop(file_path, None)
             self._media_cache[file_path] = (
-                media_id, time.time() + self.MEDIA_CACHE_TTL_SECONDS, st.st_mtime, st.st_size
+                media_id, now + self.MEDIA_CACHE_TTL_SECONDS, st.st_mtime, st.st_size
             )
+            if len(self._media_cache) > self.MEDIA_CACHE_MAX_KEYS:
+                del self._media_cache[next(iter(self._media_cache))]
 
     def _cache_drop(self, file_path: str) -> None:
         with self._media_lock:

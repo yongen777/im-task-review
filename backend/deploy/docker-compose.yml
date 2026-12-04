@@ -1,0 +1,47 @@
+# 在后端工作区根目录执行 docker compose --env-file .env -f deploy/docker-compose.yml config --quiet。
+# 使用模板中的 COMPOSE_PROFILES=local-db 启用内置数据库。外置数据库使用空配置组并填写连接参数。
+# 业务库密码需写入 .env；内置 MySQL 的 root 密码通过启动 Compose 的环境变量传入。
+# 首次启动前按镜像中 imtask 用户的 UID/GID 授权根目录下的 data 写入和 .env 只读权限。
+services:
+  imtask:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      additional_contexts:
+        admin_ui: ${IMT_ADMIN_UI_CONTEXT:-../../im-task-admin}
+    environment:
+      IMT_DATA_DIR: /opt/imtask/data
+    ports:
+      - "127.0.0.1:${IMT_ADMIN_PORT:-9013}:${IMT_ADMIN_PORT:-9013}"
+      - "127.0.0.1:${IMT_PUBLIC_PORT:-9020}:${IMT_PUBLIC_PORT:-9020}"
+    volumes:
+      - ../data:/opt/imtask/data
+      - ../.env:/opt/imtask/.env:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+        required: false
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+  mysql:
+    image: mysql:8.0
+    profiles: [local-db]
+    command: [--character-set-server=utf8mb4, --collation-server=utf8mb4_unicode_ci]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
+      MYSQL_DATABASE: ${IMT_MYSQL_DATABASE:-im_task}
+      MYSQL_USER: ${IMT_MYSQL_USER:-imtask}
+      MYSQL_PASSWORD: ${IMT_MYSQL_PASSWORD:-}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: [CMD-SHELL, "mysqladmin ping --protocol=tcp -h localhost --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  mysql-data:

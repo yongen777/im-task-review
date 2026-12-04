@@ -2,7 +2,7 @@
 """H5 纯净访问日志（2026-11-13 冲刺模块二）。
 
 规范（用户指令原文）：
-  · 记录文件 `logs/h5_access.log`，**按天切割**（`logs/h5_access-YYYYMMDD.log`，单行、无 JSON）；
+  · 访问日志写入应用日志目录，**按天切割**（`h5_access-YYYYMMDD.log`，单行、无 JSON）；
   · 每条 HTTP 请求一行：毫秒时间戳 | 客户端 IP | 方法 路径 | 状态码 | 耗时毫秒；
   · 耗时超过阈值标 `SLOW`；
   · token/手机号等敏感参数**脱敏**（不落原文；不记录请求体与请求头）；
@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs
@@ -31,6 +33,8 @@ H5_ACCESS_META = "imtask.h5_access"
 _ERROR_JSON_LIMIT = 4096
 _ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _SENSITIVE_KEYS = {"token", "raw", "phone", "mobile", "idem", "sig", "sign", "key"}
+_H5_LOG_NAME = re.compile(r"h5_access-(\d{8})\.log")
+logger = logging.getLogger(__name__)
 
 
 def _mask_qs(query: str) -> str:
@@ -59,14 +63,60 @@ def _mask_qs(query: str) -> str:
     return "&".join(f"{k}={v}" for k, v in out)
 
 
-def _client_ip(scope: Dict[str, Any]) -> str:
-    for name, val in scope.get("headers") or []:
-        if name == b"x-forwarded-for":
-            first = val.decode("latin-1").split(",")[0].strip()
-            if first:
-                return first
+def _trusted_proxies():
+    networks = []
+    for entry in os.getenv("IMT_TRUSTED_PROXIES", "").split(","):
+        if entry.strip():
+            try:
+                networks.append(ip_network(entry.strip(), strict=False))
+            except ValueError:
+                logger.warning("忽略无效的 IMT_TRUSTED_PROXIES 条目")
+    return tuple(networks)
+
+
+def _client_ip(scope: Dict[str, Any], trusted_proxies) -> str:
     client = scope.get("client")
-    return str(client[0]) if client else "-"
+    peer = str(client[0]) if client else "-"
+    if not trusted_proxies:
+        return peer
+    try:
+        address = ip_address(peer)
+        if not any(address in network for network in trusted_proxies):
+            return peer
+        forwarded = ",".join(value.decode("latin-1") for name, value in scope.get("headers", ())
+                             if name == b"x-forwarded-for")
+        if not forwarded:
+            return peer
+        for hop in reversed(forwarded.split(",")):
+            address = ip_address(hop.strip())
+            if not any(address in network for network in trusted_proxies):
+                return str(address)
+        return str(address)
+    except ValueError:
+        return peer
+
+
+def cleanup_old_h5_logs(log_dir: Path, retention_days: int = 30) -> int:
+    """按上海时间的文件日期清理早于保留期限的访问日志。"""
+    cutoff = datetime.now(SHANGHAI_TZ).date() - timedelta(days=max(0, retention_days))
+    removed = 0
+    for path in log_dir.glob("h5_access-*.log"):
+        match = _H5_LOG_NAME.fullmatch(path.name)
+        if not match or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            log_date = datetime.strptime(match[1], "%Y%m%d").date()
+        except ValueError:
+            continue
+        if log_date < cutoff:
+            try:
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("删除过期 H5 访问日志失败")
+    return removed
 
 
 def _log_field(value: str) -> str:
@@ -78,12 +128,14 @@ class H5AccessLogMiddleware:
 
     def __init__(self, app, log_dir: Optional[os.PathLike | str] = None, slow_ms: float = SLOW_MS) -> None:
         self.app = app
-        self.log_dir = Path(log_dir) if log_dir else Path(os.environ.get("IMT_H5_LOG_DIR", "logs"))
+        self.log_dir = Path(log_dir) if log_dir else Path(os.environ.get("IMT_H5_LOG_DIR", "data/logs"))
+        self._trusted_proxies = _trusted_proxies()
         self.slow_ms = slow_ms
         self._lock = threading.Lock()
         self._current_day: Optional[str] = None
         self._fh = None
         self._instance_key = secrets.token_bytes(32)
+        self._last_write_warning = float("-inf")
 
     def _write_line(self, line: str) -> None:
         try:
@@ -100,8 +152,13 @@ class H5AccessLogMiddleware:
                     self._current_day = day
                 self._fh.write(line + "\n")
                 self._fh.flush()
-        except Exception:  # noqa: BLE001 - 日志绝不打断业务
-            pass
+        except (OSError, ValueError):
+            now = time.monotonic()
+            with self._lock:
+                if now - self._last_write_warning < 60:
+                    return
+                self._last_write_warning = now
+            logger.warning("写入 H5 访问日志失败")
 
     def close(self) -> None:
         """显式关闭当前日志句柄（测试/优雅停机用；文件按天懒重开）。"""
@@ -117,6 +174,9 @@ class H5AccessLogMiddleware:
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             return await self.app(scope, receive, send)
+        client_ip = _client_ip(scope, self._trusted_proxies)
+        if scope.get("client") and client_ip != scope["client"][0]:
+            scope = dict(scope, client=(client_ip, 0))
         start = time.perf_counter()
         status = 0
         written = False
@@ -135,7 +195,7 @@ class H5AccessLogMiddleware:
             qs = _mask_qs(bytes(raw_qs).decode("latin-1") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs))
             target = f"{path}?{qs}" if qs else path
             line = (
-                f"{ts} | {_log_field(_client_ip(scope))} | {str(scope.get('method') or 'GET')} {_log_field(target)} | "
+                f"{ts} | {_log_field(client_ip)} | {str(scope.get('method') or 'GET')} {_log_field(target)} | "
                 f"{status} | {elapsed_ms:.0f}ms"
             )
             if status >= 400:

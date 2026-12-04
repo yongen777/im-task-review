@@ -104,7 +104,7 @@ class ZdxlzContacts:
         # 2026-11-11 部门口径（用户拍板）：末级部门=展示用；dept_path=官方全路径（统计归集用，
         # 「云中台」要把直属与下级部门成员都卷进来，靠路径段匹配实现）
         depts = row.get("user_departments") if isinstance(row.get("user_departments"), list) else []
-        keyword = os.getenv("IMT_ORG_PREFER_DEPT_KEYWORD", "中国电信德阳分公司").strip()
+        keyword = os.getenv("IMT_ORG_PREFER_DEPT_KEYWORD", "").strip()
         departments = [dept for dept in depts if isinstance(dept, dict)]
         primary = max(
             departments,
@@ -243,7 +243,7 @@ class ZdxlzContacts:
         """子部门列表（自动翻页拉全量；条目自带 count=子树人数）。
 
         ⚠️ 官方默认 page_size=20 —— 四川省分公司直属子部门 >20 个，不翻页会把
-        德阳分公司截掉（2026-11-11 生产实测），必须循环拉全。
+        后续分公司截掉，必须循环拉全。
         """
         obj = self._call("/open/v2/dept/children",
                          {"dept_id": str(dept_id or "").strip(), "page_num": 1, "page_size": DEPT_PAGE_SIZE})

@@ -1,10 +1,9 @@
-from pathlib import Path
-
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from ..notice_receipts import PAGE, confirm, media_path, read_target
 from ..state import BizError
+from .h5 import load_h5_html
 
 
 API = "/api/h5/notice-receipt"
@@ -17,8 +16,8 @@ def create_notice_receipt_router(state):
 
     @router.get(PAGE)
     @router.get(PAGE + "/")
-    def page():
-        html = (Path(__file__).parents[1] / "h5" / "notice-receipt.html").read_text(encoding="utf-8")
+    def page(request: Request):
+        html = load_h5_html("notice-receipt.html", getattr(request.app.state, "config", None))
         return HTMLResponse(html, headers=HEADERS)
 
     @router.post(API + "/{action}")

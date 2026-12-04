@@ -106,17 +106,20 @@ def test_replaced_cleanup_retries_from_audit_and_preserves_shared_attachments(st
 def test_zdxlz_department_priority(monkeypatch):
     monkeypatch.delenv("IMT_ORG_PREFER_DEPT_KEYWORD", raising=False)
     primary = {"name": "主部门", "full_name": "省公司|主部门", "is_primary": True}
-    preferred = {"name": "本地组", "full_name": "省公司|中国电信德阳分公司|本地组"}
+    preferred = {"name": "本地组", "full_name": "省公司|示例区域分公司|本地组"}
     preferred_primary = {
-        "name": "本地主组", "full_name": "省公司|中国电信德阳分公司|本地主组", "is_primary": True,
+        "name": "本地主组", "full_name": "省公司|示例区域分公司|本地主组", "is_primary": True,
     }
     first = {"name": "第一部门", "full_name": "省公司|第一部门"}
 
     def pick(*departments):
         return ZdxlzContacts._pick_user({"union_id": "u_demo", "user_departments": list(departments)})
 
+    assert pick(first, primary, preferred)["department"] == "主部门"
+    assert pick(first, preferred)["department"] == "第一部门"
+    monkeypatch.setenv("IMT_ORG_PREFER_DEPT_KEYWORD", "示例区域分公司")
     assert pick(first, primary, preferred)["department"] == "本地组"
-    assert pick(preferred, primary, preferred_primary)["dept_path"] == "省公司/中国电信德阳分公司/本地主组"
+    assert pick(preferred, primary, preferred_primary)["dept_path"] == "省公司/示例区域分公司/本地主组"
     assert pick(first, primary)["department"] == "主部门"
     assert pick(first, preferred | {"full_name": "异地组"})["department"] == "第一部门"
     monkeypatch.setenv("IMT_ORG_PREFER_DEPT_KEYWORD", "第一部门")

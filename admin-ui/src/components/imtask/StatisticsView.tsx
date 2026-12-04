@@ -3,6 +3,7 @@ import {
   BarChart3, Building2, ChevronDown, ChevronLeft, ChevronRight, Copy, Download,
   Eye, Paperclip, RefreshCw, Search, X,
 } from 'lucide-react';
+import { useBranding } from '../../lib/branding';
 import { api, plainError } from '../../lib/api';
 import { copyText } from '../../lib/clipboard';
 import { ImageViewer } from '../../lib/ImageViewer';
@@ -510,6 +511,8 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
     setRevision((n) => n + 1);
   }
 
+  const branding = useBranding();
+
   async function exportXlsx() {
     setExporting(true);
     try {
@@ -549,7 +552,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
         total: overviewData.kpis.total,
         done: overviewData.kpis.done,
         children: deptChildren,
-      });
+      }, branding.export_watermark);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '统计图生成失败，请重试。');
     } finally {

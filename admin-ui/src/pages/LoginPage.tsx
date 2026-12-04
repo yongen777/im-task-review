@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ShieldCheck, AlertCircle, LogIn, CalendarCheck2 } from 'lucide-react';
 import { api, plainError, setCsrfToken } from '../lib/api';
+import { BrandLogo, useBranding } from '../lib/branding';
 import { useToast } from '../lib/toast';
 
 interface LoginResponse {
@@ -11,6 +12,7 @@ interface LoginResponse {
 }
 
 export const LoginPage: React.FC = () => {
+  const branding = useBranding();
   const toast = useToast();
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
@@ -48,14 +50,14 @@ export const LoginPage: React.FC = () => {
       <div className="w-full max-w-sm">
         <div className="flex items-center gap-2.5 mb-5 px-1">
           <div className="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center shadow-xs text-white">
-            <CalendarCheck2 className="w-5 h-5" />
+            <BrandLogo fallback={<CalendarCheck2 className="w-5 h-5" />} />
           </div>
           <div>
             <h1 className="font-bold text-base text-slate-900 tracking-tight">
-              IMTask 办公任务调度平台
+              {branding.brand_name}
             </h1>
             <div className="flex items-center gap-1.5">
-              <span className="text-[10px] text-slate-400 font-mono">im-task</span>
+              <span className="text-[10px] text-slate-400 font-mono">{branding.brand_subtitle}</span>
               <span className="text-[9px] text-blue-600 bg-blue-50 px-1.5 py-0.2 rounded font-medium">
                 管理后台
               </span>
@@ -70,7 +72,7 @@ export const LoginPage: React.FC = () => {
           <div>
             <h2 className="text-lg font-black text-slate-900 tracking-tight">管理员登录</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              请使用 IMTask 调度平台管理员账号登录。
+              请使用 {branding.brand_name} 管理员账号登录。
             </p>
           </div>
 

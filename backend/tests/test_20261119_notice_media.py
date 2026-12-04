@@ -258,7 +258,7 @@ def test_save_and_send_each_attachment_once_across_three_ticks(ctx, monkeypatch,
                    for asset in reversed(assets) if asset["kind"] == group]
     assert [(kind, name) for kind, name, _, _ in notifier.native] == media_order
     assert notifier.order == [("text", "通知正文"), *media_order, (
-        "text", "【德阳量密助手】以上为《媒体通知》通知内容，查收后请直接回复「好的」即可完成确认登记。",
+        "text", "【任务助手】以上为《媒体通知》通知内容，查收后请直接回复「好的」即可完成确认登记。",
     )]
     period = "once" if is_manual else NOW.date().isoformat()
     instance = store.get_instance_by_key(template_id, member["phone"], period)
@@ -363,6 +363,6 @@ def test_receipt_waits_for_preceding_media_to_finish_after_retry(ctx, monkeypatc
     assert file_attempts == 2
     assert notifier.order == [
         ("text", "通知正文"), ("file", "说明.txt"), ("video", "视频.mp4"),
-        ("text", "【德阳量密助手】以上为《媒体通知》通知内容，查收后请直接回复「好的」即可完成确认登记。"),
+        ("text", "【任务助手】以上为《媒体通知》通知内容，查收后请直接回复「好的」即可完成确认登记。"),
     ]
     assert store.get_instance_by_key(template_id, member["phone"], period)["receipt_prompt_at"]

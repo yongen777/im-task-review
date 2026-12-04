@@ -128,7 +128,7 @@ class TestPlatformUrlTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(body.get("bound"))
         self.assertEqual(len(self.notifier.sent_messages), 1)
-        self.assertIn("【德阳量密助手】", self.notifier.sent_messages[0].text)
+        self.assertIn("【任务助手】", self.notifier.sent_messages[0].text)
         self.assertIn("个人任务工作台", self.notifier.sent_messages[0].text)
         # 2026-11-12 晚：兜底文案按用户规范更新（新增【菜单】自主上报入口）
         self.assertIn("/h5/portal#t=", self.notifier.sent_messages[0].text)

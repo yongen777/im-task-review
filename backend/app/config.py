@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlparse
 
 try:
@@ -57,6 +57,11 @@ def resolve_data_dir(dotenv_path: Optional[Path] = None) -> Path:
 def resolve_data_inbox_dir(data_dir: Path) -> Path:
     configured = os.environ.get("IMT_DATA_INBOX_DIR", "").strip()
     return (Path(configured) if configured else data_dir / "data_inbox").resolve()
+
+
+def resolve_logs_dir(data_dir: Path) -> Path:
+    configured = os.getenv("IMT_LOGS_DIR", "").strip()
+    return Path(configured) if configured else data_dir / "logs"
 
 
 def default_now() -> datetime:
@@ -169,10 +174,15 @@ class Config:
     # 2026-11-10 企微「导入即激活」：智能机器人 MCP 通讯录 apikey（后台-机器人-MCP 配置；
     # 关联机器人+授权用户个人信息，只进 env，不落日志）。缺省时 MCP 反查关闭。
     wecom_mcp_apikey: str = field(default="", repr=False)
-    # 2026-11-11 密信组织架构选择器：根部门 id（从任意部门 dept/parents 链末尾取；
-    # 当前组织实测 = 中国电信股份有限公司四川分公司）。未配置时 /org/departments 返回明确提示。
+    # 密信组织架构选择器的根部门 id，可从任意部门的 dept/parents 链末尾取得。
+    # 未配置时 /org/departments 返回明确提示。
     org_root_dept_id: str = ""
     kb: KnowledgeBotConfig = field(default_factory=KnowledgeBotConfig)
+    brand_name: str = "IMTask"
+    brand_subtitle: str = "办公任务调度平台"
+    bot_name: str = "任务助手"
+    brand_logo_url: str = ""
+    export_watermark: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.public_port, int) or isinstance(self.public_port, bool):
@@ -193,7 +203,7 @@ class Config:
 
     @property
     def logs_dir(self) -> Path:
-        return self.data_dir / "logs"
+        return resolve_logs_dir(self.data_dir)
 
     @property
     def channel_configured(self) -> bool:
@@ -246,19 +256,20 @@ class Config:
             _abort_same_port()
 
         data_dir_raw = os.environ.get("IMT_DATA_DIR", "").strip() or "data"
-        api_base_raw = (
-            os.environ.get("IMT_API_BASE", "").strip() or "https://imtwo.zdxlz.com"
-        ).rstrip("/")
+        def zdxlz_setting(name: str) -> str:
+            return os.getenv(f"IMT_{name}", "").strip() or os.getenv(f"IMT_ZDXLZ_{name}", "").strip()
+
+        api_base_raw = (zdxlz_setting("API_BASE") or cls.api_base).rstrip("/")
 
         return cls(
             public_port=public_port,
             admin_port=admin_port,
             public_base_url=public_base,
-            app_id=os.environ.get("IMT_APP_ID", "").strip(),
-            app_secret=os.environ.get("IMT_APP_SECRET", "").strip(),
+            app_id=zdxlz_setting("APP_ID"),
+            app_secret=zdxlz_setting("APP_SECRET"),
             # ⚠️ §7.3：encrypt_key 保留原始字符串，不做 base64 解码
-            encrypt_key=os.environ.get("IMT_ENCRYPT_KEY", "").strip(),
-            verify_token=os.environ.get("IMT_VERIFY_TOKEN", "").strip(),
+            encrypt_key=zdxlz_setting("ENCRYPT_KEY"),
+            verify_token=zdxlz_setting("VERIFY_TOKEN"),
             api_base=api_base_raw,
             data_dir=Path(data_dir_raw),
             channel=(os.environ.get("IMT_CHANNEL", "").strip().lower() or "zdxlz"),
@@ -273,7 +284,39 @@ class Config:
             wecom_mcp_apikey=os.environ.get("IMT_WECOM_MCP_APIKEY", "").strip(),
             org_root_dept_id=os.environ.get("IMT_ORG_ROOT_DEPT_ID", "").strip(),
             kb=KnowledgeBotConfig.from_env(),
+            **_branding_settings(cls),
         )
+
+
+def _safe_logo_url(url: str) -> str:
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url) or "\\" in url:
+        return ""
+    if url.startswith("/") and not url.startswith("//"):
+        return url
+    if url.lower().startswith(("http://", "https://")) and is_valid_public_base_url(url):
+        return url
+    return ""
+
+
+def _branding_settings(defaults: Config | type[Config]) -> Dict[str, str]:
+    def read(name: str) -> str:
+        return os.getenv(f"IMT_{name.upper()}", getattr(defaults, name)).strip()
+
+    return {
+        "brand_name": read("brand_name") or Config.brand_name,
+        "brand_subtitle": read("brand_subtitle") or Config.brand_subtitle,
+        "bot_name": read("bot_name") or Config.bot_name,
+        "brand_logo_url": _safe_logo_url(read("brand_logo_url")),
+        "export_watermark": read("export_watermark"),
+    }
+
+
+def get_branding(config: Optional[Config] = None) -> Dict[str, Any]:
+    """读取可公开的品牌字段，允许独立模块直接从当前环境取值。"""
+    branding = _branding_settings(config if config is not None else Config)
+    branding["logo_url"] = branding.pop("brand_logo_url")
+    branding["export_watermark"] = branding["export_watermark"] or f"{branding['brand_name']} 任务数据统计"
+    return branding
 
 
 NowFn = Callable[[], datetime]

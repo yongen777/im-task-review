@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from ..portal import PortalService, run_portal_tasks
 from ..state import BizError
+from .h5 import load_h5_html
 
 
 def create_portal_router(state, scheduler=None, uploads_dir=None):
@@ -14,15 +15,15 @@ def create_portal_router(state, scheduler=None, uploads_dir=None):
 
     @router.get('/h5/portal')
     @router.get('/h5/portal/')
-    def page():
-        return HTMLResponse((Path(__file__).parents[1] / 'h5' / 'portal.html').read_text(encoding='utf-8'),
+    def page(request: Request):
+        return HTMLResponse(load_h5_html('portal.html', getattr(request.app.state, 'config', None)),
                             headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
 
     @router.get('/h5/portal-create')
     @router.get('/h5/portal-create/')
-    def create_page():
+    def create_page(request: Request):
         """2026-11-23：领导「新建任务」独立全屏页（上传任务 / 通知提醒双模）。"""
-        return HTMLResponse((Path(__file__).parents[1] / 'h5' / 'portal-create.html').read_text(encoding='utf-8'),
+        return HTMLResponse(load_h5_html('portal-create.html', getattr(request.app.state, 'config', None)),
                             headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
 
     @router.post('/api/h5/portal-asset/upload')

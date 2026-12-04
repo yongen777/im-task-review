@@ -42,17 +42,20 @@ REVIEW_URL = "https://github.com/yongen777/im-task-review"
 REVIEW_PATCH_PATH = Path.home() / "Desktop" / "imtask_review_latest.patch"
 sys.path.insert(0, str(WS / "scripts"))
 from scrub_rules import scrub  # noqa: E402
+from deploy_remote import RELEASE_FILES  # noqa: E402
 
 # 后端同步映射：工作区目录 → 评审库目录（全目录递归）
 BACKEND_DIRS = [
     ("app", "backend/app"),
     ("scripts", "backend/scripts"),
     ("tests", "backend/tests"),
+    ("deploy", "backend/deploy"),
 ]
 # 目录里绝不动的名字（生产数据/缓存/git 元数据）
 SKIP_NAMES = {"__pycache__", ".pytest_cache", ".venv", "node_modules", "data", ".git"}
 # 只同步文本类文件（favicon/png 等二进制不脱敏不文本化，按需专用拷贝）
-TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".mjs", ".json", ".html", ".css", ".md", ".ini", ".example", ".txt", ".sh", ".ps1", ".cfg", ".sql"}
+TEXT_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".mjs", ".json", ".html", ".css", ".md", ".ini", ".example", ".txt", ".sh", ".ps1", ".cfg", ".sql", ".yml", ".tpl", ".dockerignore"}
+TEXT_NAMES = {"Dockerfile"}
 # 评审库 admin_static 整目录以工作区构建产物为准
 REPO_STATIC = REPO / "backend" / "app" / "admin_static"
 REPO_UI_SRC = REPO / "admin-ui" / "src"
@@ -70,7 +73,7 @@ def sync_backend() -> None:
         if not src_root.is_dir():
             continue
         for f in sorted(src_root.rglob("*")):
-            if not f.is_file() or f.suffix.lower() not in TEXT_SUFFIXES or any(part in SKIP_NAMES for part in f.parts):
+            if not f.is_file() or (f.name not in TEXT_NAMES and f.suffix.lower() not in TEXT_SUFFIXES) or any(part in SKIP_NAMES for part in f.parts):
                 continue
             rel = f.relative_to(src_root)
             dst = dst_root / rel
@@ -78,7 +81,7 @@ def sync_backend() -> None:
             dst.write_bytes(scrub(f.read_bytes().decode("utf-8")).encode("utf-8"))
         # 评审库多出来的文件（工作区已删的）也删掉，保持镜像（同样只管文本类）
         for f in sorted(dst_root.rglob("*")):
-            if not f.is_file() or f.suffix.lower() not in TEXT_SUFFIXES or any(part in SKIP_NAMES for part in f.parts):
+            if not f.is_file() or (f.name not in TEXT_NAMES and f.suffix.lower() not in TEXT_SUFFIXES) or any(part in SKIP_NAMES for part in f.parts):
                 continue
             rel = f.relative_to(dst_root)
             if not (src_root / rel).is_file():
@@ -87,11 +90,10 @@ def sync_backend() -> None:
     agents_doc = WS / "AGENTS.md"
     if agents_doc.is_file():
         (REPO / agents_doc.name).write_bytes(scrub(agents_doc.read_text(encoding="utf-8")).encode("utf-8"))
-    requirements = WS / "requirements.txt"
-    if requirements.is_file():
-        (REPO / "backend" / requirements.name).write_bytes(
-            scrub(requirements.read_text(encoding="utf-8")).encode("utf-8")
-        )
+    for name in ("requirements.txt", *RELEASE_FILES):
+        source = WS / name
+        if source.is_file():
+            (REPO / "backend" / name).write_bytes(scrub(source.read_text(encoding="utf-8")).encode("utf-8"))
 
 
 def git_changed() -> list[str]:

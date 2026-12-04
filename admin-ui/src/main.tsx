@@ -6,6 +6,7 @@ import { ChangePasswordPage } from './pages/ChangePasswordPage.tsx';
 import { api, setCsrfToken } from './lib/api.ts';
 import { registerOnUnauthorized } from './lib/realApi.ts';
 import { ToastProvider } from './lib/toast.tsx';
+import { BrandingProvider } from './lib/branding';
 import './index.css';
 
 interface MeResponse {
@@ -79,8 +80,10 @@ const RootRouter = () => {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ToastProvider>
-      <RootRouter />
-    </ToastProvider>
+    <BrandingProvider>
+      <ToastProvider>
+        <RootRouter />
+      </ToastProvider>
+    </BrandingProvider>
   </StrictMode>,
 );

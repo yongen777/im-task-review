@@ -14,7 +14,7 @@ const server = await createServer({
     strictPort: true,
     hmr: true,
     watch: {},
-    proxy: { '/api/admin': backend, '/__preview': backend, '/healthz': backend },
+    proxy: { '/api/admin': backend, '/api/public/branding': backend, '/__preview': backend, '/healthz': backend },
   },
 });
 await server.listen();

@@ -473,7 +473,7 @@ const ChannelSettingsView: React.FC = () => {
             <div>
               <span className="font-bold">已加密保存。</span>
               {savedHint}
-              <div className="mt-1 font-mono text-[11px] text-blue-700">systemctl restart imtask</div>
+              <div className="mt-1 text-[11px] text-blue-700">请重启服务使配置生效（systemd / Docker）</div>
             </div>
           </div>
         )}

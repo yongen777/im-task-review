@@ -75,6 +75,11 @@ class KnowledgeBot:
         finally:
             self.channel.close()
 
+    def queue_depth(self) -> int:
+        """当前排队或正在处理的请求数。"""
+        with self._lock:
+            return len(self._queued)
+
     def enqueue(self, event_id: str, user_id: str, union_id: str, question: str) -> bool:
         app_id = self.channel.config.app_id
         event_hash = hashlib.sha256(f"{app_id}\0{event_id}".encode()).hexdigest()

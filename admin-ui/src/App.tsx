@@ -1,3 +1,4 @@
+import { BrandLogo, useBranding } from './lib/branding';
 import { PortalTasksView } from './components/imtask/PortalTasksView';
 import React, { useEffect, useState } from 'react';
 import {
@@ -28,6 +29,7 @@ interface MainAppProps {
 }
 
 const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
+  const branding = useBranding();
   const { loading, templateCounts, roles, stats, platform, statsFocus, tabFocus } = useAppStore();
   const [activeTab, setActiveTab] = useState<TabKey>('instances');
 
@@ -92,14 +94,14 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
           {/* 顶部品牌 */}
           <div className="flex items-center gap-2.5 px-1.5 pt-0.5">
             <div className="w-9 h-9 rounded-xl bg-blue-600 flex items-center justify-center shadow-xs shrink-0 text-white">
-              <CalendarCheck2 className="w-5 h-5" />
+              <BrandLogo fallback={<CalendarCheck2 className="w-5 h-5" />} />
             </div>
             <div className="min-w-0">
               <h1 className="font-bold text-sm text-slate-900 tracking-tight leading-tight truncate">
-                IMTask 任务调度平台
+                {branding.brand_name}
               </h1>
               <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="text-[10px] text-slate-400 font-mono">im-task</span>
+                <span className="text-[10px] text-slate-400 font-mono">{branding.brand_subtitle}</span>
                 {/* 2026-11-09 用户要求：移除左上角「管理后台」标签（只留平台标签，那是有业务含义的当前办公软件指示） */}
                 {/* 2026-11-06 用户要求：当前所选办公软件实时渲染在左上角（超管/分级同口径，醒目展示） */}
                 <span

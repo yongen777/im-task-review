@@ -3,13 +3,18 @@ import json
 import re
 from pathlib import Path
 
+from .config import get_branding
 from .state import BizError
 
 
 PURPOSE = "notice_receipt"
 PAGE = "/h5/notice-receipt"
 MEDIA_ROOTS = {"notice_assets", "notice_attach", "dashboards"}
-EXPIRED_MESSAGE = "链接已过期，请返回聊天框给德阳量密助手发送任意消息进入个人工作台继续查看确认。"
+
+
+def expired_message() -> str:
+    bot_name = get_branding()["bot_name"]
+    return f"链接已过期，请返回聊天框给{bot_name}发送任意消息进入个人工作台继续查看确认。"
 
 
 def load_view(state, instance_id, *, for_update=False):
@@ -39,7 +44,7 @@ def read_target(state, raw):
     if not token or token["purpose"] != PURPOSE or token["consumed"]:
         raise BizError(401, "INVALID_NOTICE_TOKEN", "通知确认链接无效")
     if token["expires_at"] <= state.now_str():
-        raise BizError(401, "NOTICE_TOKEN_EXPIRED", EXPIRED_MESSAGE)
+        raise BizError(401, "NOTICE_TOKEN_EXPIRED", expired_message())
     instance = state.get_instance(token["instance_id"]) if token["instance_id"] else None
     if (not instance or instance["receipt_mode"] != "link" or not instance["receipt_prompt_at"]
             or any(instance[key] != token[key] for key in ("phone", "template_id", "period_key"))):

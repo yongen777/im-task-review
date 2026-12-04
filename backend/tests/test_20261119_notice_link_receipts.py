@@ -209,7 +209,7 @@ def test_link_receipt_guide_text_customizes_second_line(ctx):
     link_message = next(m for m in notifier.sent_messages if "#t=" in m.text)
     lines = link_message.text.splitlines()
     assert len(lines) == 3, link_message.text
-    assert lines[0].startswith("【德阳量密助手】您收到《") and lines[0].endswith("通知。")
+    assert lines[0].startswith("【任务助手】您收到《") and lines[0].endswith("通知。")
     assert lines[1] == GUIDE
     assert "请打开链接阅读完整通知" not in link_message.text  # 默认话术被自定义替换
 

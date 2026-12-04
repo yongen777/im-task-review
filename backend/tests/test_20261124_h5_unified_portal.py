@@ -11,19 +11,18 @@
      方向/阈值判断代码存在；info 接口新增只读 history_count 与提交记录口径一致。
 """
 import re
-from pathlib import Path
 
+from app.api.h5 import load_h5_html
 from app.portal import PortalService  # noqa: F401  ( fixture 复用链需要 )
 from test_20261117_manual_mark_submitted import ctx  # noqa: F401  (fixture 链)
 from test_20261118_portal import portal  # noqa: F401  (fixture)
 
-H5_DIR = Path(__file__).resolve().parents[1] / "app" / "h5"
 PAGES = ["bind.html", "image.html", "notice-receipt.html", "portal-create.html",
          "portal.html", "task.html"]
 
 
 def _read(name):
-    return (H5_DIR / name).read_text(encoding="utf-8")
+    return load_h5_html(name)
 
 
 # ── ① 全部页面标题统一 IMTask ───────────────────────────────────────────
@@ -45,7 +44,7 @@ def test_secondary_pages_share_task_topbar_contract():
         # 3px 品牌蓝边条
         assert re.search(r"border-top:\s*3px\s+solid\s+(var\(--blue\)|#15558a)", text), name
         # 居中品牌 + 右侧浅灰页面名 + 44×44 线性返回（线性左箭头与 task.html 同一 SVG 路径）
-        assert '<span class="topbar-brand">德阳量密助手</span>' in text, name
+        assert '<span class="topbar-brand">任务助手</span>' in text, name
         assert f'<span class="topbar-sub">{sub}</span>' in text, name
         assert 'id="page-back"' in text and "M15 5l-7 7 7 7" in text, name
         assert ".page-back" in text and "44px" in text, name
@@ -54,7 +53,7 @@ def test_secondary_pages_share_task_topbar_contract():
         # 红线：零外部 CDN、无 crypto.randomUUID
         assert "https://" not in text and "crypto.randomUUID" not in text, name
     # task.html 自身顶栏字段保持既有标准
-    assert '<span class="topbar-brand">德阳量密助手</span>' in task
+    assert '<span class="topbar-brand">任务助手</span>' in task
 
 
 # ── ③ 四种待办状态卡片共用同一骨架 ─────────────────────────────────────

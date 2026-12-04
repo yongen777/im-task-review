@@ -36,7 +36,7 @@ function completionRate(done: number, covered: number) {
 }
 
 function renderPng(chart: StatisticsChart, rows: Array<DepartmentCounts & { rank: number | null }>,
-  page: number, pages: number): Promise<Blob> {
+  page: number, pages: number, watermark: string): Promise<Blob> {
   const canvas = document.createElement('canvas');
   const height = 294 + rows.length * ROW_HEIGHT;
   canvas.width = WIDTH * 2;
@@ -128,7 +128,7 @@ function renderPng(chart: StatisticsChart, rows: Array<DepartmentCounts & { rank
     label(formatCount.format(row.covered - row.done), 1135, y, { color: COLORS.orange, align: 'right', bold: true });
   });
 
-  label('IMTask 任务数据统计' + (pages > 1 ? ' · ' + page + ' / ' + pages : ''), 1170, height - 15,
+  label(watermark + (pages > 1 ? ' · ' + page + ' / ' + pages : ''), 1170, height - 15,
     { color: COLORS.muted, size: 12, align: 'right' });
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -139,7 +139,7 @@ function renderPng(chart: StatisticsChart, rows: Array<DepartmentCounts & { rank
   });
 }
 
-export async function downloadStatisticsChart(chart: StatisticsChart) {
+export async function downloadStatisticsChart(chart: StatisticsChart, watermark = 'IMTask 任务数据统计') {
   const covered = chart.children.reduce((sum, row) => sum + row.covered, 0);
   const done = chart.children.reduce((sum, row) => sum + row.done, 0);
   const direct = { name: '本级直属', covered: chart.total - covered, done: chart.done - done };
@@ -158,12 +158,12 @@ export async function downloadStatisticsChart(chart: StatisticsChart) {
   let blob: Blob;
   let extension: string;
   if (pages === 1) {
-    blob = await renderPng(chart, rows, 1, pages);
+    blob = await renderPng(chart, rows, 1, pages, watermark);
     extension = '.png';
   } else {
     const zip = new JSZip();
     for (let index = 0; index < pages; index++) {
-      const png = await renderPng(chart, rows.slice(index * ROWS_PER_PAGE, (index + 1) * ROWS_PER_PAGE), index + 1, pages);
+      const png = await renderPng(chart, rows.slice(index * ROWS_PER_PAGE, (index + 1) * ROWS_PER_PAGE), index + 1, pages, watermark);
       zip.file(filename + '_' + (index + 1) + '.png', await png.arrayBuffer());
     }
     blob = await zip.generateAsync({ type: 'blob' });

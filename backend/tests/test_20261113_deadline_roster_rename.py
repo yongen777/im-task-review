@@ -7,8 +7,8 @@
     · H5 任务页徽章优先用**实例自身** deadline_display（旧周期链接不随当前月份漂移）；
     · 机器人消息 / 后台模板列表 / 编辑预览 / 实例详情同口径（前端由同一函数换算）。
 
-二、机器人全局更名「德阳量密助手」：全部提示文案（ack / 未录入 / 待办空态 / 菜单空态）；
-    无待办文案精确为「【德阳量密助手】当前暂无待提交的任务事项。」。
+二、机器人全局更名「任务助手」：全部提示文案（ack / 未录入 / 待办空态 / 菜单空态）；
+    无待办文案精确为「【任务助手】当前暂无待提交的任务事项。」。
 
 三、H5 提交成功：绿色「✅ 提交成功！」反馈 + 900ms 后自动关窗（微信 WebView 四条路径）
     + 宿主拦截时切换全屏完成视图「✅ 提交成功，可安全关闭页面」。
@@ -166,7 +166,7 @@ def test_h5_badge_no_deadline_via_api() -> None:
         store.close()
 
 
-# ═══════════════════ 二、机器人更名「德阳量密助手」 ═══════════════════
+# ═══════════════════ 二、机器人更名「任务助手」 ═══════════════════
 
 def _inbound(store: StateStore, user_id: str, text: str) -> Tuple[int, Dict[str, Any], List[str]]:
     from app.api.events import handle_inbound_text
@@ -180,7 +180,7 @@ def _inbound(store: StateStore, user_id: str, text: str) -> Tuple[int, Dict[str,
 
 
 def test_bot_rename_all_texts() -> None:
-    """机器人全部提示文案更名「德阳量密助手」：未录入提示 / 闲聊 ack / 待办空态 / 菜单空态。"""
+    """机器人全部提示文案更名「任务助手」：未录入提示 / 闲聊 ack / 待办空态 / 菜单空态。"""
     store = _store()
     try:
         rid = store.create_role("小组", actor="t", platform="zdxlz")["role_id"]
@@ -190,13 +190,13 @@ def test_bot_rename_all_texts() -> None:
         # ① 未录入（未绑定）→ 固定提醒
         code, body, msgs = _inbound(store, "uid_unknown", "你好")
         assert code == 200 and body["bound"] is False, body
-        assert msgs[-1].startswith("【德阳量密助手】"), msgs[-1]
+        assert msgs[-1].startswith("【任务助手】"), msgs[-1]
         assert "尚未录入您的业务权限" in msgs[-1], msgs[-1]
 
         for text in ('你好', '【待办】', '【菜单】', '99'):
             code, body, msgs = _inbound(store, 'uid_zdxlz_9001', text)
             assert code == 200 and body['path'] == 'portal'
-            assert msgs[-1].startswith('【德阳量密助手】您好，请点击下方链接进入个人任务工作台（含待办处理、自主上报、已交回看及授权建任务）：')
+            assert msgs[-1].startswith('【任务助手】您好，请点击下方链接进入个人任务工作台（含待办处理、自主上报、已交回看及授权建任务）：')
             assert '/h5/portal#t=' in msgs[-1]
             assert '回复' not in msgs[-1]
     finally:

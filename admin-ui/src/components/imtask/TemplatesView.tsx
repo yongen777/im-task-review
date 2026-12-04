@@ -28,6 +28,7 @@ import {
   ArrowRight,
   BarChart3,
 } from 'lucide-react';
+import { useBranding } from '../../lib/branding';
 import { api, plainError } from '../../lib/api';
 import { ApiRequestError } from '../../lib/realApi';
 import { AdminScopeHeader } from './AdminScopeHeader';
@@ -166,13 +167,14 @@ function formatManualDeadline(value?: string | null): string {
 function NoticePhonePreview({ body, media, label, mode, guide, title }: {
   body: string; media: NoticeMessageItem[]; label: string; mode: NoticeReceiptMode; guide?: string; title?: string;
 }) {
+  const branding = useBranding();
   const linkMode = label && mode === 'link';
   /* 2026-11-19 需求四（所见即所得）：link 模式同样先发正文与全部附件，
      最后才追加一条确认链接。预览不再截断正文、不再隐藏媒体气泡。
      2026-11-20 需求 A/B：链接气泡改为与实发消息逐字一致的三行标准文本
      （头部 + 引导语 + 链接行），media 气泡只展示媒体本体（不发文件名）。 */
   const guideLine = (guide || '').trim() || `请打开链接阅读完整通知，点击「${label || '我已知晓'}」确认。`;
-  const heading = `【德阳量密助手】您收到《${(title || '').trim() || '通知'}》通知。`;
+  const heading = `【${branding.bot_name}】您收到《${(title || '').trim() || '通知'}》通知。`;
   const message = body.trim();
   return <aside aria-label="量子密信通知预览" className="rounded-2xl border border-slate-200 bg-slate-50 overflow-hidden">
     <h4 className="flex items-center gap-2 border-b border-slate-200 bg-white px-4 py-3 text-sm font-semibold">
@@ -283,16 +285,17 @@ const UploadFlowPhonePreview: React.FC<UploadH5PreviewProps> = ({
   textLabel,
   textPlaceholder,
 }) => {
+  const branding = useBranding();
   const [previewStep, setStep] = useState<'im' | 'h5'>('h5');
   const step = isAdhoc ? 'h5' : previewStep;
   /* 截止时间展示：统一规则样式（本月月底 17:00 / 本周日 17:00 / 今天 17:00 / 不限），
    与实发消息里后端解析出的具体时间戳互补——预览层按用户选择的规则展示。 */
   const deadlineText = isManual ? formatManualDeadline(deadline) : deadline ? formatDeadlineRuleLabel(deadlineType, deadline) : '不限';
 
-  const displayTitle = taskName.trim() || '当日上门走访晒图与意向单报数';
+  const displayTitle = taskName.trim() || '每日项目进度上报';
   const displayRemindText =
     remindText.trim() ||
-    '请各片长/分支局长于今日截止时间前，点击下方专属 H5 链接完成今日上门走访报数及图片上传。';
+    '请各部门负责人/项目经理在截止时间前，通过下方 H5 链接提交项目进度和附件。';
   /* 预览里的链接用占位形式，避免把真实域名/令牌暴露在截图里 */
   const linkPreviewUrl = 'https://<你的域名>/h5/task#t=****';
 
@@ -367,7 +370,7 @@ const UploadFlowPhonePreview: React.FC<UploadH5PreviewProps> = ({
           <>
             {/* 步骤2 顶部：task.html 的 topbar（白底 + 3px 主色条 + 品牌/副标） */}
             <div className="bg-white px-4 py-2.5 shadow-xs flex items-center justify-between" style={{ borderTop: '3px solid #15558a', borderBottom: '1px solid #e2e8ee' }}>
-              <span className="text-[13px] font-semibold text-[#182530] tracking-tight">德阳量密助手</span>
+              <span className="text-[13px] font-semibold text-[#182530] tracking-tight">{branding.bot_name}</span>
               <span className="text-xs text-[#60707d]">任务填报</span>
             </div>
 

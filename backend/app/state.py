@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Iterable, List, Optional, Tuple
 
-from .config import NowFn, canonical_part, default_now, format_dt, parse_dt
+from .config import NowFn, canonical_part, default_now, format_dt, get_branding, parse_dt
 from .db import Database, IntegrityError
 
 logger = logging.getLogger(__name__)
@@ -35,8 +35,6 @@ H5_TOKEN_TTL_GRACE_HOURS = 24
 # 而不是「链接无效」；提交侧另有窗口硬拦截，这里只管链接寿命。
 H5_TOKEN_TTL_FLOOR_HOURS = 1.0
 H5_TOKEN_TTL_BY_PURPOSE = {"portal": 168, "notice_asset": 168, "report_history": 1}
-H5_LINK_EXPIRED_MESSAGE = "链接已过期，请返回聊天框向德阳量密助手发送任意消息获取最新工作台入口。"
-
 PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
 HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 FIELD_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -152,10 +150,10 @@ def contacts_verify_threads() -> int:
 
 
 def clean_name_for_match(name: Any) -> str:
-    """姓名归一化（实名校验比对用）：去空白 + 剥「（德阳云中台）」类括号后缀（可叠加多层）
-    + 剥「_德阳市」类下划线后缀，只留纯姓名。
+    """姓名归一化（实名校验比对用）：去空白 + 剥「（研发中心）」类括号后缀（可叠加多层）
+    + 剥「_示例分部」类下划线后缀，只留纯姓名。
 
-    官方通讯录姓名常带部门展示后缀（如 `林波（德阳云中台）`、`简睿骁_德阳市`），
+    官方通讯录姓名常带部门展示后缀（如 `张三（研发中心）`、`李四_示例分部`），
     名册里管理员输入的则是纯姓名——比对前两侧都按本函数清洗。
     与 channels/wecom_mcp.normalize_name 同规则；此处独立实现，避免数据层
     （state.py）反向依赖具体通道模块。
@@ -213,6 +211,11 @@ def is_rejected_submission(instance: Dict[str, Any]) -> bool:
     return status == "rejected" or (
         status == "expired" and bool(instance.get("reviewed_at") and instance.get("reject_count"))
     )
+
+
+def h5_link_expired_message() -> str:
+    bot_name = get_branding()["bot_name"]
+    return f"链接已过期，请返回聊天框向{bot_name}发送任意消息获取最新工作台入口。"
 
 
 def submission_expired_message(instance: Dict[str, Any]) -> str:
@@ -600,6 +603,40 @@ class StateStore:
                 return bool(row and row["ok"] == 1)
         except Exception:
             return False
+
+    def cleanup_expired_admin_sessions(self, retention_days: int) -> int:
+        cutoff = format_dt(self.now() - timedelta(days=retention_days))
+        return self._cleanup_retention_rows("admin_session", "sid", "expires_at", cutoff)
+
+    def cleanup_old_portal_events(self, retention_days: int) -> int:
+        cutoff = format_dt(self.now() - timedelta(days=retention_days))
+        return self._cleanup_retention_rows("portal_event", "event_key", "created_at", cutoff)
+
+    def _cleanup_retention_rows(self, table: str, key: str, date_column: str, cutoff: str) -> int:
+        """按主键分批清理。表名和列名只来自上面的固定调用点。"""
+        removed = 0
+        after = None
+        while True:
+            condition = "" if after is None else f" AND {key} > ?"
+            params = (cutoff,) if after is None else (cutoff, after)
+            with self.lock, self.conn:
+                # 先无锁读主键，DELETE 只锁定该批主键范围内的记录。
+                rows = self.conn.execute(
+                    f"SELECT {key} FROM {table} WHERE {date_column} < ?{condition} "
+                    f"ORDER BY {key} LIMIT 1000", params,
+                ).fetchall()
+                if not rows:
+                    return removed
+                keys = tuple(row[key] for row in rows)
+                placeholders = ", ".join("?" for _ in keys)
+                removed += self.conn.execute(
+                    f"DELETE FROM {table} WHERE {key} IN ({placeholders}) AND {date_column} < ?",
+                    (*keys, cutoff),
+                ).rowcount
+                self.conn.commit()
+            if len(keys) < 1000:
+                return removed
+            after = keys[-1]
 
     def upsert_admin_user(self, username: str, password: str, must_change: bool = False, actor: str = "system") -> int:
         clean_user = username.strip()
@@ -5014,7 +5051,7 @@ class StateStore:
     def h5_edit_target(self, token, *, for_update=False):
         if (not token or token['purpose'] != 'report_history' or not token['instance_id']
                 or token['expires_at'] <= self.now_str()):
-            raise BizError(401, 'TOKEN_EXPIRED', H5_LINK_EXPIRED_MESSAGE)
+            raise BizError(401, 'TOKEN_EXPIRED', h5_link_expired_message())
         row = self.conn.execute('SELECT * FROM task_instance WHERE id=?' + (' FOR UPDATE' if for_update else ''),
                                 (token['instance_id'],)).fetchone()
         instance = dict(row) if row else None
@@ -5135,7 +5172,7 @@ class StateStore:
         cur_dt = self.now()
         now_s = format_dt(cur_dt)
         if tok["expires_at"] <= now_s:
-            raise BizError(401, "TOKEN_EXPIRED", H5_LINK_EXPIRED_MESSAGE)
+            raise BizError(401, "TOKEN_EXPIRED", h5_link_expired_message())
         self.advance_instance_statuses(cur_dt)
 
         draft = tok["purpose"] == "adhoc_submit" and tok["instance_id"] is None

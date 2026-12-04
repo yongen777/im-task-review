@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 
 from .config import canonical_part, format_dt
-from .state import BizError, H5_LINK_EXPIRED_MESSAGE, TEMPLATE_ROLE_MATCH_SQL, effective_instance_deadline
+from .state import BizError, TEMPLATE_ROLE_MATCH_SQL, effective_instance_deadline, h5_link_expired_message
 
 
 def _norm_dept_path(raw):
@@ -68,10 +68,10 @@ class PortalService:
     def authenticate(self, raw):
         tok = self.s.get_h5_token(raw)
         if not tok or tok['purpose'] != 'portal' or tok['consumed'] or tok['expires_at'] <= self.s.now_str():
-            raise BizError(401, 'PORTAL_EXPIRED', H5_LINK_EXPIRED_MESSAGE)
+            raise BizError(401, 'PORTAL_EXPIRED', h5_link_expired_message())
         identity = {'phone': tok['phone'], 'platform': tok['period_key']}
         if not self.members(identity['platform'], phone=identity['phone']):
-            raise BizError(401, 'PORTAL_EXPIRED', H5_LINK_EXPIRED_MESSAGE)
+            raise BizError(401, 'PORTAL_EXPIRED', h5_link_expired_message())
         return identity
 
     def members(self, platform, owner=None, phone=None):

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import os
 import re
+import shutil
 import signal
+import time
+from datetime import datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -23,7 +28,7 @@ from .h5log import H5AccessLogMiddleware
 from .api.h5 import create_h5_router
 from .channels.zdxlz import ZdxlzChannel
 from .channel_config import ChannelConfigStore, apply_db_channel_config
-from .config import Config, NowFn, default_now
+from .config import PROJECT_ROOT, Config, NowFn, default_now, get_branding
 from .scheduler import NotifierProtocol, Scheduler, ZdxlzImageSender, fail_interrupted_reminders, run_upload_cleanup_loop
 from .state import StateStore
 
@@ -31,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 SCHEDULER_TICK_SECONDS = 30
 ADMIN_STATIC_DIR = Path(__file__).resolve().parent / "admin_static"
+VERSION_FILE = PROJECT_ROOT / "VERSION"
 
 
 def load_admin_index_html() -> str:
@@ -64,6 +70,16 @@ class SensitiveLogFilter(logging.Filter):
         return True
 
 
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return json.dumps({
+            "ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": super().format(record),
+        }, ensure_ascii=False)
+
+
 def setup_logging(config: Config) -> None:
     """§12 结构化日志，按天切分到 data/logs/im_task.log。"""
     config.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -75,13 +91,20 @@ def setup_logging(config: Config) -> None:
     if redactor is None:
         redactor = SensitiveLogFilter()
         root.addFilter(redactor)
-    if root.handlers:
-        # 子 logger 的记录传播时会直接交给 handler。
-        for handler in root.handlers:
+    level = getattr(logging, os.getenv("IMT_LOG_LEVEL", "INFO").strip().upper(), None)
+    root.setLevel(level if isinstance(level, int) else logging.INFO)
+    fmt = (
+        JsonLogFormatter() if os.getenv("IMT_LOG_FORMAT", "text").strip().lower() == "json"
+        else logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+
+    # 仅替换本服务安装的 handler，保留宿主与测试的日志捕获。
+    for handler in root.handlers[:]:
+        if getattr(handler, "_imtask_managed", False):
+            root.removeHandler(handler)
+            handler.close()
+        else:
             handler.addFilter(redactor)
-        return
-    root.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
     file_handler = TimedRotatingFileHandler(
         filename=str(log_file),
@@ -90,11 +113,12 @@ def setup_logging(config: Config) -> None:
         backupCount=30,
         encoding="utf-8",
     )
-    file_handler.setFormatter(fmt)
-    stream_handler = logging.StreamHandler()
-    stream_handler.setFormatter(fmt)
-
-    for handler in (file_handler, stream_handler):
+    handlers = [file_handler]
+    if os.getenv("IMT_LOG_STDERR", "1").strip() != "0":
+        handlers.append(logging.StreamHandler())
+    for handler in handlers:
+        handler._imtask_managed = True
+        handler.setFormatter(fmt)
         handler.addFilter(redactor)
         root.addHandler(handler)
 
@@ -102,8 +126,12 @@ def setup_logging(config: Config) -> None:
 def _register_healthz(
     app: FastAPI, state: StateStore, channel: ZdxlzChannel, config: Config
 ) -> None:
+    @app.get("/livez")
+    async def livez():
+        return {"status": "ok"}
+
     @app.get("/healthz")
-    async def healthz():
+    def healthz():
         db_ok = state.ping()
         status = "ok" if db_ok else "degraded"
         code = 200 if db_ok else 503
@@ -116,6 +144,55 @@ def _register_healthz(
                 "crypto": config.crypto_status,
             },
         )
+
+
+def _register_readyz(app: FastAPI, cfg: Config, scheduler: Scheduler, kb_bot, wecom_bridge) -> None:
+    try:
+        version = VERSION_FILE.read_text(encoding="utf-8-sig").strip() or "1.3.0"
+    except (OSError, UnicodeError):
+        version = "1.3.0"
+
+    def diagnostics() -> dict:
+        started = time.perf_counter()
+        db_ok = scheduler.state.ping()
+        db = {"ok": db_ok, "latency_ms": round((time.perf_counter() - started) * 1000, 3)}
+        last_tick = scheduler.last_tick_at
+        age = time.monotonic() - last_tick if last_tick is not None else None
+        running = scheduler.running
+        sched_ok = running and age is not None and age <= 120
+        task = scheduler.cleanup_task
+        cleanup_running = task is not None and not task.done()
+        disk = {"free_mb": None, "total_mb": None, "free_percent": None, "status": "degraded"}
+        try:
+            usage = shutil.disk_usage(cfg.data_dir)
+            free_percent = 100 * usage.free / usage.total
+            disk.update(
+                free_mb=round(usage.free / (1024 ** 2), 2),
+                total_mb=round(usage.total / (1024 ** 2), 2),
+                free_percent=round(free_percent, 2),
+                status="degraded" if free_percent < 10 else "ok",
+            )
+        except (OSError, ZeroDivisionError):
+            pass
+        return {
+            "status": "ok" if db_ok and sched_ok and cleanup_running and disk["status"] == "ok" else "degraded",
+            "db": db,
+            "scheduler": {"running": running, "last_tick_age_sec": round(age, 3) if age is not None else None,
+                          "status": "ok" if sched_ok else "degraded"},
+            "cleanup_loop": {"running": cleanup_running},
+            "disk": disk,
+            "kb_bot": {"enabled": True, "queue_depth": kb_bot.queue_depth()} if kb_bot else {"enabled": False},
+            "wecom_ws": {"enabled": True, "ready": wecom_bridge.is_ready()} if wecom_bridge else {"enabled": False},
+            "version": version,
+        }
+
+    app.state.health_diagnostics = diagnostics
+
+    @app.get("/readyz")
+    def readyz():
+        report = diagnostics()
+        return JSONResponse(report, status_code=200 if report["db"]["ok"] else 503,
+                            headers={"Cache-Control": "no-store"})
 
 
 def _register_admin_spa_pages(admin_app: FastAPI) -> None:
@@ -137,6 +214,19 @@ def _register_admin_spa_pages(admin_app: FastAPI) -> None:
     @admin_app.get("/logs", response_class=HTMLResponse)
     async def serve_admin_spa():
         return HTMLResponse(content=load_admin_index_html())
+
+
+def register_public_branding(
+    app: FastAPI, enabled_platforms: list[str], *, config: Optional[Config] = None, knowledge_bot: bool = False,
+) -> None:
+    @app.get("/api/public/branding")
+    def public_branding():
+        return JSONResponse({
+            "ok": True,
+            **get_branding(config),
+            "enabled_platforms": enabled_platforms,
+            "features": {"knowledge_bot": knowledge_bot},
+        }, headers={"Cache-Control": "no-store"})
 
 
 def _channel_notifier(notifiers: Optional[dict], platform: str, fallback) -> Any:
@@ -203,6 +293,7 @@ def create_apps(
     # 单通道测试注入 notifier 时 registry 为空，Scheduler 退回旧逻辑，历史用例不受影响。
     notifiers: dict = {}
     channel_clients: dict = {}
+    wecom_bridge = None
     if notifier is not None:
         active_notifier: NotifierProtocol = notifier
     else:
@@ -219,6 +310,7 @@ def create_apps(
                 )
 
             notifiers["wecom"] = WecomAibotNotifier(cfg, on_text=_aibot_inbound)
+            wecom_bridge = notifiers["wecom"].bridge
             logger.info(
                 "企业微信智能机器人已装配（长连接 bot_id=%s；同一机器人只能一条连接）",
                 cfg.wecom_bot_id[:12],
@@ -268,7 +360,7 @@ def create_apps(
             cfg.public_base_url,
         )
 
-    # 2026-10-27 春促数据看板：通道已配置时装配图片投递链路（upload_media + send_image）
+    # 数据看板：通道已配置时装配图片投递链路（upload_media + send_image）
     image_sender = ZdxlzImageSender(chan) if chan.configured else None
 
     scheduler = Scheduler(
@@ -306,7 +398,7 @@ def create_apps(
     # 2026-11-13 冲刺模块二：H5 入口纯净单行访问日志（logs/h5_access-YYYYMMDD.log 按天切割；
     # 毫秒时间戳 | IP | 方法 路径 | 状态码 | 耗时 | SLOW | 敏感参数脱敏）。
     # 只挂业务端口；管理端口不记录（后台有 admin_audit 体系）。
-    public_app.add_middleware(H5AccessLogMiddleware)
+    public_app.add_middleware(H5AccessLogMiddleware, log_dir=cfg.logs_dir)
 
     public_app.state.config = cfg
     public_app.state.store = store
@@ -322,6 +414,11 @@ def create_apps(
 
     _register_healthz(public_app, store, chan, cfg)
     _register_healthz(admin_app, store, chan, cfg)
+    _register_readyz(admin_app, cfg, scheduler, kb_bot, wecom_bridge)
+
+    for application in (public_app, admin_app):
+        register_public_branding(application, list(notifiers) or [store.platform],
+                                 config=cfg, knowledge_bot=kb_bot is not None)
 
     from .api.data_inbox import create_data_inbox_router
 
@@ -379,17 +476,21 @@ def create_apps(
 
 async def _scheduler_loop(scheduler: Scheduler, stop_event: asyncio.Event) -> None:
     """§6.1 后台每 30 秒执行一轮调度扫描。"""
-    while not stop_event.is_set():
-        try:
-            # 2026-10-29 P1-3：run_once 内含同步 HTTP 投递，直接在事件循环里跑会把
-            # H5 / 后台接口一起卡住（最长数十秒）。丢到线程池，保持事件循环可响应。
-            await asyncio.to_thread(scheduler.run_once)
-        except Exception as exc:
-            logger.exception("调度循环执行异常: %s", exc)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=SCHEDULER_TICK_SECONDS)
-        except asyncio.TimeoutError:
-            pass
+    scheduler.running = True
+    try:
+        while not stop_event.is_set():
+            try:
+                # run_once 含同步 HTTP 投递，放在线程池保持 HTTP 接口可响应。
+                await asyncio.to_thread(scheduler.run_once)
+                scheduler.last_tick_at = time.monotonic()
+            except Exception as exc:
+                logger.exception("调度循环执行异常: %s", exc)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=SCHEDULER_TICK_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        scheduler.running = False
 
 
 class _ManagedUvicornServer(uvicorn.Server):
@@ -415,6 +516,7 @@ async def serve_dual_ports(config: Optional[Config] = None) -> None:
         port=cfg.public_port,
         log_level="info",
         access_log=False,
+        proxy_headers=False,  # H5 中间件按 IMT_TRUSTED_PROXIES 验证真实对端
         timeout_graceful_shutdown=15,
     )
     adm_cfg = uvicorn.Config(
@@ -462,6 +564,7 @@ async def serve_dual_ports(config: Optional[Config] = None) -> None:
         if not stop_event.is_set():
             sched_task = asyncio.create_task(_scheduler_loop(scheduler, stop_event))
             cleanup_task = asyncio.create_task(run_upload_cleanup_loop(store, stop_event))
+            scheduler.cleanup_task = cleanup_task
             server_tasks = (
                 asyncio.create_task(pub_server.serve()),
                 asyncio.create_task(adm_server.serve()),

@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from html import escape
 from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple
@@ -21,12 +22,12 @@ except ImportError:  # pragma: no cover
     APIRouter = Request = UploadFile = HTMLResponse = JSONResponse = None  # type: ignore[assignment,misc]
     FileResponse = None  # type: ignore[assignment]
 
-from ..config import parse_dt
+from ..config import Config, get_branding, parse_dt
 from ..h5log import H5_ACCESS_META
 from ..scheduler import NotifierProtocol, format_deadline_display
 from ..state import (
-    BizError, H5_LINK_EXPIRED_MESSAGE, H5_TOKEN_TTL_BY_PURPOSE, StateStore, TaskUpload, effective_instance_deadline,
-    format_deadline_rule, effective_h5_modules, is_rejected_submission, submission_expired_message,
+    BizError, H5_TOKEN_TTL_BY_PURPOSE, StateStore, TaskUpload, effective_instance_deadline,
+    format_deadline_rule, effective_h5_modules, h5_link_expired_message, is_rejected_submission, submission_expired_message,
     task_attachment_limits, task_upload_max_mb,
 )
 
@@ -39,6 +40,7 @@ NOTICE_ATTACHMENT_EXPIRED_MESSAGE = "附件链接已过期或不存在。"
 
 # 2026-10-29 P2-2：绑定接口按 IP 限流（内存计数，单进程生效；默认 5 次/分钟，设 0 关闭）
 _BIND_RATE_LOCK = threading.Lock()
+_BIND_RATE_MAX_KEYS = 2000
 _BIND_RATE: Dict[str, List[float]] = {}
 
 
@@ -72,15 +74,23 @@ def _bind_rate_limited(client_ip: str) -> bool:
     limit = _bind_rate_per_min()
     if limit <= 0:
         return False
-    now = time.time()
     key = client_ip or "unknown"
     with _BIND_RATE_LOCK:
+        now = time.monotonic()
         hits = [t for t in _BIND_RATE.get(key, []) if now - t < 60.0]
         if len(hits) >= limit:
-            _BIND_RATE[key] = hits
             return True
+        # 字典按最后一次受理时间排序，过期键集中在表头。
+        while _BIND_RATE:
+            oldest = next(iter(_BIND_RATE))
+            if _BIND_RATE[oldest] and now - _BIND_RATE[oldest][-1] < 60.0:
+                break
+            del _BIND_RATE[oldest]
         hits.append(now)
+        _BIND_RATE.pop(key, None)
         _BIND_RATE[key] = hits
+        if len(_BIND_RATE) > _BIND_RATE_MAX_KEYS:
+            del _BIND_RATE[next(iter(_BIND_RATE))]
     return False
 
 ZIP_BASED_MIMES = {
@@ -195,9 +205,15 @@ def _check_submission_window(
     return True, None
 
 
-def load_h5_html(filename: str) -> str:
+def load_h5_html(filename: str, config: Optional[Config] = None, **fields: str) -> str:
+    """以一次替换填充 HTML 文本和属性，页面脚本从 DOM 读取品牌。"""
     target = Path(__file__).resolve().parent.parent / "h5" / filename
-    return target.read_text(encoding="utf-8") if target.is_file() else f"<!DOCTYPE html><html><body><h1>{filename}</h1></body></html>"
+    if not target.is_file():
+        return f"<!DOCTYPE html><html><body><h1>{escape(filename)}</h1></body></html>"
+    branding = get_branding(config)
+    values = {"{{BOT_NAME}}": branding["bot_name"], "{{BRAND_NAME}}": branding["brand_name"], **fields}
+    pattern = "|".join(re.escape(key) for key in values)
+    return re.sub(pattern, lambda match: escape(values[match.group()]), target.read_text(encoding="utf-8"))
 
 
 def process_h5_bind(
@@ -300,7 +316,7 @@ def _resolve_token_and_instance(
     if on_instance_resolved is not None and tok.get("instance_id") is not None:
         on_instance_resolved(int(tok["instance_id"]))
     if tok["expires_at"] <= state.now_str():
-        return None, None, (401, {"code": "TOKEN_EXPIRED", "message": H5_LINK_EXPIRED_MESSAGE})
+        return None, None, (401, {"code": "TOKEN_EXPIRED", "message": h5_link_expired_message()})
 
     inst: Optional[Dict[str, Any]] = None
     if tok.get("instance_id") is not None:
@@ -641,18 +657,19 @@ def create_h5_router(
 
     @router.get("/h5/task", response_class=HTMLResponse)
     @router.get("/h5/task/", response_class=HTMLResponse)
-    async def h5_task_page():
-        return HTMLResponse(content=load_h5_html("task.html"), headers={"Cache-Control": "no-store"})
+    async def h5_task_page(request: Request):
+        page = load_h5_html("task.html", getattr(request.app.state, "config", None))
+        return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
 
     @router.get("/h5/bind", response_class=HTMLResponse)
-    async def h5_bind_page():
+    async def h5_bind_page(request: Request):
         if (disabled := _legacy_bind_disabled()) is not None:
             return disabled
-        return HTMLResponse(content=load_h5_html("bind.html"))
+        page = load_h5_html("bind.html", getattr(request.app.state, "config", None))
+        return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
 
     @router.get("/h5/notice-media")
     async def h5_notice_media(token: str = "", raw: bool = False, download: bool = False):
-        from html import escape
         from ..notice_media import asset_path, get_asset
 
         headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
@@ -722,7 +739,7 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
     #   页面内 <img> 指向本 URL 的 ?raw=1 原图；无 .title 文件（旧直链）回退「数据图片」。
     # - ?raw=1 时返回原始图片字节（保留给直接引图的场景）。
     @router.get("/h5/img/{name}")
-    async def h5_public_image(name: str, raw: Optional[str] = None):
+    async def h5_public_image(name: str, request: Request, raw: Optional[str] = None):
         if FileResponse is None or HTMLResponse is None:  # pragma: no cover
             return JSONResponse(status_code=500, content={"code": "UNAVAILABLE", "message": "服务未就绪"})
         clean = (name or "").strip().lower()
@@ -753,15 +770,14 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
                     title = t
         except OSError:  # noqa: BLE001
             pass
-        import html as _html
-        safe_title = _html.escape(title)
         src_url = f"/h5/img/{clean}?raw=1"
         # 2026-10-30 用户口径：
         # 1) **不再渲染页面内的白色标题**——顶部浏览器/聊天窗已经显示 <title>，两个标题重复；
         # 2) **允许缩放**——原 viewport 写了 maximum-scale=1，把双指缩放彻底禁掉了；
         #    同时支持「点一下放大到原始尺寸、再点还原」，方便看报表细节。
-        page = load_h5_html("image.html").replace("__IMAGE_SRC__", src_url).replace("__IMAGE_TITLE__", safe_title)
-        return HTMLResponse(content=page)
+        page = load_h5_html("image.html", getattr(request.app.state, "config", None),
+                            __IMAGE_SRC__=src_url, __IMAGE_TITLE__=title)
+        return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
 
     @router.post("/api/h5/bind")
     async def api_h5_bind(request: Request):

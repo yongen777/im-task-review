@@ -38,7 +38,7 @@ from app.state import (  # noqa: E402
 PHONE = "13900001001"
 CLOCK = {"now": datetime(2026, 11, 12, 9, 0, 0)}
 TASK_EXPIRED = "当前任务已过期，无法提交。"
-LINK_EXPIRED = "链接已过期，请返回聊天框向德阳量密助手发送任意消息获取最新工作台入口。"
+LINK_EXPIRED = "链接已过期，请返回聊天框向任务助手发送任意消息获取最新工作台入口。"
 
 
 def _store() -> StateStore:
@@ -444,7 +444,7 @@ def test_e4_todo_empty_reply_and_unbound_zero_writes() -> None:
             send=_collect(sent), platform="zdxlz", base_url="http://e.com",
         )
         assert code == 200 and body["path"] == "portal", body
-        # 2026-11-13 用户拍板：机器人更名「德阳量密助手」，无待办文案精确到字
+        # 2026-11-13 用户拍板：机器人更名「任务助手」，无待办文案精确到字
         assert "/h5/portal#t=" in sent[-1][0], sent
         assert sent[-1][1] == "portal", sent
 

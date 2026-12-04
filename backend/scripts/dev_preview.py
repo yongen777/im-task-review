@@ -369,11 +369,13 @@ def make_app(store, scheduler, owner, open_key):
     from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     from app.api.admin import COOKIE_NAME, create_admin_router, register_admin_guard
-    from app.api.h5 import create_h5_router
+    from app.api.h5 import create_h5_router, load_h5_html
+    from app.main import register_public_branding
 
     app = FastAPI()
     app.state.scheduler = scheduler
     register_admin_guard(app, store)
+    register_public_branding(app, [store.platform])
 
     @app.middleware("http")
     async def disable_channels(request: Request, call_next):
@@ -402,7 +404,7 @@ def make_app(store, scheduler, owner, open_key):
     # Register first so just these two HTML responses can receive the reload script.
     def live_page(filename):
         def page():
-            html = (ROOT / "app/h5" / filename).read_text(encoding="utf-8")
+            html = load_h5_html(filename)
             return HTMLResponse(html.replace("</body>", RELOAD_SCRIPT + "</body>"),
                                 headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         return page

@@ -11,6 +11,7 @@ import {
   ArrowLeftRight,
   Undo2,
 } from 'lucide-react';
+import { BrandLogo, useBranding } from '../../lib/branding';
 import { api, plainError, setCsrfToken } from '../../lib/api';
 import { useToast } from '../../lib/toast';
 import { useAppStore } from '../../lib/store';
@@ -45,6 +46,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   onClose,
   onChanged,
 }) => {
+  const branding = useBranding();
   const toast = useToast();
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -117,14 +119,14 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
         <div className="flex items-center justify-between border-b border-slate-100 pb-3">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold text-xs">
-              <Key className="w-4 h-4" />
+              <BrandLogo fallback={<Key className="w-4 h-4" />} />
             </div>
             <div>
               <h3 className="font-bold text-slate-900 text-base">
                 {forced ? '首次登录 · 强制重设密码' : '修改管理员密码'}
               </h3>
               <span className="text-[11px] text-slate-400">
-                IMTask 办公任务调度平台 · 身份凭据
+                {branding.brand_name} {branding.brand_subtitle} · 身份凭据
               </span>
             </div>
           </div>
@@ -240,6 +242,7 @@ export const AdminUserCard: React.FC<AdminUserCardProps> = ({ me, onLoggedOut })
   const [modal, setModal] = useState<'none' | 'password' | 'logout'>('none');
   const [busy, setBusy] = useState(false);
   const [assumeBusyId, setAssumeBusyId] = useState<number | null>(null);
+  const branding = useBranding();
   const toast = useToast();
 
   const display = me.username || '管理员';
@@ -497,12 +500,12 @@ export const AdminUserCard: React.FC<AdminUserCardProps> = ({ me, onLoggedOut })
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center font-bold text-xs">
-                  <LogOut className="w-4 h-4" />
+                  <BrandLogo fallback={<LogOut className="w-4 h-4" />} />
                 </div>
                 <div>
                   <h3 className="font-bold text-slate-900 text-base">退出登录确认</h3>
                   <span className="text-[11px] text-slate-400">
-                    IMTask 办公任务调度平台 · 身份凭据
+                    {branding.brand_name} {branding.brand_subtitle} · 身份凭据
                   </span>
                 </div>
               </div>

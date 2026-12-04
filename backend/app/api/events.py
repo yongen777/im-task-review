@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover
     JSONResponse = None  # type: ignore[assignment,misc]
 
 from ..channels.zdxlz import SignatureVerificationError, ZdxlzChannel, is_event_timestamp_fresh
+from ..config import get_branding
 from ..scheduler import NotifierProtocol, format_deadline_display
 from ..state import StateStore, calc_h5_token_ttl_hours, effective_instance_deadline
 
@@ -188,7 +189,8 @@ def handle_inbound_text(
                 return 200, {"ok": True, "bound": True, "path": "notice_receipt", "count": len(receipts)}
             raw = portal.issue(bound_member["phone"], plat)
             link = f"{(base_url or '').rstrip('/')}/h5/portal#t={raw}"
-            send("【德阳量密助手】您好，请点击下方链接进入个人任务工作台（含待办处理、自主上报、已交回看及授权建任务）："
+            bot_name = get_branding()["bot_name"]
+            send(f"【{bot_name}】您好，请点击下方链接进入个人任务工作台（含待办处理、自主上报、已交回看及授权建任务）："
                  "\n👉 点击进入：" + link, "portal")
             return 200, {"ok": True, "bound": True, "path": "portal"}
 
@@ -196,7 +198,7 @@ def handle_inbound_text(
     # 未绑定用户 = 管理后台尚未录入/激活（member 无此人 → 绑定也不存在）。
     # ⛔ 不解析手机号、不反查通讯录、不写任何表 —— 唯一激活路径是管理端录入。
     plain_prompt = (
-        "【德阳量密助手】\n"
+        f"【{get_branding()['bot_name']}】\n"
         "您好，当前系统尚未录入您的业务权限，请联系管理员在管理后台录入激活后使用。"
     )
     send(plain_prompt, "not_registered")

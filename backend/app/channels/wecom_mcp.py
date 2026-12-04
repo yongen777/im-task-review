@@ -32,7 +32,7 @@ _PAREN_SUFFIX_RE = re.compile(r"[（(][^（）()]*[）)]\s*$")
 
 
 def _strip_paren_suffix(s: str) -> str:
-    """剥掉结尾的「（德阳产数支撑中心）」类展示后缀（可叠加多层）。"""
+    """剥掉结尾的「（技术支持中心）」类展示后缀（可叠加多层）。"""
     out = str(s or "").strip()
     while True:
         stripped = _PAREN_SUFFIX_RE.sub("", out).strip()
@@ -42,7 +42,7 @@ def _strip_paren_suffix(s: str) -> str:
 
 
 def normalize_name(name: Any) -> str:
-    """姓名归一化：去空白 + 剥「（…）」后缀 + 剥「_德阳市」类下划线后缀。"""
+    """姓名归一化：去空白 + 剥「（…）」后缀 + 剥「_示例分部」类下划线后缀。"""
     out = _strip_paren_suffix(name)
     if "_" in out:
         out = out.split("_", 1)[0].strip()

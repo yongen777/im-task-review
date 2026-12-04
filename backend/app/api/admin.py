@@ -352,7 +352,7 @@ def register_admin_guard(app: FastAPI, state: StateStore) -> None:
     def authorize(request: Request, method: str, path: str) -> Optional[JSONResponse]:
         def session_error(status, code, message):
             response = error_response(status, code, message)
-            if path in PERSONAL_INBOX_TOKEN_PATHS:
+            if path in PERSONAL_INBOX_TOKEN_PATHS or path == "/api/admin/system/health":
                 response.headers["Cache-Control"] = "no-store"
             return response
 
@@ -1149,6 +1149,23 @@ def create_admin_router(
         if not _is_super_admin(admin):
             return error_response(403, "FORBIDDEN", "仅超级管理员可管理分级管理员账号")
         return None
+
+    @router.get("/system/health")
+    def system_health(request: Request):
+        headers = {"Cache-Control": "no-store"}
+        sess, err = require_session(request, state, check_csrf=False)
+        if err is not None:
+            err.headers.update(headers)
+            return err
+        assert sess is not None
+        if not _is_super_admin(_admin_profile(state, sess)):
+            response = error_response(403, "FORBIDDEN", "仅超级管理员可查看系统诊断")
+            response.headers.update(headers)
+            return response
+        diagnostics = getattr(request.app.state, "health_diagnostics", None)
+        if diagnostics is None:
+            return JSONResponse({"status": "unavailable"}, status_code=503, headers=headers)
+        return JSONResponse(diagnostics(), headers=headers)
 
     @router.get("/accounts")
     async def list_accounts(request: Request, platform: Optional[str] = None):
@@ -2446,7 +2463,7 @@ def create_admin_router(
     async def assign_member_to_roles(phone: str, request: Request):
         """2026-10-29：把**已有成员**一次加入多个其他角色（一人多角色）。
 
-        场景：张三已在「片长/分支局长」，还需要同时在「云中台软研队伍」。
+        场景：张三已在「部门负责人」，还需要同时在「项目经理」。
         成员表的唯一约束是 UNIQUE(role_id, phone)，本来就允许同一手机号出现在多个角色；
         缺的只是一个显式入口（否则只能在目标角色里重新手填姓名+手机号）。
         这里逐角色调用 add_role_member，已在该角色的记为 skipped，不影响其他角色。

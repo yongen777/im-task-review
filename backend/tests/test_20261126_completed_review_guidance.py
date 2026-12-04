@@ -57,6 +57,6 @@ def test_task_html_uses_server_guidance_flag():
     assert 'if (tipText || data.show_edit_guidance)' in html
     assert 'if (data.show_edit_guidance)' in html
     assert html.count(H5_GUIDANCE) == 1
-    assert "<title>IMTask</title>" in html
+    assert "<title>{{BRAND_NAME}}</title>" in html
     assert "crypto.randomUUID(" not in html
     assert "<script src=" not in html

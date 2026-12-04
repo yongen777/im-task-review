@@ -1822,7 +1822,7 @@ export const RolesMembersView: React.FC = () => {
                   autoFocus
                   value={roleNameInput}
                   onChange={(e) => setRoleNameInput(e.target.value)}
-                  placeholder="例如：片长/分支局长"
+                  placeholder="例如：部门负责人/项目经理"
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-slate-800 outline-none focus:bg-white focus:border-blue-500"
                 />
               </div>

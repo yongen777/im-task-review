@@ -1,6 +1,8 @@
 from datetime import timedelta
 import os
 from pathlib import Path
+
+from app.api.h5 import load_h5_html
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -14,8 +16,8 @@ from test_20261123_portal_notice_and_local_tree import MEMBER_B, leader, notice_
 
 TASK_EXPIRED = "当前任务已过期，无法提交。"
 REJECT_EXPIRED = "已过重交截止时间，无法提交。"
-LINK_EXPIRED = "链接已过期，请返回聊天框向德阳量密助手发送任意消息获取最新工作台入口。"
-NOTICE_EXPIRED = "链接已过期，请返回聊天框给德阳量密助手发送任意消息进入个人工作台继续查看确认。"
+LINK_EXPIRED = "链接已过期，请返回聊天框向任务助手发送任意消息获取最新工作台入口。"
+NOTICE_EXPIRED = "链接已过期，请返回聊天框给任务助手发送任意消息进入个人工作台继续查看确认。"
 ATTACHMENT_EXPIRED = "附件链接已过期或不存在。"
 NOTICE_API = "/api/h5/notice-receipt"
 PORTAL_API = "/api/h5/portal"
@@ -256,10 +258,12 @@ def test_leader_upload_uses_shared_expiry_and_readonly_window(leader, deadline_d
 def test_h5_expiry_text_and_static_contract():
     h5 = Path(__file__).resolve().parents[1] / "app" / "h5"
     for name in ["task.html", "notice-receipt.html", "portal.html", "portal-create.html"]:
-        page = (h5 / name).read_text(encoding="utf-8")
+        page = load_h5_html(name)
         assert "<title>IMTask</title>" in page
         assert "crypto.randomUUID()" not in page and "cdn." not in page
-    assert LINK_EXPIRED in (h5 / "portal.html").read_text(encoding="utf-8")
+    portal = load_h5_html("portal.html")
+    assert "<small data-bot-name>任务助手</small>" in portal
+    assert "请返回聊天框向' + botName + '发送任意消息获取最新工作台入口" in portal
     task = (h5 / "task.html").read_text(encoding="utf-8")
     assert "closedResubmission" in task and "renderSavedSubmission(data.submission" in task
     receipt = (h5 / "notice-receipt.html").read_text(encoding="utf-8")
