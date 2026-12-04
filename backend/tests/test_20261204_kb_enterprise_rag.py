@@ -248,6 +248,29 @@ def test_enterprise_rag_greeting_out_of_scope_and_grounded_citations(env):
         bot.close()
 
 
+def test_llm_partial_no_evidence_marker_does_not_discard_grounded_answer():
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+        if "纯超纲" in user_msg:
+            return httpx.Response(200, json={"choices": [{"message": {"content": _NO_EVIDENCE_MARKER}}]})
+        return httpx.Response(200, json={"choices": [{"message": {
+            "content": f"一、押金规则：五星级免收[1]。\n二、补贴标准：\n{_NO_EVIDENCE_MARKER}",
+        }}]})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    client = ChatLlmClient("https://llm.example.com/v1", "qwen-plus", "sk-test", http=http)
+    try:
+        assert client.synthesize("纯超纲问题", ["[1] 资料"]) is None
+        partial = client.synthesize("复合问题", ["[1] 资料"])
+        assert partial is not None
+        assert "五星级免收[1]" in partial
+        assert _NO_EVIDENCE_MARKER not in partial
+    finally:
+        client.close()
+        http.close()
+
+
 def test_rerank_downgrade_does_not_apply_min_score(env):
     """未配置 Rerank 或 Rerank 异常降级时，绝不套用 rerank_min_score 误拒。"""
     cfg, store, repo, _ = env

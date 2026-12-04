@@ -227,7 +227,7 @@ class SagClient:
             }
         unresolved = [citation for citation in citations if citation.get("chunk_id")
                       and not by_citation[citation["n"]]]
-        if unresolved and len(documents) <= 5:
+        if unresolved and len(documents) <= 50:
             for document_id in documents:
                 chunks = self._cached_outline_chunks(source_id, document_id)
                 for citation in unresolved:
