@@ -220,7 +220,7 @@ class KnowledgeBot:
         except Exception as error:
             _log_failure("知识库排队提示发送", error)
 
-    def _send_text_throttled(self, user_id: str, union_id: str, text: str, idempotency_key: str) -> None:
+    def _send_text_throttled(self, user_id: str, union_id: str, text: str, idempotency_key: str) -> bool:
         self._send_bucket.acquire()
         result = self.channel.send_text(
             user_id or union_id, text, idempotency_key,
@@ -228,6 +228,7 @@ class KnowledgeBot:
         )
         if not result.ok:
             logger.warning("知识库机器人回复发送失败")
+        return bool(result.ok)
 
     def _run(self, event_hash: str, event: _InflightEvent, user_id: str, union_id: str, question: str) -> None:
         try:
@@ -287,7 +288,9 @@ class KnowledgeBot:
 
             t_reply = time.monotonic()
             try:
-                self._send_text_throttled(user_id, union_id, reply, f"kb-{event_hash}")
+                sent_ok = self._send_text_throttled(user_id, union_id, reply, f"kb-{event_hash}")
+                if not sent_ok and not trace.err:
+                    trace.err = "send:SendFailed"
             except Exception as error:
                 _log_failure("知识库机器人回复发送", error)
                 if not trace.err:
@@ -440,9 +443,12 @@ class KnowledgeBot:
     ) -> CachedAnswer | None:
         assert self._llm is not None
         t_search = time.monotonic()
-        candidates = self.sag.search_sections(question, sources, top_k=_RETRIEVE_TOP_K)
+        try:
+            candidates = self.sag.search_sections(question, sources, top_k=_RETRIEVE_TOP_K)
+        finally:
+            if trace is not None:
+                trace.search_ms = max(0, int(round((time.monotonic() - t_search) * 1000.0)))
         if trace is not None:
-            trace.search_ms = max(0, int(round((time.monotonic() - t_search) * 1000.0)))
             trace.cand_n = len(candidates)
         if not candidates:
             if trace is not None:
@@ -463,9 +469,11 @@ class KnowledgeBot:
             evidence_blocks.append(f"[{idx}] {header}\n{item.content}")
 
         t_llm = time.monotonic()
-        raw_output = self._llm.synthesize(question, evidence_blocks)
-        if trace is not None:
-            trace.llm_ms = max(0, int(round((time.monotonic() - t_llm) * 1000.0)))
+        try:
+            raw_output = self._llm.synthesize(question, evidence_blocks)
+        finally:
+            if trace is not None:
+                trace.llm_ms = max(0, int(round((time.monotonic() - t_llm) * 1000.0)))
         if not raw_output:
             if trace is not None:
                 trace.outcome = "rejected_llm"

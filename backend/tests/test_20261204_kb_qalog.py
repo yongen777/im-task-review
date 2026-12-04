@@ -17,13 +17,18 @@ from app.state import StateStore
 
 
 def test_redact_query_preview_masks_pii_and_secrets():
-    raw = "我的手机号 13812345678 身份证 51060319900101123X Authorization: Bearer sk-secret-999 ?token=abc123\n换行"
+    raw = (
+        "我的手机号 138 1234 5678 和 139-0000-1111 身份证 51060319900101123X "
+        "Authorization: Bearer sk-secret-999 ?api_key=demo123&token=abc123\n换行"
+    )
     redacted = redact_query_preview(raw)
-    assert "13812345678" not in redacted
+    assert "138 1234 5678" not in redacted
+    assert "139-0000-1111" not in redacted
     assert "1**********" in redacted
     assert "51060319900101123X" not in redacted
     assert "<ID>" in redacted
     assert "sk-secret-999" not in redacted
+    assert "demo123" not in redacted
     assert "abc123" not in redacted
     assert "\n" not in redacted
 
@@ -59,7 +64,7 @@ def test_kb_qa_logger_records_metrics_outcomes_and_toggle(tmp_path, monkeypatch)
         sent: list[str] = []
         chan = ZdxlzChannel(cfg)
         chan.send_text = lambda target, text, key, receive_type="user": (  # type: ignore[method-assign]
-            sent.append(text) or SendResult(ok=True, message_id="m1")
+            sent.append(text) or SendResult(ok=True, detail="m1")
         )
 
         sag = MagicMock(spec=SagClient)
@@ -133,7 +138,7 @@ def test_kb_qa_logger_silent_fallback_never_breaks_qa(tmp_path):
         sent: list[str] = []
         chan = ZdxlzChannel(cfg)
         chan.send_text = lambda target, text, key, receive_type="user": (  # type: ignore[method-assign]
-            sent.append(text) or SendResult(ok=True, message_id="m1")
+            sent.append(text) or SendResult(ok=True, detail="m1")
         )
         sag = MagicMock(spec=SagClient)
         sag.sources.return_value = [{"id": "s1", "name": "库", "status": "active"}]
