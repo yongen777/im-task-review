@@ -1,6 +1,7 @@
 import asyncio
 from datetime import date
 from pathlib import Path
+from typing import Optional
 
 from fastapi import APIRouter, Request, BackgroundTasks
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -161,7 +162,7 @@ def attachment_response(state, task, ref, uploads_dir):
 
 
 def create_portal_admin_router(state):
-    from .admin import require_session, _admin_profile, _is_super_admin
+    from .admin import require_session, _admin_profile, _is_super_admin, _owner_filter
     from ..stats_export import build_stats_xlsx, export_filename
     router, p = APIRouter(prefix='/api/admin'), PortalService(state)
 
@@ -232,21 +233,18 @@ def create_portal_admin_router(state):
     # 权限边界：sub_admin 仅看归属自己授权的领导及任务；super_admin 全局只读
     # （所有平台/管理员下的授权发布任务）；全链路只读，无任何写端点。
 
-    def _monitor_owner(admin):
-        """监管视图的数据归属：sub_admin=自己；super_admin=None（全局）。"""
-        return None if _is_super_admin(admin) else int(admin['id'])
-
-    def _guard_monitor_task(admin, task_id):
+    def _guard_monitor_task(admin, task_id, owner_id):
         task = p.template(str(task_id or ''))
         if not task:
             raise BizError(404, 'NOT_FOUND', '任务不存在')
-        if not _is_super_admin(admin) and (task['owner_id'] != int(admin['id'])
-                                          or task['platform'] not in (admin.get('allowed_platforms') or [])):
+        owner = _owner_filter(admin, owner_id)
+        if ((owner is not None and task['owner_id'] != owner)
+                or (not _is_super_admin(admin) and task['platform'] not in (admin.get('allowed_platforms') or []))):
             raise BizError(403, 'FORBIDDEN', '无权查看此任务')
         return task
 
     @router.get('/portal-tasks')
-    async def tasks(request: Request, platform: str = 'zdxlz', creator_phone: str = ''):
+    async def tasks(request: Request, platform: str = 'zdxlz', creator_phone: str = '', owner_id: Optional[int] = None):
         """发布人 + 任务双维度清单（一次拉全，前端本地级联筛选）。"""
         sess, err = require_session(request, state)
         if err is not None:
@@ -254,7 +252,7 @@ def create_portal_admin_router(state):
         admin = _admin_profile(state, sess)
         if platform not in ('zdxlz', 'wecom') or (not _is_super_admin(admin) and platform not in (admin.get('allowed_platforms') or [])):
             return JSONResponse({'message': '无权访问该平台'}, status_code=403)
-        owner = _monitor_owner(admin)
+        owner = _owner_filter(admin, owner_id)
         creators = str(creator_phone or '').strip() or None
         tasks_list = [t for t in p.tasks(owner=owner, platform=platform)
                       if creators is None or t['creator_phone'] == creators]
@@ -268,14 +266,15 @@ def create_portal_admin_router(state):
                 'tasks': [p.panel_task_meta(t) for t in tasks_list]}
 
     @router.get('/portal-tasks/{task_id}/overview')
-    async def overview(request: Request, task_id: str, period_key: str = '', dept_path: str = ''):
+    async def overview(request: Request, task_id: str, period_key: str = '', dept_path: str = '',
+                       owner_id: Optional[int] = None):
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:
             return err
         assert sess is not None
         admin = _admin_profile(state, sess)
         try:
-            task = _guard_monitor_task(admin, task_id)
+            task = _guard_monitor_task(admin, task_id, owner_id)
             # owner_id 传任务归属管理员：既过 guard 属主校验，也让部门兜底取正确名册。
             return await asyncio.to_thread(
                 state.stats_panel_overview, task_id, period_key, int(task['owner_id']),
@@ -285,14 +284,15 @@ def create_portal_admin_router(state):
 
     @router.get('/portal-tasks/{task_id}/instances')
     async def instances(request: Request, task_id: str, period_key: str = '', dept_path: str = '',
-                        status_group: str = 'all', q: str = '', page: int = 1, size: int = 50):
+                        status_group: str = 'all', q: str = '', page: int = 1, size: int = 50,
+                        owner_id: Optional[int] = None):
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:
             return err
         assert sess is not None
         admin = _admin_profile(state, sess)
         try:
-            task = _guard_monitor_task(admin, task_id)
+            task = _guard_monitor_task(admin, task_id, owner_id)
             return await asyncio.to_thread(
                 lambda: state.stats_panel_instances(
                     task_id, period_key, int(task['owner_id']), dept_path=dept_path,
@@ -302,7 +302,8 @@ def create_portal_admin_router(state):
             return JSONResponse({'message': exc.message}, status_code=exc.status_code)
 
     @router.get('/portal-tasks/{task_id}/export')
-    async def export(request: Request, task_id: str, period_key: str = '', dept_path: str = ''):
+    async def export(request: Request, task_id: str, period_key: str = '', dept_path: str = '',
+                     owner_id: Optional[int] = None):
         """按当前任务、归属周期与部门范围导出 .xlsx（stats_export 同一出口）。"""
         from urllib.parse import quote
 
@@ -312,7 +313,7 @@ def create_portal_admin_router(state):
         assert sess is not None
         admin = _admin_profile(state, sess)
         try:
-            task = _guard_monitor_task(admin, task_id)
+            task = _guard_monitor_task(admin, task_id, owner_id)
             bundle = await asyncio.to_thread(
                 state.stats_panel_export_rows, task_id, period_key, int(task['owner_id']),
                 dept_path=dept_path, allow_portal_task=True)
@@ -333,13 +334,13 @@ def create_portal_admin_router(state):
         )
 
     @router.get('/portal-tasks/{task_id}/attachments/{ref}')
-    async def attachment(task_id: str, ref: str, request: Request):
+    async def attachment(task_id: str, ref: str, request: Request, owner_id: Optional[int] = None):
         sess, err = require_session(request, state)
         if err is not None:
             return err
         admin = _admin_profile(state, sess)
         try:
-            task = _guard_monitor_task(admin, task_id)
+            task = _guard_monitor_task(admin, task_id, owner_id)
             return attachment_response(state, task, ref, None)
         except BizError as exc:
             return JSONResponse({'message': exc.message}, status_code=exc.status_code)

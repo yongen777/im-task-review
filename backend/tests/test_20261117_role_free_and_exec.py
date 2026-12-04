@@ -319,8 +319,9 @@ def test_stats_panel_tasks_exposes_exec_time_and_cycle() -> None:
     assert m["exec_dom_days"] == [5, 31]
     a = items["不定期任务"]
     assert a["is_adhoc"] is True
-    # 超管只读口径不变
-    assert admin.get("/api/admin/stats-panel/tasks").status_code == 403
+    super_stats = admin.get("/api/admin/stats-panel/tasks")
+    assert super_stats.status_code == 200
+    assert {item["name"] for item in super_stats.json()["items"]} >= items.keys()
 
 
 # ════════════════ ①②④ 前端静态契约（无浏览器环境下守住关键交互红线） ════════════════

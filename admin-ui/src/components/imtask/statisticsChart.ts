@@ -12,6 +12,7 @@ interface StatisticsChart {
   department: string;
   receivedAt: Date;
   isReceipt: boolean;
+  isDelivery?: boolean;
   total: number;
   done: number;
   children: DepartmentCounts[];
@@ -67,6 +68,7 @@ function renderPng(chart: StatisticsChart, rows: Array<DepartmentCounts & { rank
 
   const labels = chart.isReceipt
     ? { expected: '应回复', done: '已回复', pending: '待回复', rate: '回复率' }
+    : chart.isDelivery ? { expected: '应送达', done: '已送达', pending: '未送达', rate: '送达率' }
     : { expected: '应完成', done: '已完成', pending: '未完成', rate: '完成率' };
   const rate = completionRate(chart.done, chart.total);
   ctx.fillStyle = COLORS.paper;

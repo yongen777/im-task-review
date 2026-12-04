@@ -99,10 +99,10 @@ def _is_super_admin(admin: Dict[str, Any]) -> bool:
     return str(admin.get("role_level") or "") == SUPER_ADMIN_LEVEL
 
 
-def _owner_filter(admin: Dict[str, Any], owner_id_param: Optional[str]) -> Optional[int]:
+def _owner_filter(admin: Dict[str, Any], owner_id_param: Optional[str | int]) -> Optional[int]:
     """列表接口的 owner 过滤值：超管=指定管理员或 None(全部)；分级管理员=自己。"""
     if _is_super_admin(admin):
-        if owner_id_param and str(owner_id_param) not in ("all", ""):
+        if owner_id_param is not None and str(owner_id_param) not in ("all", ""):
             try:
                 return int(owner_id_param)
             except (TypeError, ValueError):
@@ -3565,27 +3565,20 @@ def create_admin_router(
         return {"ok": True, "stats": {**counts, "refined": refined_counts}}
 
     # ==================================================================
-    # 2026-11-16 · 上传任务数据统计分析面板（仅分级管理员；单任务独占；
-    # 定期/不定期自适应；任务专属动态部门树；Excel 实时导出）
-    # ⛔ 权限红线（用户拍板）：超管五端点一律 403；跨属主一律 403。
+    # 任务数据统计面板：超管全局只读，分级管理员仅查看自己名下的统计。
     # ==================================================================
-    def _require_stats_panel_admin(sess: Dict[str, Any]) -> Dict[str, Any]:
-        admin = _admin_profile(state, sess)
-        if _is_super_admin(admin):
-            raise BizError(403, "SUPER_ADMIN_FORBIDDEN", "任务数据统计仅对分级管理员开放")
-        return admin
-
     def _stats_panel_owner(sess: Dict[str, Any], template_id: str) -> int:
         admin = _admin_profile(state, sess)
         if not _is_super_admin(admin):
             return int(admin["id"])
         tpl = state.get_template(template_id)
-        if tpl and variable_notice_config(tpl):
-            return tpl["owner_id"]
-        raise BizError(403, "SUPER_ADMIN_FORBIDDEN", "超级管理员可查看变量通知的回执统计")
+        if not tpl:
+            raise BizError(404, "NOT_FOUND", "任务模板不存在")
+        return int(tpl["owner_id"])
 
     @router.get("/stats-panel/tasks")
-    async def stats_panel_tasks(request: Request, platform: Optional[str] = None, variable_only: bool = False):
+    async def stats_panel_tasks(request: Request, platform: Optional[str] = None,
+                                owner_id: Optional[int] = None, variable_only: bool = False):
         """单任务选择器沿用模板的属主与平台范围。"""
         from ..notice_media import notice_receipt_config
 
@@ -3594,15 +3587,15 @@ def create_admin_router(
             return err
         assert sess is not None
         try:
-            admin = _admin_profile(state, sess) if variable_only else _require_stats_panel_admin(sess)
+            admin = _admin_profile(state, sess)
             res = state.list_templates(
                 size=None,
-                platform=platform, owner_id=_owner_filter(admin, None), variable_only=variable_only,
+                platform=platform, owner_id=_owner_filter(admin, owner_id), variable_only=variable_only,
             )
             items = []
             for t in res["items"]:
                 is_receipt = bool(notice_receipt_config(t)[0])
-                if t["kind"] == "notice" and not is_receipt:
+                if not state.stats_panel_supports_template(t):
                     continue
                 stats_period = state.stats_panel_period(t)
                 items.append({
@@ -3690,9 +3683,8 @@ def create_admin_router(
             return err
         assert sess is not None
         try:
-            admin = _require_stats_panel_admin(sess)
             return state.stats_panel_submissions_day(
-                template_id, date, int(admin.get("id") or 0),
+                template_id, date, _stats_panel_owner(sess, template_id),
                 dept_path=(dept_path or "").strip(),
                 q=(q or "").strip(), page=page, size=size,
             )
@@ -3736,8 +3728,7 @@ def create_admin_router(
     async def stats_panel_batches(request: Request, template_id: str):
         """2026-11-19 需求一：该模板的全部推送批次（period_key 维度聚合）。
 
-        属主校验复用 stats_panel_guard_template（上传任务与回执通知放行，
-        非回执通知本就 404 —— 与面板其它端点同口径）。
+        属主与任务类型校验沿用统计面板其它端点。
         """
         sess, err = require_session(request, state, check_csrf=False)
         if err is not None:

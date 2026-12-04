@@ -878,81 +878,6 @@ class Scheduler:
     def _notice_media_link_text(name, action, url):
         return f"{(name or '').strip() or '数据图片'}（{action}）：\n{url}"
 
-    def _send_notice_media(
-        self, *, external_id: str, send_native: Callable[[], SendResult], idem: str,
-        template_id: str, instance_id: int, phone: str,
-        planned_str: str, now_s: str, stats: Dict[str, int], kind: str,
-        once: bool = False,
-    ) -> Tuple[bool, bool]:
-        """返回（是否继续使用原生路径，本次是否送达）。明确失败才切换投递方式。"""
-        previous = self.state.get_reminder_by_idem_key(idem, sent_only=False)
-        if previous and str(previous.get("error") or "").startswith(("IMAGE_LINK_FALLBACK:", "MEDIA_LINK_FALLBACK:")):
-            return False, False
-        prior_attempt = self.state.get_reminder_by_idem_key(idem, sent_only=False)
-        if prior_attempt and (prior_attempt.get("error") or "").startswith("MEDIA_LINK_FALLBACK:"):
-            return False, False
-        task = self._prepare_delivery(
-            template_id=template_id, instance_id=instance_id, phone=phone, external_id=external_id,
-            kind=kind, planned_str=planned_str, delay_sec=0, idem_key=idem,
-            msg_text_fn=lambda: "", cur_dt=parse_dt(now_s), now_s=now_s, stats=stats, claim=True, once=once,
-        )
-        if task is None:
-            return True, False
-        fallback = False
-        try:
-            self._delivery_bucket.acquire()
-            if not self._instance_still_deliverable(instance_id, "notice"):
-                res = SendResult(ok=False, result="skipped", error="TASK_CLOSED")
-            else:
-                res = send_native()
-                fallback = self._can_fallback_notice_media(res)
-        except Exception as exc:  # noqa: BLE001
-            res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120])
-        completed_at = format_dt(self.now())
-        error = None if res.ok else (res.error or "SEND_FAILED")
-        if fallback:
-            error = f"MEDIA_LINK_FALLBACK:{error}"
-        self.state.complete_claimed_reminder(task["claim_id"], attempted_at=completed_at,
-                                            sent_at=completed_at if res.ok else None,
-                                            result=res.result, error=error[:255] if error else None)
-        if fallback:
-            stats["failed"] += 1
-        return not fallback, res.ok
-
-    def _send_image_link(self, external_id: str, image_url_fn: Callable[[], str], image_name: Optional[str], base_idem: str,
-                         template_id: str, instance_id: int, phone: str,
-                         planned_str: str, now_s: str, stats: Dict[str, int],
-                         notifier: Optional[NotifierProtocol] = None, external_type: str = "user",
-                         once: bool = False, *, kind: str = "notice_img_link",
-                         action: str = "点击查看") -> bool:
-        """同一素材先占位再生成兜底链接和发信。"""
-        link_idem = self._link_idem(base_idem)
-        task = self._prepare_delivery(
-            template_id=template_id, instance_id=instance_id, phone=phone, external_id=external_id,
-            kind=kind, planned_str=planned_str, delay_sec=0, idem_key=link_idem,
-            msg_text_fn=lambda: "", cur_dt=parse_dt(now_s), now_s=now_s, stats=stats, claim=True, once=once,
-        )
-        if task is None:
-            return False
-        try:
-            if not self._instance_still_deliverable(instance_id, "notice"):
-                res = SendResult(ok=False, result="skipped", error="TASK_CLOSED")
-            elif not (url := image_url_fn()):
-                res = SendResult(ok=False, result="failed", error="NOTICE_MEDIA_UNAVAILABLE")
-            else:
-                self._delivery_bucket.acquire()
-                res = (notifier or self.notifier).send_text(external_id, self._notice_media_link_text(image_name, action, url),
-                                                           link_idem, receive_type=external_type)
-        except Exception as exc:  # noqa: BLE001
-            res = SendResult(ok=False, result="failed", error=f"EXC:{exc}"[:120])
-        completed_at = format_dt(self.now())
-        self.state.complete_claimed_reminder(task["claim_id"], attempted_at=completed_at,
-                                            sent_at=completed_at if res.ok else None,
-                                            result=res.result, error=None if res.ok else (res.error or "SEND_FAILED")[:255])
-        if not res.ok and res.result != "skipped":
-            stats["failed"] += 1
-        return res.ok
-
     def _prepare_delivery(
         self,
         *,
@@ -1060,7 +985,7 @@ class Scheduler:
             stats["sent"] += 1
         else:
             stats["failed"] += 1
-            if send_res is not None and send_res.need_activate:
+            if send_res is not None and send_res.need_activate and not task.get("preserve_delivery_target"):
                 self.state.mark_delivery_target_unusable(task["phone"], platform=task.get("delivery_platform"))
         return ok
 
@@ -1681,8 +1606,6 @@ class Scheduler:
         prepare = getattr(notifier, "prepare_notice_attachment", None)
         if callable(prepare):
             def send_prepared():
-                if channel not in prepared:
-                    prepared[channel] = Scheduler._prepare_notice_native(prepare, source, asset)
                 fields = prepared[channel]
                 if isinstance(fields, SendResult):
                     return fields
@@ -1714,62 +1637,138 @@ class Scheduler:
 
     def _deliver_notice_media_part(self, tpl, targets, period, seq, planned_str, now_s, stats, once,
                                    source, asset, key, legacy):
-        prepared, delivered = {}, set()
-        kind = asset["kind"]
+        delivered = set()
         if not source:
             logger.warning("通知附件不可用 template=%s asset=%s", tpl["template_id"], key)
             targets.clear()
             return delivered
 
-        link_url = None
-
-        def publish_image_link():
-            nonlocal link_url
-            if link_url is None:
-                link_url = self._publish_image_link(source, asset["file_name"]) or ""
-            return link_url
-
-        media_kind, link_kind, action = MEDIA_DELIVERY[kind]
+        template_id = tpl["template_id"]
+        media_kind, link_kind, action = MEDIA_DELIVERY[asset["kind"]]
         plan = f"{'once' if once else planned_str}|{key}"
-        for target, (inst, external_id, external_type, notifier) in list(targets.items()):
-            instance_id, channel = target
+        cur_dt = parse_dt(now_s)
+        prepared, prepare_by_channel = {}, {}
+        media_batch, media_targets, fallback_targets = [], [], []
+        pending = list(targets.items())
 
-            def idem_for(part, when):
-                return self._idem_for(make_idem_key(tpl["template_id"], inst["phone"], period,
-                                                    part, seq, when), channel)
-
-            media_idem = idem_for(media_kind, plan)
-            link_base = idem_for(link_kind, plan) if kind == "image" else media_idem
-            known_sent = self.state.has_sent_reminder
-            if known_sent(media_idem) or known_sent(self._link_idem(link_base)):
-                continue
-            if legacy and not once and (known_sent(idem_for(media_kind, planned_str))
-                                        or known_sent(self._link_idem(idem_for(link_kind, planned_str)))):
-                continue
-            native = self._native_notice_sender(
-                notifier, source, asset, external_id, external_type, media_idem, prepared, channel,
+        def claim(target, kind, idem):
+            inst, external_id, _, _ = targets[target]
+            task = self._prepare_delivery(
+                template_id=template_id, instance_id=target[0], phone=inst["phone"],
+                external_id=external_id, kind=kind, planned_str=planned_str, delay_sec=0,
+                idem_key=idem, msg_text_fn=lambda: "", cur_dt=cur_dt, now_s=now_s,
+                stats=stats, claim=True, once=once,
             )
-            handled, sent = False, False
-            if native:
-                handled, sent = self._send_notice_media(
-                    external_id=external_id, send_native=native, idem=media_idem, template_id=tpl["template_id"],
-                    instance_id=instance_id, phone=inst["phone"], planned_str=planned_str, now_s=now_s,
-                    stats=stats, kind=media_kind, once=once,
-                )
-            if not handled:
-                url = (functools.partial(self._notice_asset_url, inst, key)
-                       if re.fullmatch(r"[0-9a-f]{32}", key) else publish_image_link)
-                sent = self._send_image_link(
-                    external_id, url, asset["file_name"], link_base, tpl["template_id"], instance_id,
-                    inst["phone"], planned_str, now_s, stats, notifier, external_type, once,
-                    kind=link_kind, action=action,
-                )
+            if task:
+                task["eligible"] = functools.partial(self._instance_still_deliverable, target[0], "notice")
+                task["preserve_delivery_target"] = True
+            return task
+
+        def send_native(_id, _text, _idem, *, send):
+            return send()
+
+        for offset in range(0, len(pending), 400):
+            with self.state.lock, self.state.conn:
+                for target, (inst, external_id, external_type, notifier) in pending[offset:offset + 400]:
+                    _, channel = target
+
+                    def idem_for(part, when):
+                        return self._idem_for(make_idem_key(template_id, inst["phone"], period,
+                                                            part, seq, when), channel)
+
+                    media_idem = idem_for(media_kind, plan)
+                    link_idem = self._link_idem(idem_for(link_kind, plan) if asset["kind"] == "image" else media_idem)
+                    known_sent = self.state.has_sent_reminder
+                    if known_sent(media_idem) or known_sent(link_idem):
+                        continue
+                    if legacy and not once and (known_sent(idem_for(media_kind, planned_str))
+                                                or known_sent(self._link_idem(idem_for(link_kind, planned_str)))):
+                        continue
+
+                    previous = self.state.get_reminder_by_idem_key(media_idem, sent_only=False)
+                    error = (previous or {}).get("error") or ""
+                    native = self._native_notice_sender(
+                        notifier, source, asset, external_id, external_type, media_idem, prepared, channel,
+                    )
+                    if not native or error.startswith(("IMAGE_LINK_FALLBACK:", "MEDIA_LINK_FALLBACK:")):
+                        fallback_targets.append((target, link_idem))
+                        continue
+                    task = claim(target, media_kind, media_idem)
+                    if not task:
+                        if not (known_sent(media_idem) or known_sent(link_idem)):
+                            targets.pop(target, None)
+                        continue
+                    prepare = getattr(notifier, "prepare_notice_attachment", None)
+                    if callable(prepare):
+                        prepare_by_channel.setdefault(channel, prepare)
+                    task["send_fn"] = functools.partial(send_native, send=native)
+                    task["allow_media_fallback"] = True
+                    media_batch.append(task)
+                    media_targets.append((target, link_idem))
+
+        # 附件上传只做一次，工作线程启动后共用准备结果。
+        for channel, prepare in prepare_by_channel.items():
+            prepared[channel] = self._prepare_notice_native(prepare, source, asset)
+        phase_stats = {"sent": 0, "skipped": 0, "failed": 0}
+        outcomes = []
+        successes = self._deliver_batch_concurrent(media_batch, phase_stats, outcomes=outcomes)
+        for (target, link_idem), sent, result in zip(media_targets, successes, outcomes):
             if sent:
-                if once:
-                    stats["sent"] += 1
-                delivered.add(instance_id)
-            elif not (known_sent(media_idem) or known_sent(self._link_idem(link_base))):
-                targets.pop(target)
+                delivered.add(target[0])
+            elif self._can_fallback_notice_media(result):
+                stats["failed"] += 1
+                fallback_targets.append((target, link_idem))
+            else:
+                targets.pop(target, None)
+
+        # 兜底有独立的幂等占位，原生明确失败后才允许生成链接并发给成员。
+        link_batch, link_targets = [], []
+        legacy_url = None
+        asset_key = bool(re.fullmatch(r"[0-9a-f]{32}", key))
+
+        def send_link(external_id, text, idem, *, send, receive_type):
+            if not text:
+                return SendResult(False, "failed", error="NOTICE_MEDIA_UNAVAILABLE")
+            return send(external_id, text, idem, receive_type=receive_type)
+
+        for offset in range(0, len(fallback_targets), 400):
+            with self.state.lock, self.state.conn:
+                for target, link_idem in fallback_targets[offset:offset + 400]:
+                    inst, _, external_type, notifier = targets[target]
+                    task = claim(target, link_kind, link_idem)
+                    if not task:
+                        if not self.state.has_sent_reminder(link_idem):
+                            targets.pop(target, None)
+                        continue
+                    try:
+                        if asset_key:
+                            url = self._notice_asset_url(inst, key)
+                        else:
+                            if legacy_url is None:
+                                legacy_url = self._publish_image_link(source, asset["file_name"]) or ""
+                            url = legacy_url
+                    except Exception as exc:  # noqa: BLE001
+                        self.state.complete_claimed_reminder(
+                            task["claim_id"], sent_at=None, result="failed", error=f"EXC:{exc}"[:120],
+                        )
+                        stats["failed"] += 1
+                        targets.pop(target, None)
+                        continue
+                    if url:
+                        task["msg_text"] = self._notice_media_link_text(asset["file_name"], action, url)
+                    task["send_fn"] = functools.partial(send_link, send=notifier.send_text, receive_type=external_type)
+                    link_batch.append(task)
+                    link_targets.append(target)
+
+        link_stats = {"sent": 0, "skipped": 0, "failed": 0}
+        for target, sent in zip(link_targets, self._deliver_batch_concurrent(link_batch, link_stats)):
+            if sent:
+                delivered.add(target[0])
+            else:
+                targets.pop(target, None)
+        stats["failed"] += link_stats["failed"]
+        if once:
+            stats["sent"] += phase_stats["sent"] + link_stats["sent"]
         return delivered
 
     def _deliver_notice_text_part(self, tpl, targets, period, seq, planned_str, now, stats, *,

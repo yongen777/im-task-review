@@ -121,19 +121,26 @@ def test_sub_isolation_super_readonly_and_redline(panel):
     run_portal_tasks(scheduler, NOW)
 
     # 交叉管理员：别的 sub_admin 看不到本管理员的授权任务（列表空 + 详情 403）
-    _, outsider = sub('portal_panel_other')
+    outsider_id, outsider = sub('portal_panel_other')
     assert outsider.get('/api/admin/portal-tasks').json()['tasks'] == []
     assert outsider.get(f"/api/admin/portal-tasks/{task_a['task_id']}/overview",
                         params={'period_key': 'once'}).status_code == 403
     assert outsider.get(f"/api/admin/portal-tasks/{task_a['task_id']}/export",
                         params={'period_key': 'once'}).status_code == 403
 
-    # 超管：全局只读放行（监管面板），但任务数据统计面板仍 403（既有口径不动）
+    # 超管：监管面板全局只读，可按任务归属管理员筛选。
     super_tasks = {x['task_id'] for x in admin.get('/api/admin/portal-tasks').json()['tasks']}
     assert super_tasks == {task_a['task_id'], task_b['task_id']}
     assert admin.get(f"/api/admin/portal-tasks/{task_b['task_id']}/overview",
                      params={'period_key': '2026-W47'}).json()['kpis']['total'] == 2
-    assert admin.get('/api/admin/stats-panel/tasks').status_code == 403
+    filtered = admin.get('/api/admin/portal-tasks', params={'owner_id': outsider_id}).json()
+    assert filtered['tasks'] == filtered['publishers'] == [] and filtered['grant_count'] == 0
+    own_scope = admin.get('/api/admin/portal-tasks', params={'owner_id': tpl['owner_id']}).json()
+    assert {x['task_id'] for x in own_scope['tasks']} == super_tasks
+    scoped_path = f"/api/admin/portal-tasks/{task_a['task_id']}/overview"
+    assert admin.get(scoped_path, params={'period_key': 'once', 'owner_id': tpl['owner_id']}).status_code == 200
+    assert admin.get(scoped_path, params={'period_key': 'once', 'owner_id': outsider_id}).status_code == 403
+    assert outsider.get('/api/admin/portal-tasks', params={'owner_id': tpl['owner_id']}).json()['tasks'] == []
     # 授权配置仍仅限归属分级管理员：超管保持只读
     assert admin.get(f"/api/admin/portal-grants/{leader['phone']}").status_code == 403
 
@@ -143,8 +150,11 @@ def test_sub_isolation_super_readonly_and_redline(panel):
                      params={'template_id': task_a['task_id'], 'period_key': 'once'}).status_code == 404
     assert owner.get('/api/admin/stats-panel/export',
                      params={'template_id': task_a['task_id'], 'period_key': 'once'}).status_code == 404
-    listed = owner.get('/api/admin/stats-panel/tasks').json()['items']
-    assert all(not item['template_id'].startswith('pt_') for item in listed)
+    for reader in (owner, admin):
+        listed = reader.get('/api/admin/stats-panel/tasks').json()['items']
+        assert all(not item['template_id'].startswith('pt_') for item in listed)
+        assert reader.get('/api/admin/stats-panel/overview',
+                          params={'template_id': task_a['task_id'], 'period_key': 'once'}).status_code == 404
 
 
 # ── ③ 明细切换 / 搜索 / 导出 ───────────────────────────────────────────────

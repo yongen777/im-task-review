@@ -20,6 +20,7 @@ const PAGE_SIZE = 50;
 const periodLabel = { day: '日期', week: '周', month: '月份' };
 const statusLabels = { all: '全部', done: '已完成', pending: '待提交', overdue: '已逾期', rejected: '已驳回' };
 const receiptLabels = { all: '应回复', done: '已回复', pending: '待回复' };
+const deliveryLabels = { all: '应送达', done: '已送达', pending: '未送达' };
 type PeriodMode = keyof typeof periodLabel;
 type StatusTab = keyof typeof statusLabels;
 type DetailTarget = { instanceId: number; submissionId?: number };
@@ -269,22 +270,23 @@ export function SubmissionPreview({ content, onImageClick }: {
   );
 }
 
-export function StatisticsView({ variableOnly = false }: { variableOnly?: boolean }) {
-  const { me, platform, statsFocus, setStatsFocus } = useAppStore();
-  const storageKey = `imtask:stats-task:${me.id ?? me.username}:${platform}`;
-  return <StatisticsCatalog key={storageKey} storageKey={storageKey} platform={platform} variableOnly={variableOnly}
+export function StatisticsView() {
+  const { me, platform, isSuperAdmin, ownerFilter, statsFocus, setStatsFocus } = useAppStore();
+  const owner = isSuperAdmin ? ownerFilter : 'all';
+  const storageKey = `imtask:stats-task:${me.id ?? me.username}:${platform}:${owner}`;
+  return <StatisticsCatalog key={storageKey} storageKey={storageKey} platform={platform} owner={owner}
     focusId={statsFocus.id} focusVersion={statsFocus.seq} onTaskChange={setStatsFocus} />;
 }
 
-function StatisticsCatalog({ platform, focusId, focusVersion, storageKey, variableOnly, onTaskChange }: {
-  platform: string; focusId: string; focusVersion: number; storageKey: string; variableOnly: boolean; onTaskChange: (id: string) => void;
+function StatisticsCatalog({ platform, focusId, focusVersion, storageKey, owner, onTaskChange }: {
+  platform: string; focusId: string; focusVersion: number; storageKey: string; owner: string; onTaskChange: (id: string) => void;
 }) {
   const [rememberedId] = useState(() => sessionStorage.getItem(storageKey));
   const [revision, setRevision] = useState(0);
   const taskPickerTrigger = useRef<HTMLButtonElement>(null);
-  const catalog = usePanelQuery<{ items: PanelTask[] }>(
-    '/api/admin/stats-panel/tasks?platform=' + encodeURIComponent(platform) + (variableOnly ? '&variable_only=1' : ''), revision,
-  );
+  const params = new URLSearchParams({ platform });
+  if (owner !== 'all') params.set('owner_id', owner);
+  const catalog = usePanelQuery<{ items: PanelTask[] }>('/api/admin/stats-panel/tasks?' + params, revision);
   const tasks = catalog.data?.items ?? [];
   const task = tasks.find((item) => item.template_id === focusId)
     ?? tasks.find((item) => item.template_id === rememberedId) ?? tasks[0];
@@ -413,7 +415,9 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
   taskPickerTrigger: React.RefObject<HTMLButtonElement | null>;
 }) {
   const isReceipt = task.is_receipt;
-  const tabs = isReceipt ? receiptLabels : statusLabels;
+  const isDelivery = task.kind === 'notice' && !isReceipt;
+  const tabs = isReceipt ? receiptLabels : isDelivery ? deliveryLabels : statusLabels;
+  const rateLabel = isReceipt ? '回复率' : isDelivery ? '送达率' : '完成率';
   const toast = useToast();
   const [chosenPeriod, setChosenPeriod] = useState<string>();
   const canonicalKey = chosenPeriod ?? task.current_period_key;
@@ -549,6 +553,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
         department: deptName,
         receivedAt: overview.receivedAt,
         isReceipt: !!isReceipt,
+        isDelivery,
         total: overviewData.kpis.total,
         done: overviewData.kpis.done,
         children: deptChildren,
@@ -591,7 +596,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
     <div className="space-y-4">
       <AdminScopeHeader title="任务数据统计"
         description={<>
-          {isReceipt ? '按周期和部门查看通知回执并导出明细。' : '按任务、周期和部门查看上报进度、核对提交内容并导出明细。'}
+          {isReceipt ? '按周期和部门查看通知回执并导出明细。' : isDelivery ? '按周期和部门查看通知送达并导出明细。' : '按任务、周期和部门查看上报进度、核对提交内容并导出明细。'}
           {lastUpdated && <span className="ml-2 whitespace-nowrap text-slate-500">更新于 {lastUpdated.toLocaleTimeString('zh-CN', { hour12: false })}</span>}
         </>}
         actions={<>
@@ -646,7 +651,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
       {overviewData?.mode === 'periodic' && (
         <>
           <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-            <KpiCard label={isReceipt ? '应回复' : '应参与人数'} value={overviewData.kpis.total}
+            <KpiCard label={isReceipt ? '应回复' : isDelivery ? '应送达' : '应参与人数'} value={overviewData.kpis.total}
               hint={
                 <span className="flex flex-wrap gap-x-2 gap-y-1"
                   title="本周期按人去重。有任一批次送达即计成功，有失败记录且从未送达计失败。">
@@ -659,26 +664,26 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
                   </button>
                 </span>
               } />
-            <KpiCard label={isReceipt ? '已回复' : '已完成人数'} value={overviewData.kpis.done} color="text-emerald-700"
+            <KpiCard label={isReceipt ? '已回复' : isDelivery ? '已送达' : '已完成人数'} value={overviewData.kpis.done} color="text-emerald-700"
               hint={!isReceipt && task.need_review ? '待审核 ' + overviewData.kpis.pending_review + ' · 审核通过 ' + overviewData.kpis.approved : undefined} />
-            <KpiCard label={isReceipt ? '待回复' : '未完成人数'} value={overviewData.kpis.not_done} color="text-amber-700"
-              hint={isReceipt ? undefined : '待提交 ' + overviewData.kpis.pending + ' · 逾期 ' + overviewData.kpis.overdue + ' · 驳回 ' + overviewData.kpis.rejected} />
-            <KpiCard label={isReceipt ? '回复率' : '完成率'} value={overviewData.kpis.total ? overviewData.kpis.rate + '%' : '—'} color="text-blue-700"
+            <KpiCard label={isReceipt ? '待回复' : isDelivery ? '未送达' : '未完成人数'} value={overviewData.kpis.not_done} color="text-amber-700"
+              hint={isReceipt || isDelivery ? undefined : '待提交 ' + overviewData.kpis.pending + ' · 逾期 ' + overviewData.kpis.overdue + ' · 驳回 ' + overviewData.kpis.rejected} />
+            <KpiCard label={rateLabel} value={overviewData.kpis.total ? overviewData.kpis.rate + '%' : '—'} color="text-blue-700"
               hint={<div className="h-1.5 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-blue-500" style={{ width: overviewData.kpis.rate + '%' }} /></div>} />
           </div>
 
           {deptChildren.length > 0 && (
             <section className={panelClass + ' overflow-hidden'} aria-labelledby="department-progress-title">
               <div className="flex flex-wrap items-baseline justify-between gap-2 px-5 py-4">
-                <h3 id="department-progress-title" className="text-base font-bold text-slate-900">{isReceipt ? '部门回复情况' : '部门完成情况'}</h3>
-                <span className="text-xs text-slate-500">按{isReceipt ? '回复率' : '完成率'}从高到低 · 点击部门查看明细</span>
+                <h3 id="department-progress-title" className="text-base font-bold text-slate-900">{isReceipt ? '部门回复情况' : isDelivery ? '部门送达情况' : '部门完成情况'}</h3>
+                <span className="text-xs text-slate-500">按{rateLabel}从高到低 · 点击部门查看明细</span>
               </div>
               <div className="max-h-[26rem] overflow-auto">
                 <table className="w-full min-w-[560px] table-fixed text-sm">
                   <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-600">
-                    <tr><th className="w-[26%] px-5 py-2.5">部门</th><th className="px-4 py-2.5">{isReceipt ? '回复率' : '完成率'}</th>
-                      <th className="w-[19%] px-4 py-2.5 text-right">{isReceipt ? '已回复 / 应回复' : '已提交 / 应提交'}</th>
-                      <th className="w-[15%] px-5 py-2.5 text-right">{isReceipt ? '待回复' : '未提交'}</th></tr>
+                    <tr><th className="w-[26%] px-5 py-2.5">部门</th><th className="px-4 py-2.5">{rateLabel}</th>
+                      <th className="w-[19%] px-4 py-2.5 text-right">{isReceipt ? '已回复 / 应回复' : isDelivery ? '已送达 / 应送达' : '已提交 / 应提交'}</th>
+                      <th className="w-[15%] px-5 py-2.5 text-right">{isReceipt ? '待回复' : isDelivery ? '未送达' : '未提交'}</th></tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {deptChildren.map((node) => (
@@ -737,7 +742,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
       <section className={panelClass + ' overflow-hidden'} aria-busy={roster.loading || searching}>
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3">
           <div className="flex items-center gap-2">
-            <h3 className="text-sm font-semibold text-slate-900">{isReceipt ? '回执明细' : task.is_adhoc ? '上报明细' : '员工明细'}</h3>
+            <h3 className="text-sm font-semibold text-slate-900">{isReceipt ? '回执明细' : isDelivery ? '送达明细' : task.is_adhoc ? '上报明细' : '员工明细'}</h3>
             {list && !searching && <span className="text-xs tabular-nums text-slate-500">{list.total} {task.is_adhoc ? '条' : '人'}</span>}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -748,7 +753,7 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
               {search && <button type="button" aria-label="清除搜索" onClick={() => setSearch('')}
                 className="absolute right-2 top-2 rounded p-0.5 text-slate-500 hover:bg-slate-100"><X className="h-3.5 w-3.5" /></button>}
             </div>
-            {!task.is_adhoc && !isReceipt && (
+            {!task.is_adhoc && !isReceipt && !isDelivery && (
               <button type="button" onClick={() => void copyTodoList()} className={secondaryButton} disabled={copying || !overviewData}>
                 <Copy className="h-3.5 w-3.5" /> {copying ? '正在复制…' : '一键复制未交名单'}
               </button>
@@ -772,14 +777,14 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
                 <th className="w-28 px-4 py-3 font-medium">成员</th>
                 <th className="w-[17%] px-3 py-3 font-medium">所属部门</th>
                 <th className="w-24 px-3 py-3 font-medium">状态</th>
-                <th className="w-36 px-3 py-3 font-medium">{isReceipt ? '回复时间' : '提交时间'}</th>
-                <th className="px-3 py-3 font-medium">{isReceipt ? '回复内容 / 方式' : '上报内容'}</th>
-                {!isReceipt && <th className="w-28 px-4 py-3 text-right font-medium">操作</th>}
+                <th className="w-36 px-3 py-3 font-medium">{isReceipt ? '回复时间' : isDelivery ? '送达时间' : '提交时间'}</th>
+                {!isDelivery && <th className="px-3 py-3 font-medium">{isReceipt ? '回复内容 / 方式' : '上报内容'}</th>}
+                {!isReceipt && !isDelivery && <th className="w-28 px-4 py-3 text-right font-medium">操作</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {(!list?.items.length || searching) ? (
-                <tr><td colSpan={isReceipt ? 5 : 6} className="px-4 py-10 text-center text-slate-500">
+                <tr><td colSpan={isDelivery ? 4 : isReceipt ? 5 : 6} className="px-4 py-10 text-center text-slate-500">
                   {searching || roster.loading ? '正在加载明细…' : roster.error ? '明细加载失败' : filter.query ? '没有匹配的记录' : '当前范围暂无记录'}
                 </td></tr>
               ) : list.items.map((row) => {
@@ -787,6 +792,9 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
                 const meta = isReceipt
                   ? (row.receipt_at ? { label: '已回复', className: 'border-emerald-200 text-emerald-700' }
                     : { label: '待回复', className: 'border-slate-200 text-slate-600' })
+                  : isDelivery ? (row.status === 'approved'
+                    ? { label: '已送达', className: 'border-emerald-200 text-emerald-700' }
+                    : { label: '未送达', className: 'border-slate-200 text-slate-600' })
                   : getInstanceStatusMeta({
                   status: row.status ?? row.instance_status ?? 'pending',
                   kind: task.kind, need_review: task.need_review, submitted_at: row.submitted_at,
@@ -805,12 +813,12 @@ function StatisticsTask({ task, tasks, onTaskChange, onRefreshTasks, taskPickerT
                       {(isReceipt ? row.receipt_at : row.submitted_at?.slice(5, task.is_adhoc ? 19 : 16)) || '—'}
                       {row.late_submit && <div className="mt-0.5 text-amber-700">迟交</div>}
                     </td>
-                    <td className="px-3 py-3">{isReceipt ? <div>
+                    {!isDelivery && <td className="px-3 py-3">{isReceipt ? <div>
                       <div className="whitespace-pre-wrap break-words">{row.receipt_text || '—'}</div>
                       <div className="mt-1 text-slate-500">{row.receipt_mode === 'link' ? 'H5 链接确认' : '文本回复确认'}</div>
                     </div>
-                      : <SubmissionPreview content={row.content} onImageClick={setViewerSource} />}</td>
-                    {!isReceipt && <td className="px-4 py-3 text-right">
+                      : <SubmissionPreview content={row.content} onImageClick={setViewerSource} />}</td>}
+                    {!isReceipt && !isDelivery && <td className="px-4 py-3 text-right">
                       <button type="button" disabled={instanceId == null} onClick={() => instanceId != null && setDetail({ instanceId, submissionId: row.submission_id })}
                         className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-slate-100 px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50">
                         <Eye className="h-3.5 w-3.5" /> 查看详情

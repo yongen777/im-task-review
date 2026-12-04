@@ -220,10 +220,11 @@ def test_personal_body_snapshot_delivery_and_receipts(ctx, mode, request):
             assert export.status_code == 200
             assert "测试成员" in [cell for row in load_workbook(BytesIO(export.content)).active.values for cell in row]
         assert other.get(path + "overview", params=params).status_code == 403
-        for reader, extra in [(client, {}), (admin, {"variable_only": 1})]:
-            catalog = reader.get(path + "tasks", params={"platform": "zdxlz", **extra})
+        for reader in (client, admin):
+            catalog = reader.get(path + "tasks", params={"platform": "zdxlz"})
+            assert catalog.status_code == 200, catalog.text
             assert template_id in [task["template_id"] for task in catalog.json()["items"]]
-            catalog = reader.get(path + "tasks", params={"platform": "wecom", **extra})
+            catalog = reader.get(path + "tasks", params={"platform": "wecom"})
             assert not [task for task in catalog.json()["items"] if task["template_id"] == template_id]
     assert admin.post(f"{TEMPLATES}/{template_id}/push-now").status_code == 403
     assert other_owner != instances[0]["owner_id"]

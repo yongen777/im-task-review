@@ -205,9 +205,12 @@ function execCycleText(task: PortalTaskMeta): string {
 }
 
 export function PortalTasksView() {
+  const { platform, isSuperAdmin, ownerFilter } = useAppStore();
+  const owner = isSuperAdmin ? ownerFilter : 'all';
   const [manageOpen, setManageOpen] = useState(false);
   return <>
-    <PortalMonitorCatalog onManageGrants={() => setManageOpen(true)} />
+    <PortalMonitorCatalog key={`${platform}:${owner}`} platform={platform} owner={owner}
+      onManageGrants={() => setManageOpen(true)} />
     {manageOpen && <PortalGrantDrawer onClose={() => setManageOpen(false)} />}
   </>;
 }
@@ -436,8 +439,10 @@ function PortalGrantDrawer({ onClose }: { onClose: () => void }) {
   </div>;
 }
 
-function PortalMonitorCatalog({ onManageGrants }: { onManageGrants: () => void }) {
-  const { platform, isSuperAdmin } = useAppStore();
+function PortalMonitorCatalog({ platform, owner, onManageGrants }: {
+  platform: string; owner: string; onManageGrants: () => void;
+}) {
+  const { isSuperAdmin } = useAppStore();
   const [data, setData] = useState<{ publishers: PublisherRow[]; tasks: PortalTaskMeta[] } | null>(null);
   const [grantCount, setGrantCount] = useState(0);
   const [error, setError] = useState('');
@@ -457,7 +462,9 @@ function PortalMonitorCatalog({ onManageGrants }: { onManageGrants: () => void }
   const load = async () => {
     setRefreshing(true);
     try {
-      const result = await portalAdminRequest(`portal-tasks?platform=${platform}`) as {
+      const params = new URLSearchParams({ platform });
+      if (owner !== 'all') params.set('owner_id', owner);
+      const result = await portalAdminRequest('portal-tasks?' + params) as {
         publishers?: PublisherRow[]; tasks?: PortalTaskMeta[]; grant_count?: number;
       };
       setData({ publishers: result.publishers || [], tasks: result.tasks || [] });
@@ -471,7 +478,7 @@ function PortalMonitorCatalog({ onManageGrants }: { onManageGrants: () => void }
       setRefreshing(false);
     }
   };
-  useEffect(() => { void load(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [platform]);
+  useEffect(() => { void load(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [platform, owner]);
 
   const publishers = data?.publishers ?? [];
   const tasks = useMemo(

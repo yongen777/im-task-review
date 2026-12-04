@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""2026-11-16 · 上传任务数据统计分析面板（仅分级管理员 / 单任务独占 / 定期不定期自适应 / Excel 实时导出）。
+"""任务数据统计分析面板（单任务独占 / 定期不定期自适应 / Excel 实时导出）。
 
 验收矩阵（用户工程指令）：
-  ① 权限红线：超管五端点一律 403；跨属主 403；任务清单只含自己名下的上传任务（notice 排除）；
+  ① 权限：超管全局只读；分级管理员跨属主 403；任务清单排除普通无回执广播；
   ② 智能周期：日 / ISO 周（含按日推送的 weekend 任务聚整周）/ 月（含按日推送的 month_end 任务聚整月），
      周/月视图同人多实例按「周期内最优状态」去重成一人一行；
   ③ 模式A：四 KPI（need_review=true 时已完成带「待审/已通过」括号口径）+ 任务专属动态部门树
@@ -10,7 +10,7 @@
   ④ 模式B（不定期）：当天人次 / 当天人数去重 / 历史累计 + 近 7 天趋势 + 当天流水明细；
   ⑤ Excel：.xlsx 原生 openpyxl、无合并单元格、冻结首行、全列 AutoFilter、完成状态统一收敛 4 种、
      动态内容列 + 补充说明、图片附件不导出、=+-@ 公式注入转义、文件名=任务名+导出时间（不带秒）；
-  ⑥ 前端静态契约：单任务独占（无「全部任务」）、超管导航不渲染、模板行「统计」按钮联动。
+  ⑥ 前端静态契约：单任务独占（无「全部任务」）、统一统计页签、模板行「统计」按钮联动。
 """
 from __future__ import annotations
 
@@ -185,7 +185,7 @@ def _q(sa: TestClient, path: str, **params) -> object:
 
 # ── ① 权限红线 ──────────────────────────────────────────────────────
 
-def test_super_admin_forbidden_on_all_five_endpoints() -> None:
+def test_super_admin_can_read_stats_endpoints() -> None:
     ctx = _seed_main("a")
     try:
         a, tpl = ctx["admin"], ctx["tpl_id"]
@@ -195,11 +195,11 @@ def test_super_admin_forbidden_on_all_five_endpoints() -> None:
             f"stats-panel/instances?template_id={tpl}&period_key={PK_DAY}",
             f"stats-panel/submissions-day?template_id={tpl}&date={PK_DAY}",
             f"stats-panel/export?template_id={tpl}&period_key={PK_DAY}",
+            f"stats-panel/batches?template_id={tpl}",
         )
         for p in paths:
             r = a.get(f"/api/admin/{p}")
-            assert r.status_code == 403, (p, r.status_code, r.text)
-            assert r.json()["error"]["code"] == "SUPER_ADMIN_FORBIDDEN", (p, r.text)
+            assert r.status_code == 200, (p, r.status_code, r.text)
     finally:
         ctx["store"].close()
 
@@ -450,6 +450,8 @@ def test_adhoc_overview_trend_and_day_list() -> None:
         # 当天流水明细（每条提交一行）+ 部门过滤
         lst = _q(sa1, f"stats-panel/submissions-day?template_id={tpl}&date={PK_DAY}").json()
         assert lst["total"] == 2 and [i["name"] for i in lst["items"]] == ["张三", "张三"], lst
+        super_day = _q(ctx["admin"], f"stats-panel/submissions-day?template_id={tpl}&date={PK_DAY}")
+        assert super_day.status_code == 200 and super_day.json() == lst
         assert lst["items"][0]["preview"] == "1"
         ovf = _q(sa1, f"stats-panel/overview?template_id={tpl}&period_key={PK_DAY}&dept_path={PATH_BEN}").json()
         # 市公司本部子树只含张三（王五在政企部平行支路）→ 累计只剩张三 2 次
@@ -613,7 +615,8 @@ def test_frontend_static_contract() -> None:
     assert "${isoYear}年第${isoWeek}周 (${fmtDate(mon)} - ${fmtDate(sun)})" in week_options, \
         "周选择器 label 必须形如 2026年第46周 (11/09 - 11/15)"
     a = app_t.read_text(encoding="utf-8")
-    assert "activeTab === 'stats' && !isSuperAdmin" in a, "超管直访统计页也必须拦"
+    assert "activeTab === 'stats' && <StatisticsView />" in a
+    assert "variable-stats" not in a
     assert "任务数据统计" in a
     t = tpls.read_text(encoding="utf-8")
     assert "查看该任务的数据统计" in t and "setStatsFocus(String(tpl.id))" in t, "模板行「统计」按钮必须联动跳转"

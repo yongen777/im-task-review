@@ -21,7 +21,7 @@ import { AdminAccountsView } from './components/imtask/AdminAccountsView';
 import ChannelSettingsView from './components/imtask/ChannelSettingsView';
 import { KnowledgeBotView } from './components/imtask/KnowledgeBotView';
 
-type TabKey = 'instances' | 'templates' | 'roles' | 'stats' | 'variable-stats' | 'accounts' | 'channels' | 'portal' | 'knowledge-bot';
+type TabKey = 'instances' | 'templates' | 'roles' | 'stats' | 'accounts' | 'channels' | 'portal' | 'knowledge-bot';
 
 interface MainAppProps {
   me: AdminMe;
@@ -78,8 +78,8 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
   ];
 
   navItems.push({
-    id: isSuperAdmin ? 'variable-stats' : 'stats',
-    label: isSuperAdmin ? '变量通知统计' : '任务数据统计',
+    id: 'stats',
+    label: '任务数据统计',
     icon: BarChart3,
     badgeTone: 'blue',
   });
@@ -97,15 +97,12 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
               <BrandLogo fallback={<CalendarCheck2 className="w-5 h-5" />} />
             </div>
             <div className="min-w-0">
-              <h1 className="font-bold text-sm text-slate-900 tracking-tight leading-tight truncate">
+              <h1 className="font-bold text-sm text-slate-900 leading-snug truncate" title={branding.brand_name}>
                 {branding.brand_name}
               </h1>
-              <div className="flex items-center gap-1.5 mt-0.5">
-                <span className="text-[10px] text-slate-400 font-mono">{branding.brand_subtitle}</span>
-                {/* 2026-11-09 用户要求：移除左上角「管理后台」标签（只留平台标签，那是有业务含义的当前办公软件指示） */}
-                {/* 2026-11-06 用户要求：当前所选办公软件实时渲染在左上角（超管/分级同口径，醒目展示） */}
+              <div className="mt-1">
                 <span
-                  className={`text-[9px] font-bold px-1.5 py-0.5 rounded text-white inline-flex items-center gap-0.5 shrink-0 ${
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-bold text-white ${
                     platform === 'wecom' ? 'bg-blue-600' : 'bg-emerald-600'
                   }`}
                   title={`当前展示与操作的是「${platform === 'wecom' ? '企业微信' : '量子密信'}」的数据；可在左下角账户卡片中切换`}
@@ -231,9 +228,7 @@ const MainApp: React.FC<MainAppProps> = ({ me, onLoggedOut }) => {
               {activeTab === 'templates' && <TemplatesView />}
               {activeTab === 'roles' && <RolesMembersView />}
               {activeTab === 'portal' && <PortalTasksView />}
-          {/* 2026-11-16 任务数据统计：仅分级管理员（超管导航不显示本菜单，直访也拦） */}
-          {activeTab === 'stats' && !isSuperAdmin && <StatisticsView />}
-          {activeTab === 'variable-stats' && isSuperAdmin && <StatisticsView variableOnly />}
+              {activeTab === 'stats' && <StatisticsView />}
               {activeTab === 'accounts' && isSuperAdmin && <AdminAccountsView />}
               {activeTab === 'channels' && isSuperAdmin && <ChannelSettingsView />}
               {activeTab === 'knowledge-bot' && showKnowledgeBot && <KnowledgeBotView />}

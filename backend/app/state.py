@@ -6267,26 +6267,31 @@ class StateStore:
             return "day"
         return kind
 
+    @staticmethod
+    def stats_panel_supports_template(template: Dict[str, Any], *, allow_portal_task: bool = False) -> bool:
+        from .notice_media import notice_receipt_config
+        from .variable_notice import config_for
+
+        if template.get("portal_task"):
+            return allow_portal_task
+        return (template.get("kind") != "notice" or bool(notice_receipt_config(template)[0])
+                or bool(config_for(template)))
+
     def stats_panel_guard_template(self, template_id: str, owner_id: int,
                                    *, allow_portal_task: bool = False) -> Dict[str, Any]:
-        """面板允许查看自己名下的上传任务和回执通知。
+        """面板允许查看指定属主的上传任务、回执通知和变量通知。
 
         2026-11-20 红线钉死：授权成员任务（`pt_` 前缀，portal_task 表）**绝不**进入
         管理员的任务数据统计面板 —— 默认一律 404（不泄露存在性）；仅授权成员
         监管面板（api/portal.py）显式传 allow_portal_task=True 放行。
         """
-        from .notice_media import notice_receipt_config
-
         tpl = self.get_template((template_id or "").strip(), include_deleted=False)
         if not tpl:
             raise BizError(404, "NOT_FOUND", "任务模板不存在")
         if tpl.get("portal_task") and not allow_portal_task:
             raise BizError(404, "NOT_FOUND", "任务模板不存在")
-        if tpl.get("kind") == "notice" and not notice_receipt_config(tpl)[0]:
-            # 2026-11-23：纯广播通知（无回执）不进管理员任务数据统计；
-            # 但授权成员监管面板（allow_portal_task）需要「应送达/已送达」口径 → 放行 pt_ 通知。
-            if not (allow_portal_task and tpl.get("portal_task")):
-                raise BizError(404, "NOT_FOUND", "该任务不是上传任务，无统计数据")
+        if not self.stats_panel_supports_template(tpl, allow_portal_task=allow_portal_task):
+            raise BizError(404, "NOT_FOUND", "该任务无可查看的统计数据")
         if int(tpl.get("owner_id") or 0) != int(owner_id):
             raise BizError(403, "FORBIDDEN_OWNER", "只能查看自己名下任务的统计数据")
         return tpl
@@ -6373,6 +6378,7 @@ class StateStore:
     def _stats_delivery_rows(self, tpl: Dict[str, Any], period: str, push_columns: str) -> List[Dict[str, Any]]:
         """纯广播通知的送达口径：sent/approved = 已送达，其余未送达（2026-11-23）。"""
         per_sql, params = self._stats_period_where(period.strip(), alias="i")
+        roster_sql, roster_params = self._stats_roster_scope_sql(tpl)
         return [dict(row) for row in self.conn.execute(
             f"SELECT {push_columns}i.id, i.phone, i.name_snap, i.dept_snap, i.receipt_at, NULL AS receipt_text, "
             "'text' AS receipt_mode, "
@@ -6383,8 +6389,8 @@ class StateStore:
             "           WHERE result = 'sent' AND kind IN ('notice', 'notice_receipt', 'notice_img', "
             "           'notice_file', 'notice_video', 'notice_img_link', 'notice_file_link', 'notice_vid_link') "
             "           GROUP BY instance_id) quiet ON quiet.instance_id = i.id "
-            f"WHERE i.template_id = ? AND {per_sql} AND i.status != 'cancelled'",
-            (tpl["template_id"], *params),
+            f"WHERE i.template_id = ? AND {per_sql} AND i.status != 'cancelled' AND {roster_sql}",
+            (tpl["template_id"], *params, *roster_params),
         ).fetchall()]
 
     @staticmethod
@@ -6812,7 +6818,7 @@ class StateStore:
         # 当前页代表实例的最近一次提交（内容预览用；不翻全库）
         previews: Dict[int, Dict[str, Any]] = {}
         ids = [int(r["id"]) for r in page_rows]
-        if ids and not has_receipt and not only_push_failures:
+        if ids and tpl["kind"] != "notice" and not only_push_failures:
             ph = ",".join("?" for _ in ids)
             subs = self.conn.execute(
                 f"SELECT instance_id, fields_json, note, refs_json, file_ref FROM submission "
