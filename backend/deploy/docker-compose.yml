@@ -1,6 +1,9 @@
-# 在后端工作区根目录执行 docker compose --env-file .env -f deploy/docker-compose.yml config --quiet。
-# 使用模板中的 COMPOSE_PROFILES=local-db 启用内置数据库。外置数据库使用空配置组并填写连接参数。
-# 业务库密码需写入 .env；内置 MySQL 的 root 密码通过启动 Compose 的环境变量传入。
+# 在后端工作区根目录执行：
+#   docker compose --env-file .env -f deploy/docker-compose.yml config --quiet
+#   docker compose --env-file .env -f deploy/docker-compose.yml up -d
+# 默认 .env.example 中 COMPOSE_PROFILES=local-db,kb，一条命令拉起 IMTask + MySQL + PostgreSQL 16 (pgvector) + SAG。
+# 按需裁剪：外置 MySQL 时从 COMPOSE_PROFILES 移除 local-db；不启用知识库或外置 SAG 时移除 kb。
+# 业务库与 SAG 数据库密码需写入 .env（建议仅用纯大小写字母+数字）；内置 MySQL 的 root 密码通过启动环境变量传入。
 # 首次启动前按镜像中 imtask 用户的 UID/GID 授权根目录下的 data 写入和 .env 只读权限。
 services:
   imtask:
@@ -19,6 +22,9 @@ services:
       - ../.env:/opt/imtask/.env:ro
     depends_on:
       mysql:
+        condition: service_healthy
+        required: false
+      sag-api:
         condition: service_healthy
         required: false
     stop_grace_period: 45s
@@ -43,5 +49,90 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  sag-postgres:
+    image: pgvector/pgvector:pg16
+    profiles: [kb]
+    mem_limit: ${SAG_PG_MEM_LIMIT:-1g}
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=512MB
+      - -c
+      - work_mem=8MB
+    environment:
+      POSTGRES_USER: ${SAG_PG_USER:-sag_user}
+      POSTGRES_PASSWORD: ${SAG_PG_PASSWORD:-}
+      POSTGRES_DB: ${SAG_PG_META_DB:-sag_meta}
+    volumes:
+      - sag-pgdata:/var/lib/postgresql/data
+      - ./init-pg:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U ${SAG_PG_USER:-sag_user} -d ${SAG_PG_META_DB:-sag_meta}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  sag-api:
+    image: ${SAG_API_IMAGE:-imtask-sag-api:latest}
+    profiles: [kb]
+    build:
+      context: ${SAG_API_BUILD_CONTEXT:-../../sag-demo/SAG/apps/api}
+      dockerfile: Dockerfile
+      args:
+        SAG_API_EXTRAS: postgres
+    depends_on:
+      sag-postgres:
+        condition: service_healthy
+    environment:
+      SAG_ENVIRONMENT: ${SAG_ENVIRONMENT:-prod}
+      SAG_DEBUG: "false"
+      SAG_AUTH_MODE: ${SAG_AUTH_MODE:-local}
+      SAG_ALLOW_REGISTRATION: ${SAG_ALLOW_REGISTRATION:-false}
+      SAG_SECRET_KEY: ${SAG_SECRET_KEY:-}
+      SAG_DATA_DIR: /data/engine
+      SAG_UPLOAD_DIR: /data/uploads
+      # 元数据库使用单前缀 SAG_DATABASE_URL；引擎关系库与向量库必须使用双前缀 SAG_SAG_*
+      SAG_DATABASE_URL: postgresql+asyncpg://${SAG_PG_USER:-sag_user}:${SAG_PG_PASSWORD:-}@sag-postgres:5432/${SAG_PG_META_DB:-sag_meta}
+      SAG_SAG_RELATIONAL_PROVIDER: postgres
+      SAG_SAG_VECTOR_PROVIDER: pgvector
+      SAG_SAG_PG_HOST: sag-postgres
+      SAG_SAG_PG_PORT: "5432"
+      SAG_SAG_PG_USER: ${SAG_PG_USER:-sag_user}
+      SAG_SAG_PG_PASSWORD: ${SAG_PG_PASSWORD:-}
+      SAG_SAG_PG_DATABASE: ${SAG_PG_ENGINE_DB:-sag_engine}
+      SAG_LLM_PROVIDER: ${SAG_LLM_PROVIDER:-openai}
+      SAG_LLM_BASE_URL: ${SAG_LLM_BASE_URL:-}
+      SAG_LLM_MODEL: ${SAG_LLM_MODEL:-}
+      SAG_LLM_API_KEY: ${SAG_LLM_API_KEY:-}
+      SAG_EMBEDDING_BASE_URL: ${SAG_EMBEDDING_BASE_URL:-}
+      SAG_EMBEDDING_MODEL: ${SAG_EMBEDDING_MODEL:-qwen3.7-text-embedding}
+      SAG_EMBEDDING_API_KEY: ${SAG_EMBEDDING_API_KEY:-}
+      SAG_EMBEDDING_SCHEMA_DIMENSIONS: ${SAG_EMBEDDING_SCHEMA_DIMENSIONS:-1024}
+      SAG_EMBEDDING_REQUEST_DIMENSIONS: ${SAG_EMBEDDING_REQUEST_DIMENSIONS:-1024}
+      SAG_DOCUMENT_CHUNK_MODE: ${SAG_DOCUMENT_CHUNK_MODE:-heading_strict}
+      SAG_SEARCH_SOURCE_CANDIDATE_LIMIT: ${SAG_SEARCH_SOURCE_CANDIDATE_LIMIT:-32}
+    volumes:
+      - sag-data:/data
+    ports:
+      - "127.0.0.1:${SAG_API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request,sys;
+          sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/system/health').status==200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+
 volumes:
   mysql-data:
+  sag-pgdata:
+  sag-data:

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DELIVERY_TEMPLATES = (
     "VERSION", "CHANGELOG.md", ".env.example",
     "deploy/Dockerfile", "deploy/Dockerfile.dockerignore", "deploy/docker-compose.yml",
+    "deploy/init-pg/01-init-sag.sql",
     "deploy/imtask.service.tpl", "deploy/nginx-imtask.conf.tpl",
 )
 CONNECTION = ("release.invalid", 22, "operator", "fixture-key")
@@ -48,6 +49,28 @@ def test_delivery_templates_contain_only_examples():
     template = (ROOT / ".env.example").read_text(encoding="utf-8")
     assert re.search(r"^IMT_MYSQL_PASSWORD=$", template, re.M)
     assert re.search(r"^IMT_ENC_KEY=$", template, re.M)
+    assert re.search(r"^SAG_PG_PASSWORD=$", template, re.M)
+    assert re.search(r"^SAG_SECRET_KEY=$", template, re.M)
+    assert re.search(r"^COMPOSE_PROFILES=local-db,kb$", template, re.M)
+
+    compose = (ROOT / "deploy/docker-compose.yml").read_text(encoding="utf-8")
+    for required in (
+        "sag-postgres:",
+        "image: pgvector/pgvector:pg16",
+        "max_connections=200",
+        "sag-api:",
+        "SAG_API_EXTRAS: postgres",
+        "SAG_DATABASE_URL:",
+        "SAG_SAG_RELATIONAL_PROVIDER: postgres",
+        "SAG_SAG_VECTOR_PROVIDER: pgvector",
+        "SAG_SAG_PG_HOST: sag-postgres",
+        "SAG_SAG_PG_DATABASE:",
+    ):
+        assert required in compose, required
+
+    init_sql = (ROOT / "deploy/init-pg/01-init-sag.sql").read_text(encoding="utf-8")
+    assert "\\c sag_meta\nCREATE EXTENSION IF NOT EXISTS vector;" in init_sql
+    assert "\\c sag_engine\nCREATE EXTENSION IF NOT EXISTS vector;" in init_sql
 
 
 def test_standard_env_controls_channel_and_logs(tmp_path, monkeypatch):
