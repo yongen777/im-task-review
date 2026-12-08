@@ -74,6 +74,26 @@ class ManagementStore:
                 self._audit(operation, action)
             conn.commit()
 
+    def save_if_absent(self, operation: Operation, action: str | None = None) -> bool:
+        """条件登记替换任务：仅当无进行中或已存在的同键记录时写入，防止覆盖并发替换。"""
+        conn = self.state.conn
+        with self.state.lock, conn:
+            if not self._ready:
+                conn.execute(_CREATE)
+                self._ready = True
+            res = conn.execute(
+                "INSERT IGNORE INTO kb_management_operation "
+                "(engine_key, source_id, document_id, actor, filename, new_document_id, job_id, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (operation.engine_key, operation.source_id, operation.document_id, operation.actor,
+                 operation.filename, operation.new_document_id, operation.job_id, operation.error),
+            )
+            inserted = res.rowcount == 1
+            if inserted and action:
+                self._audit(operation, action)
+            conn.commit()
+            return inserted
+
     def finish(self, operation: Operation) -> None:
         if not operation.document_id:
             self.repository.init_schema()

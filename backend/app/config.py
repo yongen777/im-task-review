@@ -158,6 +158,13 @@ class KnowledgeBotConfig:
     rerank_key_bound_url: str = ""
     rerank_model: str = ""
     rerank_min_score: str = "0.25"
+    # 2026-12-08 扫描版 PDF 与图片 OCR/视觉预处理（通用 OpenAI 视觉兼容，留空可复用问答端点或自动降级）
+    ocr_base_url: str = ""
+    ocr_api_key: str = field(default="", repr=False)
+    ocr_key_bound_url: str = ""
+    ocr_model: str = ""
+    ocr_vl_model: str = ""
+    ocr_max_pages: int = 80
     max_workers: int = 16
     max_pending: int = 256
     cache_ttl_seconds: int = 600
@@ -169,6 +176,32 @@ class KnowledgeBotConfig:
     @property
     def has_rerank(self) -> bool:
         return bool(self.rerank_url.strip() and self.rerank_model.strip())
+
+    @property
+    def effective_ocr_base_url(self) -> str:
+        return self.ocr_base_url.strip().rstrip("/") or self.llm_base_url.strip().rstrip("/")
+
+    @property
+    def effective_ocr_api_key(self) -> str:
+        if self.ocr_base_url.strip():
+            return self.ocr_api_key.strip()
+        return self.ocr_api_key.strip() or self.llm_api_key.strip()
+
+    @property
+    def effective_ocr_model(self) -> str:
+        return self.ocr_model.strip() or self.ocr_vl_model.strip()
+
+    @property
+    def effective_ocr_vl_model(self) -> str:
+        return self.ocr_vl_model.strip() or self.ocr_model.strip()
+
+    @property
+    def has_ocr(self) -> bool:
+        return bool(self.effective_ocr_base_url and (self.ocr_model.strip() or self.ocr_vl_model.strip()))
+
+    @property
+    def has_ocr_vl(self) -> bool:
+        return bool(self.effective_ocr_base_url and self.ocr_vl_model.strip())
 
     @property
     def rerank_min_score_value(self) -> float:
@@ -194,6 +227,11 @@ class KnowledgeBotConfig:
             rerank_api_key=os.environ.get("IMT_KB_RERANK_API_KEY", ""),
             rerank_model=os.environ.get("IMT_KB_RERANK_MODEL", "").strip(),
             rerank_min_score=os.environ.get("IMT_KB_RERANK_MIN_SCORE", "").strip() or cls.rerank_min_score,
+            ocr_base_url=os.environ.get("IMT_KB_OCR_BASE_URL", "").strip().rstrip("/"),
+            ocr_api_key=os.environ.get("IMT_KB_OCR_API_KEY", ""),
+            ocr_model=os.environ.get("IMT_KB_OCR_MODEL", "").strip(),
+            ocr_vl_model=os.environ.get("IMT_KB_OCR_VL_MODEL", "").strip(),
+            ocr_max_pages=_env_int("IMT_KB_OCR_MAX_PAGES", cls.ocr_max_pages, minimum=1, maximum=300),
             max_workers=_env_int("IMT_KB_MAX_WORKERS", cls.max_workers, minimum=2, maximum=64),
             max_pending=_env_int("IMT_KB_MAX_PENDING", cls.max_pending, minimum=16, maximum=1024),
             cache_ttl_seconds=_env_int("IMT_KB_CACHE_TTL_SECONDS", cls.cache_ttl_seconds, minimum=0, maximum=86400),

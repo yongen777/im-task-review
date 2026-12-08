@@ -21,7 +21,7 @@ interface BotConfig {
   enabled: boolean;
   running: boolean;
   restart_required: boolean;
-  fields: Array<{ key: string; label: string; secret: boolean; required: boolean; group?: 'channel' | 'model' }>;
+  fields: Array<{ key: string; label: string; secret: boolean; required: boolean; group?: 'channel' | 'model' | 'ocr' }>;
   values: Record<string, string>;
 }
 
@@ -67,7 +67,7 @@ export function KnowledgeBotView() {
   const [payload, setPayload] = useState<Record<string, string>>({});
   const [enabled, setEnabled] = useState(false);
   const [configAction, setConfigAction] = useState<'save' | 'test' | null>(null);
-  const [probe, setProbe] = useState<{ zdxlz: boolean; sag: boolean; llm?: boolean; rerank?: boolean } | null>(null);
+  const [probe, setProbe] = useState<{ zdxlz: boolean; sag: boolean; llm?: boolean; rerank?: boolean; ocr?: boolean } | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
   const [sourceId, setSourceId] = useState('');
   const [draft, setDraft] = useState<SourceScope | null>(null);
@@ -227,7 +227,7 @@ export function KnowledgeBotView() {
       setData(current => current && { ...current, config: response.config });
       setRestartRequired(response.restart_required);
       setPayload({});
-      toast.success('机器人配置已加密保存');
+      toast.success(response.restart_required ? '机器人配置已加密保存（重启后生效）' : '机器人配置已加密保存（OCR 配置已即时生效）');
       await refresh();
     } catch (err) {
       setConfigError(plainError((err as Error).message));
@@ -242,7 +242,7 @@ export function KnowledgeBotView() {
     setConfigError('');
     setProbe(null);
     try {
-      const result = await api.post<{ checks: { zdxlz: boolean; sag: boolean; llm?: boolean; rerank?: boolean } }>(
+      const result = await api.post<{ checks: { zdxlz: boolean; sag: boolean; llm?: boolean; rerank?: boolean; ocr?: boolean } }>(
         endpoint + '/test', { payload },
       );
       setProbe(result.checks);
@@ -350,7 +350,7 @@ export function KnowledgeBotView() {
                   onChange={event => setEnabled(event.target.checked)} />启用知识库机器人
               </label>
               <div className="grid gap-3 sm:grid-cols-2">
-                {config.fields.filter(field => field.group !== 'model').map(configField)}
+                {config.fields.filter(field => !field.group || field.group === 'channel').map(configField)}
               </div>
               {config.fields.some(field => field.group === 'model') && (
                 <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
@@ -362,6 +362,19 @@ export function KnowledgeBotView() {
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     {config.fields.filter(field => field.group === 'model').map(configField)}
+                  </div>
+                </div>
+              )}
+              {config.fields.some(field => field.group === 'ocr') && (
+                <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-800">扫描 PDF 与图片 OCR 配置（可选，OpenAI 视觉兼容）</h4>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      接口地址与密钥留空时自动复用上方问答模型端点与密钥；全部留空则自动降级原流程。保存后立即生效，无需重启。
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {config.fields.filter(field => field.group === 'ocr').map(configField)}
                   </div>
                 </div>
               )}
@@ -380,7 +393,8 @@ export function KnowledgeBotView() {
                 <p role="status" className={`text-sm ${Object.values(probe).every(Boolean) ? 'text-emerald-700' : 'text-amber-800'}`}>
                   量子密信{probe.zdxlz ? '获取令牌成功' : '获取令牌失败'}，SAG {probe.sag ? '登录和访问成功' : '登录或访问失败'}
                   {probe.llm !== undefined && `，问答模型${probe.llm ? '连通正常' : '连接失败'}`}
-                  {probe.rerank !== undefined && `，精排模型${probe.rerank ? '连通正常' : '连接失败'}`}。
+                  {probe.rerank !== undefined && `，精排模型${probe.rerank ? '连通正常' : '连接失败'}`}
+                  {probe.ocr !== undefined && `，OCR 视觉模型${probe.ocr ? '连通正常' : '连接失败'}`}。
                 </p>
               )}
               {(config.restart_required || restartRequired) &&

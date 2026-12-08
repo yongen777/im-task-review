@@ -7,6 +7,9 @@ export interface KnowledgeUploadLimits {
   extensions: string[];
   max_file_bytes: number;
   max_batch_files: number;
+  ocr_enabled?: boolean;
+  ocr_vl_enabled?: boolean;
+  ocr_max_pages?: number;
 }
 
 interface KnowledgeDocument {
@@ -26,6 +29,13 @@ interface KnowledgeDocument {
     stage: 'processing_new' | 'deleting_old';
     error: string | null;
   } | null;
+  ocr?: {
+    mode: string;
+    target_filename: string;
+    done_pages: number;
+    total_pages: number;
+    replace_document_id: string | null;
+  } | null;
 }
 
 interface Props {
@@ -37,11 +47,13 @@ interface Props {
 }
 
 const statusNames: Record<string, string> = {
+  ocr_pending: '等待 OCR', ocr_processing: 'OCR 解析中',
   pending: '排队中', processing: '处理中', loading: '解析及入库中', extracting: '抽取中',
   pausing: '暂停中', paused: '已暂停', ready: '已就绪', failed: '处理失败',
   deleting: '删除中', delete_failed: '删除失败',
 };
-const progressing = new Set(['pending', 'processing', 'loading', 'extracting', 'pausing', 'deleting']);
+const progressing = new Set(['ocr_pending', 'ocr_processing', 'pending', 'processing', 'loading', 'extracting', 'pausing', 'deleting']);
+const imageSuffixes = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const actionClass = 'inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-700 disabled:opacity-50';
 const formatTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short',
@@ -61,6 +73,7 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
   const [issues, setIssues] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [dragging, setDragging] = useState(false);
+  const [ocrMode, setOcrMode] = useState<'ocr' | 'vl'>('ocr');
   const uploadInput = useRef<HTMLInputElement>(null);
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceTarget = useRef<KnowledgeDocument | null>(null);
@@ -141,17 +154,30 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
     setIssues(validation);
     if (validation.length) return;
     const normalizeName = (name: string) => name.replace(/\\/g, '/').split('/').pop()?.trim().toLowerCase() ?? '';
+    const candidateNamesFor = (name: string) => {
+      const base = normalizeName(name);
+      const suffix = base.match(/\.[^.]+$/)?.[0] ?? '';
+      if (limits.ocr_enabled && (imageSuffixes.has(suffix) || suffix === '.pdf')) {
+        const stem = base.slice(0, -suffix.length);
+        return stem ? [base, `${stem}.md`] : [base];
+      }
+      return [base];
+    };
     const existingNames = new Set(
-      documents.filter(doc => doc.status !== 'deleting').map(doc => normalizeName(doc.filename)),
+      documents.filter(doc => doc.status !== 'deleting').flatMap(doc => {
+        const names = [normalizeName(doc.filename)];
+        if (doc.ocr?.target_filename) names.push(normalizeName(doc.ocr.target_filename));
+        return names;
+      }),
     );
     const seenInBatch = new Set<string>();
     const existingDupes: string[] = [];
     const batchDupes: string[] = [];
     for (const file of files) {
-      const key = normalizeName(file.name);
-      if (existingNames.has(key) && !existingDupes.includes(file.name)) existingDupes.push(file.name);
-      if (seenInBatch.has(key) && !batchDupes.includes(file.name)) batchDupes.push(file.name);
-      seenInBatch.add(key);
+      const keys = candidateNamesFor(file.name);
+      if (keys.some(key => existingNames.has(key)) && !existingDupes.includes(file.name)) existingDupes.push(file.name);
+      if (keys.some(key => seenInBatch.has(key)) && !batchDupes.includes(file.name)) batchDupes.push(file.name);
+      keys.forEach(key => seenInBatch.add(key));
     }
     if (existingDupes.length || batchDupes.length) {
       const formatNames = (names: string[]) => names.slice(0, 3).map(name => `「${name}」`).join('、')
@@ -169,8 +195,11 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
         const batch = files.slice(offset, offset + limits.max_batch_files);
         const body = new FormData();
         batch.forEach(file => body.append('files', file));
+        if (limits.ocr_enabled && limits.ocr_vl_enabled && ocrMode === 'vl') {
+          body.append('ocr_mode', 'vl');
+        }
         try {
-          const response = await api.post<{ results: Array<{ filename: string; error?: string }> }>(path, body);
+          const response = await api.post<{ results: Array<{ filename: string; document?: { status?: string }; error?: string }> }>(path, body);
           response.results.forEach(result => {
             if (result.error) errors.push(`${result.filename} · ${result.error}`);
             else accepted += 1;
@@ -181,7 +210,7 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
       }
       if (mounted.current) {
         setIssues(errors);
-        if (accepted) toast.success(`已上传 ${accepted} 个文档，等待 SAG 处理`);
+        if (accepted) toast.success(`已提交 ${accepted} 个文档，正在后台处理`);
         await load(true);
       }
     } finally {
@@ -197,6 +226,9 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
     if (!window.confirm(`使用「${file.name}」替换「${target.filename}」？新文档生成可查询分块后，将删除旧文档和索引。`)) return;
     const body = new FormData();
     body.append('file', file);
+    if (limits.ocr_enabled && limits.ocr_vl_enabled && ocrMode === 'vl') {
+      body.append('ocr_mode', 'vl');
+    }
     setAction('正在上传替换文件…');
     try {
       await api.post(`${path}/${encodeURIComponent(target.id)}/replace`, body);
@@ -280,6 +312,21 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
         replaceTarget.current = null;
         if (file && target) void replaceDocument(target, file);
       }} />
+      {limits.ocr_enabled && limits.ocr_vl_enabled && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs text-slate-600">
+          <span>图片识别模式（扫描 PDF 默认走标准 OCR）</span>
+          <div className="inline-flex gap-1 rounded-lg bg-white p-0.5 ring-1 ring-slate-200">
+            <button type="button" onClick={() => setOcrMode('ocr')}
+              className={`rounded-md px-2.5 py-1 font-medium ${ocrMode === 'ocr' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>
+              标准文档 / 表格 OCR
+            </button>
+            <button type="button" onClick={() => setOcrMode('vl')}
+              className={`rounded-md px-2.5 py-1 font-medium ${ocrMode === 'vl' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>
+              流程图 / 海报视觉理解
+            </button>
+          </div>
+        </div>
+      )}
       <button type="button" disabled={!!action || loading} onClick={() => uploadInput.current?.click()}
         onDragOver={event => { event.preventDefault(); if (!action && !loading) setDragging(true); }}
         onDragLeave={() => setDragging(false)}
@@ -287,7 +334,10 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
         className={`flex w-full flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-5 text-slate-700 disabled:opacity-50 ${dragging ? 'border-blue-500 bg-blue-50' : 'border-slate-300 bg-slate-50 hover:border-blue-400'}`}>
         <ArrowUpFromLine className="h-5 w-5 text-blue-700" />
         <span className="text-sm font-semibold">拖放文件到这里，或点击上传</span>
-        <span className="text-xs text-slate-500">{limits.extensions.join('、')}，每个文件最多 {maxMiB} MiB</span>
+        <span className="text-xs text-slate-500">
+          {limits.extensions.join('、')}，每个文件最多 {maxMiB} MiB
+          {limits.ocr_enabled ? `；扫描 PDF（≤${limits.ocr_max_pages ?? 80} 页）与图片将自动异步 OCR 转为 Markdown` : ''}
+        </span>
       </button>
       {action && <p role="status" className="text-sm text-blue-700">{action}</p>}
       {issues.length > 0 && <ul role="alert" className="list-disc space-y-1 rounded-lg bg-rose-50 py-2 pl-7 pr-3 text-sm text-rose-700">
@@ -313,8 +363,9 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
             </thead>
             <tbody className="divide-y divide-slate-100">
               {visible.map(doc => {
+                const isOcrVirtual = doc.id.startsWith('ocr_');
                 const replacing = doc.replacement?.error ? null : doc.replacement;
-                const disabled = !!action || !!replacing || doc.status === 'deleting';
+                const disabled = !!action || !!replacing || doc.status === 'deleting' || doc.status === 'ocr_pending' || doc.status === 'ocr_processing';
                 const detail = doc.error || doc.deletion_job?.error;
                 return (
                   <tr key={doc.id} className="align-top">
@@ -323,15 +374,21 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
                         <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
                         <span className="break-all">{doc.filename}</span>
                       </div>
+                      {doc.ocr && <p className="text-xs text-slate-500">
+                        OCR 预处理 → {doc.ocr.target_filename}{doc.ocr.mode === 'vl' ? '（视觉理解模式）' : ''}
+                      </p>}
                       {doc.warning && <p className="text-xs text-amber-800">{doc.warning}</p>}
                       {detail && <p className="break-words text-xs text-rose-700">{detail}</p>}
                       {doc.replacement?.error && <p className="text-xs text-rose-700">{doc.replacement.error}</p>}
                     </td>
                     <td className="whitespace-nowrap px-3 py-3">
                       <span className={`rounded px-2 py-0.5 text-xs ${doc.status === 'ready' ? 'bg-emerald-50 text-emerald-800' :
-                        doc.status.endsWith('failed') ? 'bg-rose-50 text-rose-700' : 'bg-slate-100 text-slate-700'}`}>
+                        doc.status.endsWith('failed') ? 'bg-rose-50 text-rose-700' :
+                        doc.status.startsWith('ocr_') ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-700'}`}>
                         {statusNames[doc.status] || doc.status}
-                        {['loading', 'extracting', 'processing'].includes(doc.status) && doc.progress != null && ` · ${doc.progress}%`}
+                        {doc.status === 'ocr_processing' && doc.ocr && doc.ocr.total_pages > 1
+                          ? ` · ${doc.ocr.done_pages}/${doc.ocr.total_pages} 页 (${doc.progress ?? 0}%)`
+                          : ['ocr_processing', 'loading', 'extracting', 'processing'].includes(doc.status) && doc.progress != null && ` · ${doc.progress}%`}
                       </span>
                       {replacing && <p className="mt-1 text-xs text-blue-700">
                         {replacing.stage === 'deleting_old' ? '正在清理旧文档' : '等待新文档就绪'}
@@ -346,8 +403,10 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
                           {doc.status === 'paused' ? '确认重解析' : '重试解析'}
                         </button>
                       )}
-                      <button type="button" className={actionClass} disabled={disabled || doc.status === 'delete_failed'}
-                        onClick={() => { replaceTarget.current = doc; replaceInput.current?.click(); }}>替换更新</button>
+                      {!isOcrVirtual && (
+                        <button type="button" className={actionClass} disabled={disabled || doc.status === 'delete_failed'}
+                          onClick={() => { replaceTarget.current = doc; replaceInput.current?.click(); }}>替换更新</button>
+                      )}
                       <button type="button" className={`${actionClass} ml-2 text-rose-700`}
                         disabled={disabled} onClick={() => void deleteDocument(doc)}>
                         {doc.status === 'delete_failed' ? '重试删除' : '删除'}

@@ -162,7 +162,14 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
             "callback_url": settings.config.public_base_url.rstrip("/") + CALLBACK_PATH,
             "sag_status": sag_status, "sources": sources, "scopes": scopes,
             "sag_restart_required": (kb.api_url, kb.sag_user) != (catalog_config.api_url, catalog_config.sag_user),
-            "upload": {"extensions": UPLOAD_EXTENSIONS, "max_file_bytes": MAX_FILE_BYTES, "max_batch_files": MAX_BATCH_FILES},
+            "upload": {
+                "extensions": UPLOAD_EXTENSIONS,
+                "max_file_bytes": MAX_FILE_BYTES,
+                "max_batch_files": MAX_BATCH_FILES,
+                "ocr_enabled": kb.has_ocr,
+                "ocr_vl_enabled": kb.has_ocr_vl,
+                "ocr_max_pages": kb.ocr_max_pages,
+            },
         }, headers={"Cache-Control": "no-store"})
 
     @router.post(f"{ADMIN_PATH}/config")
@@ -181,7 +188,11 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
         except Exception:
             logger.exception("保存知识库机器人配置失败")
             return error_response(500, "SAVE_FAILED", "知识库机器人配置保存失败")
-        return {"ok": True, "config": settings.view(saved, startup, bot is not None), "restart_required": True}
+        return {
+            "ok": True,
+            "config": settings.view(saved, startup, bot is not None),
+            "restart_required": settings.needs_restart(saved, startup),
+        }
 
     @router.post(f"{ADMIN_PATH}/test")
     async def test_connection(request: Request):

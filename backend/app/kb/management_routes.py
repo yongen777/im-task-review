@@ -82,7 +82,7 @@ async def upload_files(request: Request, field: str, max_files: int):
             len(content_length) > 16 or int(content_length) > request_limit
         ):
             raise _FileTooLarge("request too large")
-        parser = _BoundedFiles(request.headers, bounded_body(), max_files=max_files, max_fields=0)
+        parser = _BoundedFiles(request.headers, bounded_body(), max_files=max_files, max_fields=1)
         form = await parser.parse()
     except _FileTooLarge:
         limit_mb = kb.MAX_FILE_BYTES / (1024 * 1024)
@@ -93,7 +93,14 @@ async def upload_files(request: Request, field: str, max_files: int):
         if not parser.complete:
             raise BizError(400, "KB_INVALID_UPLOAD", "上传数据不完整，请重新选择文件")
         files = []
+        ocr_mode = "ocr"
         for key, uploaded in form.multi_items():
+            if key == "ocr_mode" and isinstance(uploaded, str):
+                candidate_mode = uploaded.strip().lower()
+                if candidate_mode not in kb.OCR_MODES:
+                    raise BizError(400, "KB_INVALID_OCR_MODE", "不支持的 OCR 识别模式")
+                ocr_mode = candidate_mode
+                continue
             if key != field or not isinstance(uploaded, UploadFile) or not uploaded.filename or not uploaded.size:
                 raise BizError(400, "KB_INVALID_UPLOAD", "请上传非空文件")
             filename = uploaded.filename.replace("\\", "/").rsplit("/", 1)[-1]
@@ -106,7 +113,7 @@ async def upload_files(request: Request, field: str, max_files: int):
             files.append((filename, uploaded.file))
         if not files:
             raise BizError(400, "KB_INVALID_UPLOAD", "请选择要上传的文件")
-        yield files
+        yield files, ocr_mode
     finally:
         await form.close()
 
@@ -199,15 +206,18 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
         if error is not None:
             return error
         try:
-            async with upload_files(request, "files", kb.MAX_BATCH_FILES) as files:
+            async with upload_files(request, "files", kb.MAX_BATCH_FILES) as (files, ocr_mode):
                 def batch(sag, engine):
                     results = []
                     for filename, stream in files:
                         try:
                             document = manager.upload(
-                                sag, source_id, filename, stream, session["username"], engine=engine,
+                                sag, source_id, filename, stream, session["username"],
+                                engine=engine, ocr_mode=ocr_mode,
                             )
                             results.append({"filename": filename, "document": document})
+                        except BizError as exc:
+                            results.append({"filename": filename, "error": exc.message})
                         except httpx.HTTPError as exc:
                             results.append({"filename": filename, "error": kb.upstream_error(exc).message})
                     return {"results": results}
@@ -222,12 +232,13 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
         if error is not None:
             return error
         try:
-            async with upload_files(request, "file", 1) as files:
+            async with upload_files(request, "file", 1) as (files, ocr_mode):
                 filename, stream = files[0]
 
                 def replace(sag, engine):
                     document = manager.replace_document(
                         sag, engine, source_id, document_id, filename, stream, session["username"],
+                        ocr_mode=ocr_mode,
                     )
                     return {"document": document}
 

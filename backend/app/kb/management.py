@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import logging
+import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
-from threading import Condition
+from pathlib import Path
+from threading import Condition, Event
 from typing import BinaryIO
 
 import httpx
@@ -15,16 +20,40 @@ from ..config import KnowledgeBotConfig
 from ..state import BizError
 from .bot import KnowledgeBot
 from .management_store import ManagementStore, Operation
+from .ocr import (
+    IMAGE_EXTENSIONS,
+    OCR_MODES,
+    OcrProcessingError,
+    VisionOcrClient,
+    assemble_markdown,
+    inspect_pdf,
+    is_image_filename,
+    is_pdf_filename,
+    normalize_image_to_jpeg,
+    render_pdf_page_to_jpeg,
+    target_markdown_filename,
+)
+from .ocr_store import (
+    OcrJob,
+    OcrJobStore,
+    extract_ocr_job_id,
+    new_ocr_job_id,
+    ocr_job_dir,
+    ocr_job_document_view,
+    remove_job_dir,
+)
 from .sag import SagClient
 from .settings import KnowledgeSettings, valid_api_url
 from .storage import KnowledgeBotStore
 
 logger = logging.getLogger(__name__)
-UPLOAD_EXTENSIONS = (".md", ".txt", ".docx", ".pptx", ".xlsx", ".xls", ".csv", ".pdf")
+UPLOAD_EXTENSIONS = (".md", ".txt", ".docx", ".pptx", ".xlsx", ".xls", ".csv", ".pdf", *IMAGE_EXTENSIONS)
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_BATCH_FILES = 5
 DELETING = {"deleting", "delete_failed"}
 _PROGRESSING_DOC_STATUSES = {"pending", "processing", "loading", "extracting", "pausing"}
+_OCR_DOC_WORKERS = 2
+_OCR_PAGE_WORKERS = 3
 _PDF_WARNING = "未提取到有效文字，疑似纯图片扫描件。请转为文字版或 Word 后重传。"
 
 
@@ -112,12 +141,17 @@ class KnowledgeManagement:
         self.settings = settings
         self.repository = repository
         self.store = ManagementStore(repository)
+        self.ocr_store = OcrJobStore(repository)
         self.bot = bot
         self.startup = startup
         self._operations_lock = Condition()
         self._active_sources: set[str] = set()
         self._ready_signatures: dict[tuple[str, str], frozenset[tuple[str, str, int | None]]] = {}
         self._watched_documents: dict[tuple[str, str], set[str]] = {}
+        self._ocr_executor = ThreadPoolExecutor(max_workers=_OCR_DOC_WORKERS, thread_name_prefix="imtask-kb-ocr")
+        self._ocr_active_jobs: set[str] = set()
+        self._ocr_closing = False
+        self._ocr_stop = Event()
 
     @contextmanager
     def _source_operation(self, source_id: str):
@@ -197,7 +231,9 @@ class KnowledgeManagement:
             items = sag.document_list(source_id)
             self._sync_document_states(engine, source_id, items)
             operations = {operation.document_id: operation for operation in self.store.operations(engine, source_id)}
-        return [document_view(item, operations.get(item["id"])) for item in items if item["source_id"] == source_id]
+            ocr_jobs = self.ocr_store.list_jobs(engine, source_id)
+        sag_docs = [document_view(item, operations.get(item["id"])) for item in items if item["source_id"] == source_id]
+        return [ocr_job_document_view(job) for job in ocr_jobs] + sag_docs
 
     def _watch_document(self, engine: str, source_id: str, document_id: str) -> None:
         if not document_id:
@@ -248,21 +284,353 @@ class KnowledgeManagement:
         if ready_watched and not invalidated:
             self.invalidate_sources(source_id)
 
+    def _enqueue_ocr_job(self, job: OcrJob) -> None:
+        with self._operations_lock:
+            if self._ocr_closing:
+                raise BizError(503, "KB_OCR_CLOSING", "服务正在停止，暂无法提交 OCR 任务")
+            if job.job_id in self._ocr_active_jobs:
+                raise BizError(409, "KB_OCR_RUNNING", "该文档正在 OCR 解析中，请稍候")
+            self._ocr_active_jobs.add(job.job_id)
+        try:
+            self._ocr_executor.submit(self._run_ocr_job_safe, job.job_id, job.engine_key, job.source_id)
+        except Exception:
+            with self._operations_lock:
+                self._ocr_active_jobs.discard(job.job_id)
+            raise
+
+    def _prepare_ocr_job(
+        self, engine: str, source_id: str, filename: str, stream: BinaryIO, actor: str,
+        *, ocr_mode: str = "ocr", replace_document_id: str = "",
+    ) -> tuple[OcrJob | None, Path | None]:
+        """判断文件是否需要 OCR；需要时落盘并创建 OcrJob，否则返回 (None, 临时PDF路径或None)。"""
+        mode = ocr_mode if ocr_mode in OCR_MODES else "ocr"
+        ocr_cfg = self.settings.read()
+        data_dir = self.repository.state.data_dir
+
+        if is_image_filename(filename):
+            if not ocr_cfg.has_ocr:
+                raise BizError(
+                    400, "KB_OCR_UNCONFIGURED",
+                    "当前未配置 OCR 视觉模型，请先在「机器人配置」中填写 OCR 模型后再上传图片",
+                )
+            raw = stream.read(MAX_FILE_BYTES + 1)
+            if len(raw) > MAX_FILE_BYTES:
+                raise BizError(413, "KB_FILE_TOO_LARGE", "图片文件超出上传上限")
+            try:
+                jpeg_bytes = normalize_image_to_jpeg(raw)
+            except OcrProcessingError as exc:
+                raise BizError(400, "KB_INVALID_IMAGE", str(exc)) from None
+            job_id = new_ocr_job_id()
+            job_dir = ocr_job_dir(data_dir, job_id)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                (job_dir / "source.jpg").write_bytes(jpeg_bytes)
+                job = self.ocr_store.create(OcrJob(
+                    job_id=job_id,
+                    engine_key=engine,
+                    source_id=source_id,
+                    actor=actor,
+                    orig_filename=filename,
+                    target_filename=target_markdown_filename(filename),
+                    ocr_mode=mode if ocr_cfg.has_ocr_vl else "ocr",
+                    replace_document_id=replace_document_id,
+                    status="ocr_pending",
+                    total_pages=1,
+                    done_pages=0,
+                    progress=0,
+                ))
+            except Exception:
+                remove_job_dir(data_dir, job_id)
+                raise
+            return job, None
+
+        if is_pdf_filename(filename) and ocr_cfg.has_ocr:
+            job_id = new_ocr_job_id()
+            job_dir = ocr_job_dir(data_dir, job_id)
+            job_dir.mkdir(parents=True, exist_ok=True)
+            pdf_path = job_dir / "source.pdf"
+            try:
+                with pdf_path.open("wb") as fh:
+                    shutil.copyfileobj(stream, fh, length=64 * 1024)
+                try:
+                    inspection = inspect_pdf(pdf_path)
+                except OcrProcessingError as exc:
+                    raise BizError(400, "KB_INVALID_PDF", str(exc)) from None
+                if inspection is None or not inspection.is_scanned:
+                    # 正常文字版 PDF 或本机无检测工具时，直接走原 SAG 通道不消耗 OCR token。
+                    return None, pdf_path
+                if inspection.page_count > ocr_cfg.ocr_max_pages:
+                    raise BizError(
+                        400, "KB_OCR_TOO_MANY_PAGES",
+                        f"扫描版 PDF 共 {inspection.page_count} 页，超过单次 OCR 上限（{ocr_cfg.ocr_max_pages} 页），请拆分后上传",
+                    )
+                job = self.ocr_store.create(OcrJob(
+                    job_id=job_id,
+                    engine_key=engine,
+                    source_id=source_id,
+                    actor=actor,
+                    orig_filename=filename,
+                    target_filename=target_markdown_filename(filename),
+                    ocr_mode="ocr",
+                    replace_document_id=replace_document_id,
+                    status="ocr_pending",
+                    total_pages=inspection.page_count,
+                    done_pages=0,
+                    progress=0,
+                ))
+                return job, None
+            except Exception:
+                remove_job_dir(data_dir, job_id)
+                raise
+
+        return None, None
+
+    def _run_ocr_job_safe(self, job_id: str, engine: str, source_id: str) -> None:
+        try:
+            self._run_ocr_job(job_id, engine, source_id)
+        except Exception:
+            logger.exception("知识库异步 OCR 任务未捕获异常 job_id=%s", job_id)
+            self.ocr_store.update_state(job_id, status="failed", error="OCR 转换发生内部异常，请点击重试")
+        finally:
+            with self._operations_lock:
+                self._ocr_active_jobs.discard(job_id)
+
+    @staticmethod
+    def _write_text_atomic(path: Path, text: str) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _run_ocr_job(self, job_id: str, engine: str, source_id: str) -> None:
+        job = self.ocr_store.get(engine, source_id, job_id)
+        if job is None:
+            return
+        if self._ocr_stop.is_set():
+            self.ocr_store.update_state(job_id, status="failed", error="服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
+            return
+        data_dir = self.repository.state.data_dir
+        job_dir = ocr_job_dir(data_dir, job_id)
+        pages_dir = job_dir / "pages"
+        cache_dir = job_dir / "cache"
+
+        uploaded_doc_id = job.uploaded_document_id
+        md_bytes: bytes | None = None
+
+        try:
+            if not uploaded_doc_id:
+                pages_dir.mkdir(parents=True, exist_ok=True)
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                img_src = job_dir / "source.jpg"
+                pdf_src = job_dir / "source.pdf"
+                is_pdf = pdf_src.is_file()
+                if not is_pdf and not img_src.is_file():
+                    self.ocr_store.update_state(job_id, status="failed", error="临时原件已清理，请删除后重新上传")
+                    return
+
+                ocr_cfg = self.settings.read()
+                if not ocr_cfg.has_ocr:
+                    self.ocr_store.update_state(job_id, status="failed", error="OCR 模型配置已清空，请重新配置后点击重试")
+                    return
+
+                model_name = ocr_cfg.effective_ocr_vl_model if job.ocr_mode == "vl" else ocr_cfg.effective_ocr_model
+                total_pages = max(1, job.total_pages)
+                self.ocr_store.update_state(
+                    job_id, status="ocr_processing", total_pages=total_pages,
+                    done_pages=job.done_pages, progress=min(90, int(job.done_pages / total_pages * 90)), error=None,
+                )
+
+                page_texts: dict[int, str] = {}
+                with VisionOcrClient(ocr_cfg.effective_ocr_base_url, model_name, ocr_cfg.effective_ocr_api_key) as client:
+                    if not is_pdf:
+                        if self._ocr_stop.is_set():
+                            raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
+                        cache_file = cache_dir / "page_0001.md"
+                        if cache_file.is_file():
+                            page_texts[1] = cache_file.read_text(encoding="utf-8")
+                        else:
+                            text = client.recognize_jpeg(img_src.read_bytes(), mode=job.ocr_mode)
+                            self._write_text_atomic(cache_file, text)
+                            page_texts[1] = text
+                        self.ocr_store.update_state(job_id, status="ocr_processing", done_pages=1, progress=90)
+                    else:
+                        pending_pages: list[int] = []
+                        for page_no in range(1, total_pages + 1):
+                            cache_file = cache_dir / f"page_{page_no:04d}.md"
+                            if cache_file.is_file():
+                                page_texts[page_no] = cache_file.read_text(encoding="utf-8")
+                            else:
+                                pending_pages.append(page_no)
+                        done_count = len(page_texts)
+                        if done_count:
+                            self.ocr_store.update_state(
+                                job_id, status="ocr_processing",
+                                done_pages=done_count, progress=min(90, int(done_count / total_pages * 90)),
+                            )
+
+                        def process_page(page_no: int) -> tuple[int, str]:
+                            if self._ocr_stop.is_set():
+                                raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
+                            jpeg = render_pdf_page_to_jpeg(pdf_src, page_no, pages_dir)
+                            if self._ocr_stop.is_set():
+                                raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
+                            text = client.recognize_jpeg(jpeg, mode="ocr")
+                            self._write_text_atomic(cache_dir / f"page_{page_no:04d}.md", text)
+                            return page_no, text
+
+                        if pending_pages:
+                            workers = min(_OCR_PAGE_WORKERS, len(pending_pages))
+                            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="imtask-kb-ocr-page") as pool:
+                                futures = {pool.submit(process_page, p): p for p in pending_pages}
+                                for fut in as_completed(futures):
+                                    page_no = futures[fut]
+                                    try:
+                                        p, text = fut.result()
+                                    except OcrProcessingError as exc:
+                                        for other in futures:
+                                            other.cancel()
+                                        if self._ocr_stop.is_set():
+                                            raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理") from None
+                                        raise OcrProcessingError(f"第 {page_no}/{total_pages} 页识别失败：{exc}") from None
+                                    page_texts[p] = text
+                                    done_count += 1
+                                    self.ocr_store.update_state(
+                                        job_id, status="ocr_processing",
+                                        done_pages=done_count, progress=min(90, int(done_count / total_pages * 90)),
+                                    )
+
+                md_text = assemble_markdown(job.orig_filename, list(page_texts.items()), is_pdf=is_pdf)
+                md_bytes = md_text.encode("utf-8")
+                self.ocr_store.update_state(job_id, status="ocr_processing", done_pages=total_pages, progress=95)
+
+            if self._ocr_stop.is_set():
+                raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
+
+            config = self.config()
+            if self.engine_key(config) != engine:
+                raise OcrProcessingError("SAG 接口地址已变更，为防错传已中止入库，请删除后重新上传")
+
+            with self.sag_for(config) as sag, self._source_operation(source_id):
+                current_job = self.ocr_store.get(engine, source_id, job_id)
+                if current_job is None:
+                    return
+                active_ops = [item for item in self.store.operations(engine, source_id) if not item.error]
+                if any(not item.document_id for item in active_ops):
+                    self.ocr_store.delete(job_id)
+                    return
+                if current_job.replace_document_id:
+                    self._check_replacement(
+                        engine, source_id, current_job.replace_document_id, exclude_ocr_job_id=job_id,
+                    )
+
+                doc_id = current_job.uploaded_document_id
+                doc_status = ""
+                if not doc_id:
+                    assert md_bytes is not None
+                    document = sag.upload_document(source_id, current_job.target_filename, io.BytesIO(md_bytes))
+                    doc_id = document["id"]
+                    doc_status = str(document.get("status") or "")
+                    if current_job.replace_document_id and (
+                        doc_id == current_job.replace_document_id or document["source_id"] != source_id
+                    ):
+                        raise OcrProcessingError("SAG 未返回独立的新文档，原文档已保留")
+                    self.ocr_store.mark_uploaded(job_id, doc_id)
+
+                if current_job.replace_document_id:
+                    operation = Operation(
+                        engine, source_id, current_job.replace_document_id,
+                        current_job.actor, current_job.target_filename, doc_id,
+                    )
+                    inserted = self.store.save_if_absent(operation, "kb.document.replace")
+                    if not inserted:
+                        existing_op = next(
+                            (op for op in self.store.operations(engine, source_id)
+                             if op.document_id == current_job.replace_document_id),
+                            None,
+                        )
+                        if existing_op is None or existing_op.new_document_id != doc_id:
+                            raise OcrProcessingError("该文档已有其他替换任务进行中，请刷新文档列表核对")
+                else:
+                    if doc_status != "ready":
+                        self._watch_document(engine, source_id, doc_id)
+                    self.audit(
+                        current_job.actor, "kb.document.upload", source_id,
+                        filename=current_job.target_filename, orig_filename=current_job.orig_filename,
+                        document_id=doc_id, ocr_mode=current_job.ocr_mode,
+                    )
+                self.invalidate_sources(source_id)
+                self.ocr_store.delete(job_id)
+        except OcrProcessingError as exc:
+            self.ocr_store.update_state(job_id, status="failed", error=str(exc))
+        except BizError as exc:
+            self.ocr_store.update_state(job_id, status="failed", error=exc.message)
+        except httpx.HTTPError as exc:
+            self.ocr_store.update_state(job_id, status="failed", error=upstream_error(exc).message)
+        finally:
+            if pages_dir.exists() and not pages_dir.is_symlink():
+                shutil.rmtree(pages_dir, ignore_errors=True)
+
     def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str,
-               *, engine: str | None = None) -> dict:
+               *, engine: str | None = None, ocr_mode: str = "ocr") -> dict:
         resolved_engine = engine if engine is not None else self.engine_key(self.config())
-        with self._source_operation(source_id):
-            document = sag.upload_document(source_id, filename, stream)
-            if document.get("status") != "ready":
-                self._watch_document(resolved_engine, source_id, document["id"])
-            self.invalidate_sources(source_id)
-            self.audit(actor, "kb.document.upload", source_id, filename=filename, document_id=document["id"])
-            return document_view(document)
+        ocr_job, temp_pdf = self._prepare_ocr_job(
+            resolved_engine, source_id, filename, stream, actor, ocr_mode=ocr_mode,
+        )
+        if ocr_job is not None:
+            try:
+                self._enqueue_ocr_job(ocr_job)
+            except Exception:
+                self.ocr_store.delete(ocr_job.job_id)
+                raise
+            return ocr_job_document_view(ocr_job)
+        try:
+            with self._source_operation(source_id):
+                if temp_pdf is not None:
+                    with temp_pdf.open("rb") as pdf_fh:
+                        document = sag.upload_document(source_id, filename, pdf_fh)
+                else:
+                    document = sag.upload_document(source_id, filename, stream)
+                if document.get("status") != "ready":
+                    self._watch_document(resolved_engine, source_id, document["id"])
+                self.invalidate_sources(source_id)
+                self.audit(actor, "kb.document.upload", source_id, filename=filename, document_id=document["id"])
+                return document_view(document)
+        finally:
+            if temp_pdf is not None:
+                remove_job_dir(self.repository.state.data_dir, temp_pdf.parent.name)
 
     def reprocess_document(
         self, sag: SagClient, engine: str, source_id: str, document_id: str, actor: str,
         *, confirmation_token: str | None = None,
     ) -> dict:
+        ocr_job_id = extract_ocr_job_id(document_id)
+        if ocr_job_id is not None:
+            with self._source_operation(source_id):
+                job = self.ocr_store.get(engine, source_id, ocr_job_id)
+                if job is None:
+                    raise BizError(404, "KB_DOCUMENT_NOT_FOUND", "所选 OCR 任务不存在，请刷新后重试")
+                if job.status != "failed":
+                    raise BizError(409, "KB_DOCUMENT_NOT_FAILED", "仅处理失败的 OCR 任务支持重试解析")
+                if job.replace_document_id:
+                    self._check_replacement(engine, source_id, job.replace_document_id, exclude_ocr_job_id=ocr_job_id)
+                if not job.uploaded_document_id:
+                    if not self.settings.read().has_ocr:
+                        raise BizError(400, "KB_OCR_UNCONFIGURED", "当前未配置 OCR 视觉模型，请先配置后再重试")
+                    job_dir = ocr_job_dir(self.repository.state.data_dir, ocr_job_id)
+                    if not (job_dir / "source.jpg").is_file() and not (job_dir / "source.pdf").is_file():
+                        raise BizError(409, "KB_OCR_SOURCE_MISSING", "临时原件已清理，请删除该记录后重新上传")
+                claimed = self.ocr_store.claim_retry(engine, source_id, ocr_job_id)
+                if claimed is None:
+                    raise BizError(409, "KB_DOCUMENT_STATE_CHANGED", "该 OCR 任务状态已变化或已被清理，请刷新后重试")
+                try:
+                    self._enqueue_ocr_job(claimed)
+                except Exception:
+                    self.ocr_store.update_state(ocr_job_id, status="failed", error=job.error)
+                    raise
+                self.audit(
+                    actor, "kb.document.reprocess", source_id,
+                    filename=job.orig_filename, document_id=document_id, ocr_job_id=ocr_job_id,
+                )
+                return {"id": ocr_job_id, "status": "queued", "error": None}
         token = (confirmation_token or "").strip() or None
         with self._source_operation(source_id):
             self._check_replacement(engine, source_id, document_id)
@@ -291,13 +659,33 @@ class KnowledgeManagement:
             return job_view(job)
 
     def replace_document(self, sag: SagClient, engine: str, source_id: str, document_id: str,
-                         filename: str, stream: BinaryIO, actor: str) -> dict:
+                         filename: str, stream: BinaryIO, actor: str, *, ocr_mode: str = "ocr") -> dict:
+        if extract_ocr_job_id(document_id) is not None:
+            raise BizError(409, "KB_OCR_REPLACE_UNSUPPORTED", "OCR 预处理记录请直接「重试解析」或删除后重新上传")
         with self._source_operation(source_id):
             self._check_replacement(engine, source_id, document_id)
             old = sag.document(source_id, document_id)
             if old.get("status") in DELETING:
                 raise BizError(409, "KB_DOCUMENT_DELETING", "旧文档正在删除，无法替换")
-            document = sag.upload_document(source_id, filename, stream)
+            ocr_job, temp_pdf = self._prepare_ocr_job(
+                engine, source_id, filename, stream, actor, ocr_mode=ocr_mode, replace_document_id=document_id,
+            )
+            if ocr_job is not None:
+                try:
+                    self._enqueue_ocr_job(ocr_job)
+                except Exception:
+                    self.ocr_store.delete(ocr_job.job_id)
+                    raise
+                return ocr_job_document_view(ocr_job)
+            try:
+                if temp_pdf is not None:
+                    with temp_pdf.open("rb") as pdf_fh:
+                        document = sag.upload_document(source_id, filename, pdf_fh)
+                else:
+                    document = sag.upload_document(source_id, filename, stream)
+            finally:
+                if temp_pdf is not None:
+                    remove_job_dir(self.repository.state.data_dir, temp_pdf.parent.name)
             if document["id"] == document_id or document["source_id"] != source_id:
                 raise BizError(502, "KB_SAG_INVALID_DOCUMENT", "SAG 未返回独立的新文档，原文档已保留")
             operation = Operation(engine, source_id, document_id, actor, filename, document["id"])
@@ -311,6 +699,18 @@ class KnowledgeManagement:
             return document_view(document)
 
     def delete_document(self, sag: SagClient, engine: str, source_id: str, document_id: str, actor: str) -> dict:
+        ocr_job_id = extract_ocr_job_id(document_id)
+        if ocr_job_id is not None:
+            with self._source_operation(source_id):
+                job = self.ocr_store.get(engine, source_id, ocr_job_id)
+                if job is None:
+                    raise BizError(404, "KB_DOCUMENT_NOT_FOUND", "所选 OCR 任务不存在，请刷新后重试")
+                with self._operations_lock:
+                    if ocr_job_id in self._ocr_active_jobs:
+                        raise BizError(409, "KB_OCR_RUNNING", "该文档正在 OCR 解析中，请稍候完成后再删除")
+                self.ocr_store.delete(ocr_job_id)
+                self.audit(actor, "kb.document.delete", source_id, filename=job.orig_filename, document_id=document_id)
+                return {"id": ocr_job_id, "status": "succeeded", "error": None}
         with self._source_operation(source_id):
             self._check_replacement(engine, source_id, document_id)
             document = next((item for item in sag.document_list(source_id)
@@ -322,12 +722,21 @@ class KnowledgeManagement:
             self.audit(actor, "kb.document.delete", source_id, filename=document["filename"], document_id=document_id)
             return job_view(job)
 
-    def _check_replacement(self, engine: str, source_id: str, document_id: str) -> None:
+    def _check_replacement(
+        self, engine: str, source_id: str, document_id: str, *, exclude_ocr_job_id: str | None = None,
+    ) -> None:
         active = [item for item in self.store.operations(engine, source_id) if not item.error]
         if any(not item.document_id for item in active):
             raise BizError(409, "KB_SOURCE_DELETING", "信源正在删除，无法继续维护文档")
         if any(document_id in {item.document_id, item.new_document_id} for item in active):
             raise BizError(409, "KB_REPLACEMENT_PENDING", "该文档的替换任务尚未完成")
+        if any(
+            job.replace_document_id == document_id
+            and job.status != "failed"
+            and job.job_id != exclude_ocr_job_id
+            for job in self.ocr_store.list_jobs(engine, source_id)
+        ):
+            raise BizError(409, "KB_REPLACEMENT_PENDING", "该文档的 OCR 替换任务正在处理中")
 
     def _finish_job(self, operation: Operation, job: dict) -> None:
         if job["status"] == "succeeded":
@@ -336,6 +745,7 @@ class KnowledgeManagement:
                 self._ready_signatures.pop((operation.engine_key, operation.source_id), None)
                 with self._operations_lock:
                     self._watched_documents.pop((operation.engine_key, operation.source_id), None)
+                self.ocr_store.delete_for_source(operation.engine_key, operation.source_id)
             self.invalidate_sources(operation.source_id)
         elif job["status"] in {"failed", "paused"}:
             message = "旧文档删除未完成，新旧文档均保留" if operation.document_id else "SAG 信源清理未完成"
@@ -424,8 +834,20 @@ class KnowledgeManagement:
                         except (httpx.HTTPError, ValueError, KeyError):
                             logger.warning("知识库文档状态暂未同步，稍后重试")
 
+    def _recover_interrupted_ocr_jobs(self) -> None:
+        config = self.config()
+        if not valid_api_url(config.api_url):
+            return
+        try:
+            recovered = self.ocr_store.fail_interrupted_jobs(self.engine_key(config))
+            if recovered:
+                logger.info("已恢复上次中断的知识库 OCR 任务数量=%d", recovered)
+        except Exception:
+            logger.exception("恢复中断的知识库 OCR 任务失败")
+
     @asynccontextmanager
     async def lifespan(self, _app):
+        await asyncio.to_thread(self._recover_interrupted_ocr_jobs)
         stop = asyncio.Event()
 
         async def run():
@@ -444,3 +866,7 @@ class KnowledgeManagement:
         finally:
             stop.set()
             await task
+            with self._operations_lock:
+                self._ocr_closing = True
+            self._ocr_stop.set()
+            await asyncio.to_thread(self._ocr_executor.shutdown, wait=True, cancel_futures=True)
