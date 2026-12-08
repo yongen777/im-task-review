@@ -900,7 +900,8 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
             data = await request.json()
             if not isinstance(data, dict):
                 raise ValueError
-            revision, fields, note = data.get("revision"), data.get("fields"), data.get("note")
+            revision, fields = data.get("revision"), data.get("fields")
+            note = "" if data.get("note") is None else data.get("note")
             retained, refs = data.get("retained_refs"), data.get("refs")
             if (not isinstance(revision, str) or not isinstance(fields, dict) or not isinstance(note, str)
                     or any(not isinstance(items, list) or len(items) > 20

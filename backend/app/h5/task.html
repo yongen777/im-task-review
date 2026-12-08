@@ -1305,7 +1305,7 @@
         /* 字段 + 文字说明 + 多附件一起提交（文字说明走 note，图片/文件走 refs） */
         payload = { fields: fieldsObj, refs: uploadedRefs, file_ref: uploadedRefs[0] || "" };
         const noteEl = document.getElementById("noteInput");
-        const note = noteEl ? noteEl.value : undefined;
+        const note = noteEl ? noteEl.value : (editing ? "" : undefined);
         /* 2026-10-30 用户口径：管理员选了什么，用户就必须完成什么 —— 缺什么先在这里提示，
            不要让用户点完提交才看到服务端报错（服务端同样有硬校验兜底）。 */
         for (const f of h5Schema) {

@@ -201,3 +201,54 @@ def test_owner_replaces_submission_without_changing_status_or_completion(ctx):
     state.upsert_delivery_target(other_phone, 'another_activated_member')
     other_headers = {'Authorization': 'Bearer ' + portal.issue(other_phone, 'zdxlz')}
     assert owner.post('/api/h5/portal/history-open', headers=other_headers, json={'instance_id': iid}).status_code == 404
+
+
+def test_h5_save_edit_allows_omitted_note_for_non_text_template(ctx):
+    state, _, _, _, owner, _, template, instance = ctx
+    # 不含 text 模块的表单+图片任务（复现 2026-12-08 线上 save-edit 缺 note 报 400）
+    tid = template['template_id']
+    iid = instance['id']
+    spec = dict(template.get('spec') or {})
+    spec['upload_modules'] = ['fields', 'image']
+    state.update_template(tid, {'need_review': False, 'spec': spec})
+
+    raw = state.issue_h5_token(instance['phone'], tid, instance['period_key'], iid)
+    up1 = owner.post('/api/h5/task/upload', headers={'X-H5-Token': raw}, files={'file': ('初版.png', PNG, 'image/png')})
+    assert up1.status_code == 200, up1.text
+    sub = owner.post('/api/h5/task/submit', json={
+        'token': raw, 'fields': {'qty': '10', 'summary': '初版'}, 'refs': [up1.json()['ref']],
+    })
+    assert sub.status_code == 200, sub.text
+
+    portal = PortalService(state)
+    portal_headers = {'Authorization': 'Bearer ' + portal.issue(instance['phone'], 'zdxlz')}
+    opened = owner.post('/api/h5/portal/history-open', headers=portal_headers, json={'instance_id': iid, 'edit': True})
+    assert opened.status_code == 200, opened.text
+    edit_token = opened.json()['url'].partition('#t=')[2].split('&', 1)[0]
+    edit_headers = {'Authorization': 'Bearer ' + edit_token}
+    detail = owner.post('/api/h5/task/info', json={'token': edit_token}).json()
+    up2 = owner.post('/api/h5/task/edit-upload', headers=edit_headers, files={'file': ('更正.png', PNG + b'v2', 'image/png')})
+    assert up2.status_code == 200, up2.text
+
+    # 非法类型 note 仍拦截 400
+    bad = owner.post('/api/h5/task/save-edit', headers=edit_headers, json={
+        'revision': detail['submission']['revision'],
+        'fields': {'qty': '12', 'summary': '更正'},
+        'note': 123,
+        'retained_refs': [],
+        'refs': [up2.json()['ref']],
+    })
+    assert bad.status_code == 400
+
+    # 省略 note（未勾选 text 模块且兼容未强刷旧版 H5 页面）必须保存成功
+    ok = owner.post('/api/h5/task/save-edit', headers=edit_headers, json={
+        'revision': detail['submission']['revision'],
+        'fields': {'qty': '12', 'summary': '更正'},
+        'retained_refs': [],
+        'refs': [up2.json()['ref']],
+    })
+    assert ok.status_code == 200, ok.text
+    saved = owner.get(f'/api/admin/instances/{iid}').json()['submission']
+    assert str(saved['form_values']['qty']) == '12'
+    assert [a['file_name'] for a in saved['attachments']] == ['更正.png']
+
