@@ -44,12 +44,12 @@ interface KnowledgeSource {
   deletion_job?: { id: string; status: string; error: string | null } | null;
 }
 
-const defaultScope: SourceScope = { mode: 'all_except', departments: [], members: [] };
+const defaultScope: SourceScope = { mode: 'allow_only', departments: [], members: [] };
 const input = 'w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800';
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 disabled:opacity-50';
 const primary = 'inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50';
 const panel = 'min-w-0 space-y-4 rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xs';
-const scopeNames: Record<ScopeMode, string> = { all_except: '默认全员可查', allow_only: '仅所选对象可查' };
+const scopeNames: Record<ScopeMode, string> = { all_except: '全员可查', allow_only: '仅所选对象可查' };
 const unavailableSource = new Set(['deleting', 'delete_failed']);
 const sourceStatuses: Record<string, string> = { paused: '已暂停', error: '异常', deleting: '删除中', delete_failed: '删除失败' };
 
@@ -428,9 +428,18 @@ export function KnowledgeBotView() {
                     </button>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs text-slate-600">{source.document_count ?? '—'} 个文档</span>
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                        {scopeNames[(data.scopes[source.id] ?? defaultScope).mode]}
-                      </span>
+                      {(() => {
+                        const sourceScope = data.scopes[source.id] ?? defaultScope;
+                        const emptyAllowOnly = sourceScope.mode === 'allow_only'
+                          && !sourceScope.departments.length && !sourceScope.members.length;
+                        return (
+                          <span className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                            emptyAllowOnly ? 'bg-amber-50 text-amber-800' : 'bg-slate-100 text-slate-600'
+                          }`}>
+                            {emptyAllowOnly ? '未授权（无人可查）' : scopeNames[sourceScope.mode]}
+                          </span>
+                        );
+                      })()}
                       {sourceStatuses[source.status] && <span className="text-xs text-amber-800">{sourceStatuses[source.status]}</span>}
                     </div>
                     <div className="flex flex-wrap gap-2">
@@ -469,7 +478,7 @@ export function KnowledgeBotView() {
                   <span>范围模式</span>
                   <select autoFocus className={input} value={scope.mode} disabled={scopeSaving || busy}
                     onChange={event => setDraft({ ...scope, mode: event.target.value as ScopeMode })}>
-                    <option value="all_except">默认全员可查，可排除指定部门或成员</option>
+                    <option value="all_except">全员可查，可排除指定部门或成员</option>
                     <option value="allow_only">仅所选部门或成员可查</option>
                   </select>
                 </label>
@@ -524,7 +533,7 @@ export function KnowledgeBotView() {
               <textarea rows={3} className={input} disabled={sourceSaving} value={editor.description}
                 onChange={event => setEditor({ ...editor, description: event.target.value })} />
             </label>
-            {!editor.id && <p className="text-xs text-slate-500">新信源默认全员可查，可在范围设置中调整。</p>}
+            {!editor.id && <p className="text-xs text-slate-500">新信源默认仅所选部门或成员可查（初始为空，任何员工不可查），创建后请在范围设置中配置授权。</p>}
             {sourceError && <p role="alert" className="text-sm text-rose-700">{sourceError}</p>}
             <div className="flex justify-end gap-2">
               <button type="button" className={button} disabled={sourceSaving} onClick={() => { setSourceError(''); setEditor(null); }}>取消</button>

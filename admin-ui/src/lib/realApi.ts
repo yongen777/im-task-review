@@ -66,10 +66,20 @@ const dataKeysCache = new Map<string, Array<{ key: string; label: string; unit: 
 /* ---------- 基础请求 ---------- */
 export class ApiRequestError extends Error {
   readonly issues?: import('./types').VariableNoticeIssue[];
+  readonly code?: string;
+  readonly status?: number;
+  readonly data?: any;
 
-  constructor(message: string, issues?: import('./types').VariableNoticeIssue[]) {
+  constructor(
+    message: string,
+    issues?: import('./types').VariableNoticeIssue[],
+    extra?: { code?: string; status?: number; data?: any },
+  ) {
     super(message);
     this.issues = issues;
+    this.code = extra?.code;
+    this.status = extra?.status;
+    this.data = extra?.data;
   }
 }
 
@@ -95,7 +105,11 @@ async function readJson(response: Response) {
 }
 
 function responseError(response: Response, data: any) {
-  return new ApiRequestError(data?.message || data?.error?.message || responseMessage(response.status), data?.issues);
+  return new ApiRequestError(
+    data?.message || data?.error?.message || responseMessage(response.status),
+    data?.issues,
+    { code: data?.code || data?.error?.code, status: response.status, data },
+  );
 }
 
 async function request<T>(url: string, options: RequestOptions, read: (response: Response) => Promise<T>): Promise<T> {

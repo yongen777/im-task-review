@@ -154,6 +154,7 @@ def test_signed_callback_ack_dedup_async_and_transport_isolation(config, store, 
     monkeypatch.setenv("IMT_ALLOW_PLAIN_EVENT", "1")
     role = store.create_role("量密专属")
     add_member(store, role["role_id"], "13800000001", "union-test", external_type="union_id")
+    KnowledgeBotStore(store).replace_scope("s1", "all_except", [], [], "admin")
 
     public, admin, _, main_channel = create_apps(config, store)
     try:
@@ -372,7 +373,7 @@ def test_storage_locks_concurrent_calls_and_commits_before_return(store):
             claims = [workers.submit(claim), workers.submit(claim)]
             authorization = workers.submit(access)
             assert sorted(claim.result(timeout=5) for claim in claims) == [False, True]
-            assert authorization.result(timeout=5) == ["s1", "new"]
+            assert authorization.result(timeout=5) == ["s1"]
             assert read_from_new_connection()["event_hash"] == event_hash
 
 
@@ -393,6 +394,7 @@ def test_permission_denial_and_sag_failure_each_send_one_safe_reply(config, stor
     public, _, _, main_channel = create_apps(config, store)
     role = store.create_role("已授权")
     add_member(store, role["role_id"], "13800000001", "user-test")
+    KnowledgeBotStore(store).replace_scope("s1", "all_except", [], [], "admin")
     try:
         with TestClient(public) as client:
             assert post_event(client, config.kb, "deny", user="unknown").status_code == 200
@@ -433,6 +435,9 @@ def test_agent_reply_formats_only_actual_citations_and_denies_out_of_scope(confi
     monkeypatch.setattr(SagClient, "citation_documents", filenames)
     role = store.create_role("跨两个信源")
     add_member(store, role["role_id"], "13800000001", "user-test")
+    repo = KnowledgeBotStore(store)
+    repo.replace_scope("s1", "all_except", [], [], "admin")
+    repo.replace_scope("s2", "all_except", [], [], "admin")
     sent = []
     monkeypatch.setattr(ZdxlzChannel, "send_text", lambda self, user, text, *args, **kwargs: (
         sent.append(text) or SendResult(True, "sent")
@@ -609,7 +614,7 @@ def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
             assert {node["name"] for node in company["children"]} == {"办公组", "办公组二", "其他组"}
             assert next(node for node in company["children"] if node["name"] == "办公组")["count"] == 2
             assert repo.allowed_sources(repo.member("picked", ""), ["private"]) == []
-            assert allowed("child") == ["s1", "private", "deny-all", "untouched"]
+            assert allowed("child") == ["private"]
             assert client.put(ADMIN + "/scope", json={"source_id": "s1", "mode": "allow_only"}).status_code == 403
             assert client.post(ADMIN + "/config", json={"enabled": False}).status_code == 403
             assert client.post(ADMIN + "/test", json={}).status_code == 403
@@ -636,19 +641,20 @@ def test_super_admin_overview_scope_and_csrf(config, store, monkeypatch):
             ]
             assert repo.scope("private")["departments"][0]["dept_id"] == "dept-1"
             for user in ("direct", "child", "picked"):
-                assert allowed(user) == ["private", "untouched"]
+                assert allowed(user) == ["private"]
             for user in ("similar", "same-name"):
-                assert allowed(user) == ["s1", "untouched"]
+                assert allowed(user) == ["s1"]
             assert any(row["action"] == "kb.scope.replace" for row in store.list_audit_logs())
     finally:
         channel.close()
 
 
-def test_new_catalog_source_is_accessible_and_revocation_applies_before_reply(config, store, monkeypatch):
+def test_new_catalog_source_is_denied_by_default_and_revocation_applies_before_reply(config, store, monkeypatch):
     role = store.create_role("普通成员")
     add_member(store, role["role_id"], "13800000001", "user-test")
     catalog, searched, replies = ["initial"], [], []
     repo = KnowledgeBotStore(store)
+    repo.replace_scope("initial", "all_except", [], [], "admin")
     monkeypatch.setattr("app.kb.bot._SOURCE_CACHE_SECONDS", 0)
     monkeypatch.setattr(SagClient, "sources", lambda _: sources(*catalog))
 
@@ -669,13 +675,16 @@ def test_new_catalog_source_is_accessible_and_revocation_applies_before_reply(co
         with TestClient(public) as web:
             assert post_event(web, config.kb).status_code == 200
             wait_for(lambda: len(replies) == 1)
+            # 未显式授权的新信源默认不可查
             catalog.append("future")
-            assert post_event(web, config.kb, "Q2").status_code == 200
+            assert post_event(web, config.kb, "Q2", question="未授权新信源探测").status_code == 200
             wait_for(lambda: len(replies) == 2)
-            assert repo.scopes() == {}
+            assert "future" not in repo.scopes()
+            # 显式授权后可查，且查询中途撤权在发送前立刻拦截
+            repo.replace_scope("future", "all_except", [], [], "admin")
             assert post_event(web, config.kb, "Q3", question="撤权").status_code == 200
             wait_for(lambda: len(replies) == 3)
-            assert searched == [["initial"], ["initial", "future"], ["initial", "future"]]
+            assert searched == [["initial"], ["initial"], ["initial", "future"]]
             assert replies[:2] == ["合成问答", "合成问答"]
             assert "尚未开通" in replies[2]
     finally:

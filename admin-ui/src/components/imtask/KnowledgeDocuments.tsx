@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowUpFromLine, FileText, RefreshCw, Search } from 'lucide-react';
-import { api, plainError } from '../../lib/api';
+import { ApiRequestError, api, plainError } from '../../lib/api';
 import { useToast } from '../../lib/toast';
 
 export interface KnowledgeUploadLimits {
@@ -17,6 +17,7 @@ interface KnowledgeDocument {
   event_count: number | null;
   updated_at: string | null;
   progress: number | null;
+  processing_stage: string | null;
   error: string | null;
   warning: string | null;
   deletion_job: { error: string | null } | null;
@@ -131,10 +132,35 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
   }
 
   async function upload(files: File[]) {
-    if (!files.length || action) return;
+    if (!files.length || action || loading) return;
+    if (loadError) {
+      setIssues(['请先刷新文档列表后再上传，以便核对是否存在同名文档']);
+      return;
+    }
     const validation = validate(files);
     setIssues(validation);
     if (validation.length) return;
+    const normalizeName = (name: string) => name.replace(/\\/g, '/').split('/').pop()?.trim().toLowerCase() ?? '';
+    const existingNames = new Set(
+      documents.filter(doc => doc.status !== 'deleting').map(doc => normalizeName(doc.filename)),
+    );
+    const seenInBatch = new Set<string>();
+    const existingDupes: string[] = [];
+    const batchDupes: string[] = [];
+    for (const file of files) {
+      const key = normalizeName(file.name);
+      if (existingNames.has(key) && !existingDupes.includes(file.name)) existingDupes.push(file.name);
+      if (seenInBatch.has(key) && !batchDupes.includes(file.name)) batchDupes.push(file.name);
+      seenInBatch.add(key);
+    }
+    if (existingDupes.length || batchDupes.length) {
+      const formatNames = (names: string[]) => names.slice(0, 3).map(name => `「${name}」`).join('、')
+        + (names.length > 3 ? ` 等 ${names.length} 个文件` : '');
+      const hints: string[] = [];
+      if (existingDupes.length) hints.push(`当前信源已存在同名文档 ${formatNames(existingDupes)}（如需更新原文档建议使用对应行的「替换更新」）`);
+      if (batchDupes.length) hints.push(`本次选择的待上传文件中包含同名文件 ${formatNames(batchDupes)}`);
+      if (!window.confirm(`${hints.join('；')}。直接上传会新增重复文件，是否仍继续上传？`)) return;
+    }
     setAction('正在上传…');
     const errors: string[] = [];
     let accepted = 0;
@@ -183,6 +209,38 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
     }
   }
 
+  async function reprocessDocument(doc: KnowledgeDocument) {
+    if (action) return;
+    setIssues([]);
+    setAction('正在提交重试解析…');
+    try {
+      await api.post(`${path}/${encodeURIComponent(doc.id)}/reprocess`, {});
+      toast.success(`已重新提交「${doc.filename}」解析任务`);
+    } catch (err) {
+      const apiErr = err instanceof ApiRequestError ? err : null;
+      const token = apiErr?.code === 'KB_DOCUMENT_RESTART_REQUIRED'
+        ? (apiErr.data?.confirmation_token || apiErr.data?.error?.confirmation_token || '')
+        : '';
+      if (token) {
+        if (!window.confirm(`${plainError(apiErr!.message)}\n\n是否确认从头重新解析「${doc.filename}」？`)) {
+          return;
+        }
+        try {
+          await api.post(`${path}/${encodeURIComponent(doc.id)}/reprocess`, { confirmation_token: token });
+          toast.success(`已确认并重新提交「${doc.filename}」解析任务`);
+          return;
+        } catch (confirmErr) {
+          setIssues([plainError((confirmErr as Error).message)]);
+          return;
+        }
+      }
+      setIssues([plainError((err as Error).message)]);
+    } finally {
+      await load(true);
+      setAction('');
+    }
+  }
+
   async function deleteDocument(doc: KnowledgeDocument) {
     if (!window.confirm(`确认删除「${doc.filename}」及其索引？删除会影响知识库查询结果。`)) return;
     setIssues([]);
@@ -222,10 +280,10 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
         replaceTarget.current = null;
         if (file && target) void replaceDocument(target, file);
       }} />
-      <button type="button" disabled={!!action} onClick={() => uploadInput.current?.click()}
-        onDragOver={event => { event.preventDefault(); if (!action) setDragging(true); }}
+      <button type="button" disabled={!!action || loading} onClick={() => uploadInput.current?.click()}
+        onDragOver={event => { event.preventDefault(); if (!action && !loading) setDragging(true); }}
         onDragLeave={() => setDragging(false)}
-        onDrop={event => { event.preventDefault(); setDragging(false); void upload(Array.from(event.dataTransfer.files)); }}
+        onDrop={event => { event.preventDefault(); setDragging(false); if (!action && !loading) void upload(Array.from(event.dataTransfer.files)); }}
         className={`flex w-full flex-col items-center gap-2 rounded-lg border border-dashed px-4 py-5 text-slate-700 disabled:opacity-50 ${dragging ? 'border-blue-500 bg-blue-50' : 'border-slate-300 bg-slate-50 hover:border-blue-400'}`}>
         <ArrowUpFromLine className="h-5 w-5 text-blue-700" />
         <span className="text-sm font-semibold">拖放文件到这里，或点击上传</span>
@@ -282,6 +340,12 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
                     <td className="whitespace-nowrap px-3 py-3 text-slate-600">{doc.chunk_count ?? '—'} / {doc.event_count ?? '—'}</td>
                     <td className="whitespace-nowrap px-3 py-3 text-slate-600">{documentTime(doc.updated_at)}</td>
                     <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                      {(doc.status === 'failed' || (doc.status === 'paused' && doc.processing_stage === 'waiting_confirmation')) && (
+                        <button type="button" className={`${actionClass} mr-2 border-blue-200 text-blue-700 hover:bg-blue-50`}
+                          disabled={disabled} onClick={() => void reprocessDocument(doc)}>
+                          {doc.status === 'paused' ? '确认重解析' : '重试解析'}
+                        </button>
+                      )}
                       <button type="button" className={actionClass} disabled={disabled || doc.status === 'delete_failed'}
                         onClick={() => { replaceTarget.current = doc; replaceInput.current?.click(); }}>替换更新</button>
                       <button type="button" className={`${actionClass} ml-2 text-rose-700`}

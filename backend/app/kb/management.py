@@ -24,6 +24,7 @@ UPLOAD_EXTENSIONS = (".md", ".txt", ".docx", ".pptx", ".xlsx", ".xls", ".csv", "
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_BATCH_FILES = 5
 DELETING = {"deleting", "delete_failed"}
+_PROGRESSING_DOC_STATUSES = {"pending", "processing", "loading", "extracting", "pausing"}
 _PDF_WARNING = "未提取到有效文字，疑似纯图片扫描件。请转为文字版或 Word 后重传。"
 
 
@@ -61,6 +62,32 @@ def document_view(document: dict, operation: Operation | None = None) -> dict:
     return result
 
 
+class DocumentRestartRequired(BizError):
+    def __init__(self, message: str, *, confirmation_token: str = "", restart_reason: str = "") -> None:
+        super().__init__(409, "KB_DOCUMENT_RESTART_REQUIRED", message)
+        self.confirmation_token = confirmation_token
+        self.restart_reason = restart_reason
+
+
+def _restart_required_error(error: httpx.HTTPStatusError) -> DocumentRestartRequired | None:
+    if error.response.status_code != 409:
+        return None
+    try:
+        payload = error.response.json().get("error")
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("code") != "document_restart_required":
+        return None
+    message = payload.get("message")
+    token = payload.get("confirmation_token")
+    reason = payload.get("restart_reason")
+    return DocumentRestartRequired(
+        message[:300] if isinstance(message, str) and message else "文档旧断点无法沿用，请确认重新处理文档",
+        confirmation_token=token if isinstance(token, str) else "",
+        restart_reason=reason if isinstance(reason, str) else "",
+    )
+
+
 def upstream_error(error: httpx.HTTPError) -> BizError:
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
@@ -89,7 +116,8 @@ class KnowledgeManagement:
         self.startup = startup
         self._operations_lock = Condition()
         self._active_sources: set[str] = set()
-        self._ready_signatures: dict[tuple[str, str], frozenset[tuple[str, str]]] = {}
+        self._ready_signatures: dict[tuple[str, str], frozenset[tuple[str, str, int | None]]] = {}
+        self._watched_documents: dict[tuple[str, str], set[str]] = {}
 
     @contextmanager
     def _source_operation(self, source_id: str):
@@ -167,27 +195,100 @@ class KnowledgeManagement:
     def documents(self, sag: SagClient, engine: str, source_id: str) -> list[dict]:
         with self._source_operation(source_id):
             items = sag.document_list(source_id)
-            self._observe_ready_documents(engine, source_id, items)
+            self._sync_document_states(engine, source_id, items)
             operations = {operation.document_id: operation for operation in self.store.operations(engine, source_id)}
         return [document_view(item, operations.get(item["id"])) for item in items if item["source_id"] == source_id]
 
-    def _observe_ready_documents(self, engine: str, source_id: str, items: list[dict]) -> None:
+    def _watch_document(self, engine: str, source_id: str, document_id: str) -> None:
+        if not document_id:
+            return
+        with self._operations_lock:
+            self._watched_documents.setdefault((engine, source_id), set()).add(document_id)
+
+    def _observe_ready_documents(self, engine: str, source_id: str, items: list[dict]) -> bool:
         key = (engine, source_id)
         signature = frozenset(
-            (item["id"], str(item.get("updated_at") or ""))
+            (item["id"], str(item.get("updated_at") or ""), item.get("chunk_count"))
             for item in items if item["source_id"] == source_id and item["status"] == "ready"
         )
         previous = self._ready_signatures.get(key)
         self._ready_signatures[key] = signature
         if previous != signature and (previous is not None or signature):
             self.invalidate_sources(source_id)
+            return True
+        return False
 
-    def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str) -> dict:
+    def _sync_document_states(self, engine: str, source_id: str, items: list[dict]) -> None:
+        key = (engine, source_id)
+        source_items = {item["id"]: item for item in items if item["source_id"] == source_id}
+        invalidated = self._observe_ready_documents(engine, source_id, items)
+        ready_watched = False
+        with self._operations_lock:
+            watched = self._watched_documents.get(key)
+            if watched:
+                remaining: set[str] = set()
+                for doc_id in watched:
+                    doc = source_items.get(doc_id)
+                    if doc is None:
+                        continue
+                    if doc.get("status") in _PROGRESSING_DOC_STATUSES:
+                        remaining.add(doc_id)
+                    elif doc.get("status") == "ready":
+                        ready_watched = True
+                if remaining:
+                    self._watched_documents[key] = remaining
+                else:
+                    self._watched_documents.pop(key, None)
+            active_docs = {
+                doc_id for doc_id, doc in source_items.items()
+                if doc.get("status") in _PROGRESSING_DOC_STATUSES
+            }
+            if active_docs:
+                self._watched_documents.setdefault(key, set()).update(active_docs)
+        if ready_watched and not invalidated:
+            self.invalidate_sources(source_id)
+
+    def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str,
+               *, engine: str | None = None) -> dict:
+        resolved_engine = engine if engine is not None else self.engine_key(self.config())
         with self._source_operation(source_id):
             document = sag.upload_document(source_id, filename, stream)
+            if document.get("status") != "ready":
+                self._watch_document(resolved_engine, source_id, document["id"])
             self.invalidate_sources(source_id)
             self.audit(actor, "kb.document.upload", source_id, filename=filename, document_id=document["id"])
             return document_view(document)
+
+    def reprocess_document(
+        self, sag: SagClient, engine: str, source_id: str, document_id: str, actor: str,
+        *, confirmation_token: str | None = None,
+    ) -> dict:
+        token = (confirmation_token or "").strip() or None
+        with self._source_operation(source_id):
+            self._check_replacement(engine, source_id, document_id)
+            document = sag.document(source_id, document_id)
+            if document.get("id") != document_id or document.get("source_id") != source_id:
+                raise BizError(404, "KB_DOCUMENT_NOT_FOUND", "所选文档不存在，请刷新后重试")
+            status = document.get("status")
+            waiting_confirm = status == "paused" and document.get("processing_stage") == "waiting_confirmation"
+            if token is not None:
+                if not waiting_confirm:
+                    raise BizError(409, "KB_DOCUMENT_STATE_CHANGED", "文档状态已变化，无需确认重处理，请刷新后重试")
+            elif status != "failed" and not waiting_confirm:
+                raise BizError(409, "KB_DOCUMENT_NOT_FAILED", "仅处理失败或等待确认重处理的文档支持重试解析")
+            try:
+                job = sag.reprocess_document(source_id, document_id, confirmation_token=token)
+            except httpx.HTTPStatusError as exc:
+                restart = _restart_required_error(exc)
+                if restart is not None:
+                    raise restart from None
+                raise
+            self._watch_document(engine, source_id, document_id)
+            self.invalidate_sources(source_id)
+            self.audit(actor, "kb.document.reprocess", source_id,
+                       filename=document.get("filename", ""), document_id=document_id,
+                       confirmed=bool(token))
+            return job_view(job)
 
     def replace_document(self, sag: SagClient, engine: str, source_id: str, document_id: str,
                          filename: str, stream: BinaryIO, actor: str) -> dict:
@@ -233,6 +334,8 @@ class KnowledgeManagement:
             self.store.finish(operation)
             if not operation.document_id:
                 self._ready_signatures.pop((operation.engine_key, operation.source_id), None)
+                with self._operations_lock:
+                    self._watched_documents.pop((operation.engine_key, operation.source_id), None)
             self.invalidate_sources(operation.source_id)
         elif job["status"] in {"failed", "paused"}:
             message = "旧文档删除未完成，新旧文档均保留" if operation.document_id else "SAG 信源清理未完成"
@@ -286,7 +389,10 @@ class KnowledgeManagement:
         if not config.sag_user.strip() or not valid_api_url(config.api_url):
             return
         engine = self.engine_key(config)
-        sources = dict.fromkeys(item.source_id for item in self.store.operations(engine) if not item.error)
+        op_sources = [item.source_id for item in self.store.operations(engine) if not item.error]
+        with self._operations_lock:
+            watched_sources = [sid for (eng, sid), ids in self._watched_documents.items() if eng == engine and ids]
+        sources = dict.fromkeys([*op_sources, *watched_sources])
         if not sources:
             return
         with self.sag_for(config) as sag:
@@ -302,9 +408,19 @@ class KnowledgeManagement:
                             self._advance(sag, operation)
                         except (httpx.HTTPError, ValueError, KeyError):
                             logger.warning("知识库后台任务暂未同步，稍后重试")
-                    if operations and not deleting_source and self.bot is not None:
+                    with self._operations_lock:
+                        has_watched = bool(self._watched_documents.get((engine, source_id)))
+                    if not deleting_source and (has_watched or (operations and self.bot is not None)):
                         try:
-                            self._observe_ready_documents(engine, source_id, sag.document_list(source_id))
+                            self._sync_document_states(engine, source_id, sag.document_list(source_id))
+                        except httpx.HTTPStatusError as exc:
+                            if exc.response.status_code == 404:
+                                self._ready_signatures.pop((engine, source_id), None)
+                                with self._operations_lock:
+                                    self._watched_documents.pop((engine, source_id), None)
+                                self.invalidate_sources(source_id)
+                            else:
+                                logger.warning("知识库文档状态暂未同步，稍后重试")
                         except (httpx.HTTPError, ValueError, KeyError):
                             logger.warning("知识库文档状态暂未同步，稍后重试")
 

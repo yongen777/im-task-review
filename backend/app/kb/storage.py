@@ -53,7 +53,7 @@ class MemberScope:
 
 
 def _default_scope() -> dict:
-    return {"mode": "all_except", "departments": [], "members": []}
+    return {"mode": "allow_only", "departments": [], "members": []}
 
 
 def _decode_scope(row) -> dict:
@@ -159,6 +159,16 @@ class KnowledgeBotStore:
             })
             conn.commit()
 
+    def ensure_default_scope(self, source_id: str) -> None:
+        self.init_schema()
+        conn = self.state.conn
+        with self.state.lock, conn:
+            conn.execute(
+                "INSERT IGNORE INTO kb_source_scope(source_id, mode, departments, members) VALUES (?, 'allow_only', '[]', '[]')",
+                (source_id,),
+            )
+            conn.commit()
+
     def scope(self, source_id: str) -> dict:
         self.init_schema()
         conn = self.state.conn
@@ -250,7 +260,7 @@ class KnowledgeBotStore:
         for source_id in source_ids:
             scope = scopes.get(source_id)
             if scope is None:
-                allowed.append(source_id)
+                # 未配置授权范围的信源默认按最小权限 allow_only（空名单）拒绝访问。
                 continue
             matched = any(item["phone"] == member.phone for item in scope["members"]) or any(
                 department_path(item["path"]) in ancestors for item in scope["departments"]

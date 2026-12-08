@@ -155,6 +155,16 @@ class SagClient:
         finally:
             self.invalidate_meta(source_id)
 
+    def reprocess_document(
+        self, source_id: str, document_id: str, *, confirmation_token: str | None = None,
+    ) -> dict:
+        path = self._documents_path(source_id)
+        kwargs = {"json": {"confirmation_token": confirmation_token}} if confirmation_token else {}
+        try:
+            return self._request("POST", f"{path}/{quote(document_id, safe='')}/reprocess", timeout=15, **kwargs)
+        finally:
+            self.invalidate_meta(source_id)
+
     def delete_document(self, source_id: str, document_id: str) -> dict:
         path = self._documents_path(source_id)
         try:

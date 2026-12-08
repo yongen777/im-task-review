@@ -60,6 +60,7 @@ def test_kb_qa_logger_records_metrics_outcomes_and_toggle(tmp_path, monkeypatch)
         role = store.create_role("测试角色", platform="zdxlz", owner_id=1)
         store.add_role_member(role["role_id"], "13800000001", "张三", owner_id=1)
         store.upsert_delivery_target("13800000001", "u1", platform="zdxlz", external_type="user")
+        repo.replace_scope("s1", "all_except", [], [], "admin")
 
         sent: list[str] = []
         chan = ZdxlzChannel(cfg)
@@ -134,6 +135,7 @@ def test_kb_qa_logger_silent_fallback_never_breaks_qa(tmp_path):
         role = store.create_role("测试角色", platform="zdxlz", owner_id=1)
         store.add_role_member(role["role_id"], "13800000001", "张三", owner_id=1)
         store.upsert_delivery_target("13800000001", "u1", platform="zdxlz", external_type="user")
+        repo.replace_scope("s1", "all_except", [], [], "admin")
 
         sent: list[str] = []
         chan = ZdxlzChannel(cfg)

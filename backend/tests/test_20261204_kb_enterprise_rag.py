@@ -73,6 +73,8 @@ def env(tmp_path):
     store.add_role_member(role["role_id"], "13800000002", "李四", owner_id=1)
     store.upsert_delivery_target("13800000001", "u1", platform="zdxlz", external_type="user")
     store.upsert_delivery_target("13800000002", "u2", platform="zdxlz", external_type="user")
+    repo.replace_scope("s1", "all_except", [], [], "admin")
+    repo.replace_scope("s2", "all_except", [], [], "admin")
     try:
         yield cfg, store, repo, clock
     finally:

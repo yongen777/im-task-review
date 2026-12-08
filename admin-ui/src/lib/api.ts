@@ -1,7 +1,7 @@
 import { realApi, requestBlob } from './realApi';
 import { humanizeMessage } from './toast';
 
-export { getCsrfToken, setCsrfToken } from './realApi';
+export { ApiRequestError, getCsrfToken, setCsrfToken } from './realApi';
 
 export function plainError(raw: string): string {
   return humanizeMessage(raw, '操作未成功，请稍后重试');

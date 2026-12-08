@@ -7,6 +7,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Path, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -29,6 +30,10 @@ class SourceCreate(BaseModel):
 class SourceUpdate(BaseModel):
     name: SourceName | None = None
     description: str | None = None
+
+
+class DocumentReprocessRequest(BaseModel):
+    confirmation_token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None = None
 
 
 class _FileTooLarge(MultiPartException):
@@ -107,6 +112,23 @@ async def upload_files(request: Request, field: str, max_files: int):
 
 
 def _response(error: BizError):
+    if isinstance(error, kb.DocumentRestartRequired):
+        return JSONResponse(
+            status_code=error.status_code,
+            content={
+                "ok": False,
+                "code": error.code,
+                "message": error.message,
+                "confirmation_token": error.confirmation_token,
+                "restart_reason": error.restart_reason,
+                "error": {
+                    "code": error.code,
+                    "message": error.message,
+                    "confirmation_token": error.confirmation_token,
+                    "restart_reason": error.restart_reason,
+                },
+            },
+        )
     return error_response(error.status_code, error.code, error.message)
 
 
@@ -133,6 +155,7 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
 
         def create(sag, _engine):
             source = sag.create_source(body.name, body.description)
+            manager.repository.ensure_default_scope(source["id"])
             manager.invalidate_sources()
             manager.audit(session["username"], "kb.source.create", source["id"])
             return {"source": source}
@@ -177,11 +200,13 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
             return error
         try:
             async with upload_files(request, "files", kb.MAX_BATCH_FILES) as files:
-                def batch(sag, _engine):
+                def batch(sag, engine):
                     results = []
                     for filename, stream in files:
                         try:
-                            document = manager.upload(sag, source_id, filename, stream, session["username"])
+                            document = manager.upload(
+                                sag, source_id, filename, stream, session["username"], engine=engine,
+                            )
                             results.append({"filename": filename, "document": document})
                         except httpx.HTTPError as exc:
                             results.append({"filename": filename, "error": kb.upstream_error(exc).message})
@@ -209,6 +234,19 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
                 return await run_in_threadpool(invoke, replace)
         except BizError as exc:
             return _response(exc)
+
+    @router.post("/{source_id}/documents/{document_id}/reprocess", status_code=202)
+    def reprocess_document(
+        request: Request, source_id: ResourceId, document_id: ResourceId,
+        body: DocumentReprocessRequest | None = None,
+    ):
+        session, error = authorize(request, write=True)
+        if error is not None:
+            return error
+        token = body.confirmation_token if body is not None else None
+        return invoke(lambda sag, engine: {"job": manager.reprocess_document(
+            sag, engine, source_id, document_id, session["username"], confirmation_token=token,
+        )})
 
     @router.delete("/{source_id}/documents/{document_id}", status_code=202)
     def delete_document(request: Request, source_id: ResourceId, document_id: ResourceId):
