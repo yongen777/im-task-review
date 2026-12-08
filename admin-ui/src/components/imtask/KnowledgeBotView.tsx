@@ -21,7 +21,7 @@ interface BotConfig {
   enabled: boolean;
   running: boolean;
   restart_required: boolean;
-  fields: Array<{ key: string; label: string; secret: boolean; required: boolean; group?: 'channel' | 'model' | 'ocr' }>;
+  fields: Array<{ key: string; label: string; secret: boolean; required: boolean; group?: string }>;
   values: Record<string, string>;
 }
 
@@ -227,7 +227,7 @@ export function KnowledgeBotView() {
       setData(current => current && { ...current, config: response.config });
       setRestartRequired(response.restart_required);
       setPayload({});
-      toast.success(response.restart_required ? '机器人配置已加密保存（重启后生效）' : '机器人配置已加密保存（OCR 配置已即时生效）');
+      toast.success('机器人配置已加密保存');
       await refresh();
     } catch (err) {
       setConfigError(plainError((err as Error).message));
@@ -352,32 +352,6 @@ export function KnowledgeBotView() {
               <div className="grid gap-3 sm:grid-cols-2">
                 {config.fields.filter(field => !field.group || field.group === 'channel').map(configField)}
               </div>
-              {config.fields.some(field => field.group === 'model') && (
-                <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
-                  <div>
-                    <h4 className="text-xs font-bold text-slate-800">问答大模型与精排配置（可选，私有化通用）</h4>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      支持任意 OpenAI 兼容对话模型与标准 Rerank 接口。留空时自动平滑降级（无精排退回 SAG 粗排，无独立模型退回 SAG 默认问答）。
-                    </p>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {config.fields.filter(field => field.group === 'model').map(configField)}
-                  </div>
-                </div>
-              )}
-              {config.fields.some(field => field.group === 'ocr') && (
-                <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-4">
-                  <div>
-                    <h4 className="text-xs font-bold text-slate-800">扫描 PDF 与图片 OCR 配置（可选，OpenAI 视觉兼容）</h4>
-                    <p className="mt-0.5 text-xs text-slate-500">
-                      接口地址与密钥留空时自动复用上方问答模型端点与密钥；全部留空则自动降级原流程。保存后立即生效，无需重启。
-                    </p>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {config.fields.filter(field => field.group === 'ocr').map(configField)}
-                  </div>
-                </div>
-              )}
               <div className="flex flex-wrap items-end gap-2">
                 <label className="min-w-0 flex-1 space-y-1 text-sm font-medium text-slate-700">
                   <span>公网回调地址</span>

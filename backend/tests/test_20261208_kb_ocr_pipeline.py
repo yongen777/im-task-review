@@ -176,7 +176,9 @@ def test_ocr_markdown_cleaning_filename_and_image_normalization():
     assert "<!-- page: 3 -->" in merged
 
 
-def test_ocr_settings_encryption_reuse_key_url_binding_and_probe(config, store, monkeypatch):
+def test_ocr_settings_env_only_reuse_isolation_and_probe(config, store, monkeypatch):
+    from dataclasses import replace
+
     probed_models: list[tuple[str, str, str]] = []
 
     def fake_ocr_init(self, base_url, model, api_key="", *, timeout=45.0, max_retries=2, http=None):
@@ -190,6 +192,7 @@ def test_ocr_settings_encryption_reuse_key_url_binding_and_probe(config, store, 
     monkeypatch.setattr(VisionOcrClient, "ping", fake_ocr_ping)
     monkeypatch.setattr("app.kb.settings.ChatLlmClient.ping", lambda _self: True)
     monkeypatch.setattr("app.kb.settings.ZdxlzChannel.get_access_token", lambda _self: "tok")
+    monkeypatch.setattr("app.kb.settings.SagClient.sources", lambda _self: [])
 
     def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/api/v1")
@@ -197,53 +200,38 @@ def test_ocr_settings_encryption_reuse_key_url_binding_and_probe(config, store, 
             return httpx.Response(200, json=[])
         pytest.fail(f"unexpected SAG request: {request.method} {path}")
 
-    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, manager):
-        # 1. 只填 ocr_model + ocr_vl_model，留空 ocr_base_url/ocr_api_key -> 自动复用 llm 端点和密钥，且免重启热生效
-        resp = client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {"ocr_model": "qwen3.5-ocr", "ocr_vl_model": "qwen3-vl-plus"}},
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["restart_required"] is False
+    # 1. .env 只配置 ocr_model + ocr_vl_model，留空 ocr_base_url/ocr_api_key -> 自动复用 llm 端点和密钥
+    cfg_reuse = replace(config, kb=replace(config.kb, ocr_model="qwen3.5-ocr", ocr_vl_model="qwen3-vl-plus"))
+    with _managed_sag(cfg_reuse, store, monkeypatch, respond) as (client, headers, manager):
         saved = manager.settings.read()
         assert saved.has_ocr and saved.has_ocr_vl
         assert saved.effective_ocr_base_url == "https://llm.example.test/compatible-mode/v1"
         assert saved.effective_ocr_api_key == "sk-llm-secret"
 
-        # 2. overview 实时透出 ocr_enabled / ocr_vl_enabled
+        # 后台 overview 去工程化：仅展示 5 个基础字段，不暴露模型表单，同时透出 ocr_enabled
         overview = client.get(ADMIN).json()
+        assert [f["key"] for f in overview["config"]["fields"]] == [
+            "app_id", "app_secret", "verify_token", "encrypt_key", "sag_user",
+        ]
         assert overview["upload"]["ocr_enabled"] is True
         assert overview["upload"]["ocr_vl_enabled"] is True
 
-        # 3. 连通性测试探测两个视觉模型
+        # 测试连接仍完整探测全部 .env 模型
         probe = client.post(ADMIN + "/test", headers=headers, json={"payload": {}})
         assert probe.status_code == 200, probe.text
-        assert probe.json()["checks"]["ocr"] is True
+        assert probe.json()["checks"] == {"zdxlz": True, "sag": True, "llm": True, "ocr": True}
         assert [m for _, m, _ in probed_models] == ["qwen3.5-ocr", "qwen3-vl-plus"]
         assert all(k == "sk-llm-secret" for _, _, k in probed_models)
 
-        # 4. 独立配置 ocr_base_url + ocr_api_key，改 URL 不重填 Key 被拦（防 SSRF 泄漏）
-        resp2 = client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {
-                "ocr_base_url": "https://ocr.internal.test/v1",
-                "ocr_api_key": "sk-ocr-only",
-            }},
-        )
-        assert resp2.status_code == 200, resp2.text
-        assert manager.settings.read().effective_ocr_api_key == "sk-ocr-only"
-        blocked = client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {"ocr_base_url": "https://evil.test/v1"}},
-        )
-        assert blocked.status_code == 400
-        assert "API Key" in blocked.json()["message"]
+    # 2. 独立配置 ocr_base_url 时，绝不把 llm_api_key 泄漏给独立 OCR 地址
+    cfg_isolated = replace(config.kb, ocr_base_url="https://ocr.internal.test/v1", ocr_model="qwen3.5-ocr", ocr_api_key="")
+    assert cfg_isolated.effective_ocr_base_url == "https://ocr.internal.test/v1"
+    assert cfg_isolated.effective_ocr_api_key == ""
 
 
-def test_image_upload_async_ocr_vl_routing_and_cache_invalidation(config, store, monkeypatch):
+def test_image_upload_async_ocr_auto_vl_routing_fallback_and_cache_invalidation(config, store, monkeypatch):
+    from dataclasses import replace
+
     sag_docs: dict[str, dict] = {}
     uploaded_payloads: list[tuple[str, str]] = []
     ocr_calls: list[tuple[str, str]] = []
@@ -261,38 +249,34 @@ def test_image_upload_async_ocr_vl_routing_and_cache_invalidation(config, store,
             return httpx.Response(200, json=list(sag_docs.values()))
         if (request.method, path) == ("POST", "/sources/s1/documents"):
             raw = request.content.decode("utf-8", errors="ignore")
-            assert 'filename="审批流程图.md"' in raw
-            uploaded_payloads.append(("审批流程图.md", raw))
+            fname = "审批流程图.md" if 'filename="审批流程图.md"' in raw else "回退截图.md"
+            uploaded_payloads.append((fname, raw))
+            doc_id = f"sag-doc-{len(uploaded_payloads)}"
             doc = {
-                "id": "sag-doc-1", "source_id": "s1", "filename": "审批流程图.md",
+                "id": doc_id, "source_id": "s1", "filename": fname,
                 "status": "pending", "chunk_count": 0, "event_count": 0,
                 "updated_at": "2026-12-08T09:30:00Z",
             }
-            sag_docs["sag-doc-1"] = doc
+            sag_docs[doc_id] = doc
             return httpx.Response(201, json=doc)
         pytest.fail(f"unexpected SAG request: {request.method} {path}")
 
-    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, manager):
-        # 1. 未配 OCR 时上传图片给出明确中文提示
+    # 1. 未配 OCR 时上传图片给出明确中文提示
+    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, _manager):
         unconfigured = client.post(
             ADMIN + "/sources/s1/documents",
             headers=headers,
             files=[("files", ("审批流程图.png", _png_bytes(), "image/png"))],
         )
         assert unconfigured.status_code == 201
-        assert "未配置 OCR" in unconfigured.json()["results"][0]["error"]
+        assert "未启用图片 OCR" in unconfigured.json()["results"][0]["error"]
 
-        # 2. 配置双模型并带 ocr_mode=vl 上传图片 -> 立即返回 ocr_pending，后台异步走 qwen3-vl-plus
-        assert client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {"ocr_model": "qwen3.5-ocr", "ocr_vl_model": "qwen3-vl-plus"}},
-        ).status_code == 200
-
+    # 2. 双模型已配时：无感上传图片（无需传 ocr_mode）自动优先走 qwen3-vl-plus
+    cfg_both = replace(config, kb=replace(config.kb, ocr_model="qwen3.5-ocr", ocr_vl_model="qwen3-vl-plus"))
+    with _managed_sag(cfg_both, store, monkeypatch, respond) as (client, headers, manager):
         resp = client.post(
             ADMIN + "/sources/s1/documents",
             headers=headers,
-            data={"ocr_mode": "vl"},
             files=[("files", ("审批流程图.png", _png_bytes(), "image/png"))],
         )
         assert resp.status_code == 201, resp.text
@@ -301,13 +285,11 @@ def test_image_upload_async_ocr_vl_routing_and_cache_invalidation(config, store,
         assert item["status"] == "ocr_pending"
         assert item["ocr"]["target_filename"] == "审批流程图.md"
 
-        # 等待后台异步 OCR 完成并推入 SAG
         _wait_for(lambda: "sag-doc-1" in sag_docs)
         _wait_for(lambda: not manager.ocr_store.list_jobs(manager.engine_key(manager.config()), "s1"))
         assert ocr_calls == [("qwen3-vl-plus", "vl")]
         assert "# 审批流程图" in uploaded_payloads[0][1]
         assert "```markdown" not in uploaded_payloads[0][1]
-        # 临时目录已彻底清理
         job_id = item["id"].removeprefix("ocr_")
         assert not ocr_job_dir(store.data_dir, job_id).exists()
 
@@ -320,6 +302,19 @@ def test_image_upload_async_ocr_vl_routing_and_cache_invalidation(config, store,
         manager.reconcile()
         assert bot.kb_revision() > rev_before
         assert bot._cache.get("采购审批", ["s1"]) is None
+
+    # 3. 未配 ocr_vl_model 时：上传图片自动回退 ocr_model（qwen3.5-ocr）
+    cfg_ocr_only = replace(config, kb=replace(config.kb, ocr_model="qwen3.5-ocr", ocr_vl_model=""))
+    with _managed_sag(cfg_ocr_only, store, monkeypatch, respond) as (client, headers, manager):
+        resp2 = client.post(
+            ADMIN + "/sources/s1/documents",
+            headers=headers,
+            files=[("files", ("回退截图.png", _png_bytes(), "image/png"))],
+        )
+        assert resp2.status_code == 201, resp2.text
+        _wait_for(lambda: "sag-doc-2" in sag_docs)
+        _wait_for(lambda: not manager.ocr_store.list_jobs(manager.engine_key(manager.config()), "s1"))
+        assert ocr_calls[-1] == ("qwen3.5-ocr", "ocr")
 
 
 def test_pdf_auto_routing_text_direct_vs_scanned_multipage_retry_and_resume(config, store, monkeypatch):
@@ -367,13 +362,9 @@ def test_pdf_auto_routing_text_direct_vs_scanned_multipage_retry_and_resume(conf
             return httpx.Response(201, json=doc)
         pytest.fail(f"unexpected SAG request: {request.method} {path}")
 
-    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, manager):
-        assert client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {"ocr_model": "qwen3.5-ocr"}},
-        ).status_code == 200
-
+    from dataclasses import replace
+    cfg_ocr = replace(config, kb=replace(config.kb, ocr_model="qwen3.5-ocr", ocr_vl_model="qwen3-vl-plus"))
+    with _managed_sag(cfg_ocr, store, monkeypatch, respond) as (client, headers, manager):
         # 1. 文字版 PDF 直接推 SAG，0 次 OCR
         r_text = client.post(
             ADMIN + "/sources/s1/documents",
@@ -464,13 +455,9 @@ def test_ocr_replace_atomic_handoff_delete_and_retention_cleanup(config, store, 
             return httpx.Response(202, json={"id": "del-1", "status": "succeeded"})
         pytest.fail(f"unexpected SAG request: {request.method} {path}")
 
-    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, manager):
-        assert client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {"ocr_model": "qwen3.5-ocr"}},
-        ).status_code == 200
-
+    from dataclasses import replace
+    cfg_ocr = replace(config, kb=replace(config.kb, ocr_model="qwen3.5-ocr"))
+    with _managed_sag(cfg_ocr, store, monkeypatch, respond) as (client, headers, manager):
         # 1. 替换更新传图片 -> OCR 完成后自动衔接原子替换，新文档就绪后才删旧文档
         rep = client.post(
             ADMIN + "/sources/s1/documents/old-1/replace",
@@ -575,14 +562,11 @@ def test_ocr_retry_conflict_guard_uploaded_idempotency_and_engine_mismatch(confi
             return httpx.Response(200, json=list(sag_docs.values()))
         pytest.fail(f"unexpected SAG request: {request.method} {path}")
 
-    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, manager):
+    from dataclasses import replace
+    cfg_ocr = replace(config, kb=replace(config.kb, ocr_model="qwen3.5-ocr"))
+    with _managed_sag(cfg_ocr, store, monkeypatch, respond) as (client, headers, manager):
         engine = manager.engine_key(manager.config())
         ocr_store = manager.ocr_store
-        assert client.post(
-            ADMIN + "/config",
-            headers=headers,
-            json={"enabled": True, "payload": {"ocr_model": "qwen3.5-ocr"}},
-        ).status_code == 200
 
         # 1. P1-1：旧文档已有活跃替换 B 时，禁止重试失败的旧 OCR 替换 A
         from app.kb.management_store import Operation

@@ -300,10 +300,9 @@ class KnowledgeManagement:
 
     def _prepare_ocr_job(
         self, engine: str, source_id: str, filename: str, stream: BinaryIO, actor: str,
-        *, ocr_mode: str = "ocr", replace_document_id: str = "",
+        *, ocr_mode: str | None = None, replace_document_id: str = "",
     ) -> tuple[OcrJob | None, Path | None]:
-        """判断文件是否需要 OCR；需要时落盘并创建 OcrJob，否则返回 (None, 临时PDF路径或None)。"""
-        mode = ocr_mode if ocr_mode in OCR_MODES else "ocr"
+        """判断文件是否需要 OCR；独立图片自动优先走 ocr_vl_model（未配置回退 ocr_model），扫描版 PDF 固定走 ocr_model。"""
         ocr_cfg = self.settings.read()
         data_dir = self.repository.state.data_dir
 
@@ -311,8 +310,14 @@ class KnowledgeManagement:
             if not ocr_cfg.has_ocr:
                 raise BizError(
                     400, "KB_OCR_UNCONFIGURED",
-                    "当前未配置 OCR 视觉模型，请先在「机器人配置」中填写 OCR 模型后再上传图片",
+                    "当前未启用图片 OCR 解析，请在服务环境配置 OCR 模型后再上传图片",
                 )
+            resolved_mode = (
+                ocr_mode if ocr_mode in OCR_MODES
+                else ("vl" if ocr_cfg.has_ocr_vl else "ocr")
+            )
+            if resolved_mode == "vl" and not ocr_cfg.has_ocr_vl:
+                resolved_mode = "ocr"
             raw = stream.read(MAX_FILE_BYTES + 1)
             if len(raw) > MAX_FILE_BYTES:
                 raise BizError(413, "KB_FILE_TOO_LARGE", "图片文件超出上传上限")
@@ -332,7 +337,7 @@ class KnowledgeManagement:
                     actor=actor,
                     orig_filename=filename,
                     target_filename=target_markdown_filename(filename),
-                    ocr_mode=mode if ocr_cfg.has_ocr_vl else "ocr",
+                    ocr_mode=resolved_mode,
                     replace_document_id=replace_document_id,
                     status="ocr_pending",
                     total_pages=1,
@@ -570,7 +575,7 @@ class KnowledgeManagement:
                 shutil.rmtree(pages_dir, ignore_errors=True)
 
     def upload(self, sag: SagClient, source_id: str, filename: str, stream: BinaryIO, actor: str,
-               *, engine: str | None = None, ocr_mode: str = "ocr") -> dict:
+               *, engine: str | None = None, ocr_mode: str | None = None) -> dict:
         resolved_engine = engine if engine is not None else self.engine_key(self.config())
         ocr_job, temp_pdf = self._prepare_ocr_job(
             resolved_engine, source_id, filename, stream, actor, ocr_mode=ocr_mode,
@@ -659,7 +664,7 @@ class KnowledgeManagement:
             return job_view(job)
 
     def replace_document(self, sag: SagClient, engine: str, source_id: str, document_id: str,
-                         filename: str, stream: BinaryIO, actor: str, *, ocr_mode: str = "ocr") -> dict:
+                         filename: str, stream: BinaryIO, actor: str, *, ocr_mode: str | None = None) -> dict:
         if extract_ocr_job_id(document_id) is not None:
             raise BizError(409, "KB_OCR_REPLACE_UNSUPPORTED", "OCR 预处理记录请直接「重试解析」或删除后重新上传")
         with self._source_operation(source_id):

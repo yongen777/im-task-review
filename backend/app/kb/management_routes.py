@@ -93,13 +93,9 @@ async def upload_files(request: Request, field: str, max_files: int):
         if not parser.complete:
             raise BizError(400, "KB_INVALID_UPLOAD", "上传数据不完整，请重新选择文件")
         files = []
-        ocr_mode = "ocr"
         for key, uploaded in form.multi_items():
+            # 兼容升级窗口内未强刷旧页面的 ocr_mode 字段：静默忽略，统一走后端自动路由。
             if key == "ocr_mode" and isinstance(uploaded, str):
-                candidate_mode = uploaded.strip().lower()
-                if candidate_mode not in kb.OCR_MODES:
-                    raise BizError(400, "KB_INVALID_OCR_MODE", "不支持的 OCR 识别模式")
-                ocr_mode = candidate_mode
                 continue
             if key != field or not isinstance(uploaded, UploadFile) or not uploaded.filename or not uploaded.size:
                 raise BizError(400, "KB_INVALID_UPLOAD", "请上传非空文件")
@@ -113,7 +109,7 @@ async def upload_files(request: Request, field: str, max_files: int):
             files.append((filename, uploaded.file))
         if not files:
             raise BizError(400, "KB_INVALID_UPLOAD", "请选择要上传的文件")
-        yield files, ocr_mode
+        yield files
     finally:
         await form.close()
 
@@ -206,14 +202,13 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
         if error is not None:
             return error
         try:
-            async with upload_files(request, "files", kb.MAX_BATCH_FILES) as (files, ocr_mode):
+            async with upload_files(request, "files", kb.MAX_BATCH_FILES) as files:
                 def batch(sag, engine):
                     results = []
                     for filename, stream in files:
                         try:
                             document = manager.upload(
-                                sag, source_id, filename, stream, session["username"],
-                                engine=engine, ocr_mode=ocr_mode,
+                                sag, source_id, filename, stream, session["username"], engine=engine,
                             )
                             results.append({"filename": filename, "document": document})
                         except BizError as exc:
@@ -232,13 +227,12 @@ def create_management_routes(prefix, manager: kb.KnowledgeManagement, authorize)
         if error is not None:
             return error
         try:
-            async with upload_files(request, "file", 1) as (files, ocr_mode):
+            async with upload_files(request, "file", 1) as files:
                 filename, stream = files[0]
 
                 def replace(sag, engine):
                     document = manager.replace_document(
                         sag, engine, source_id, document_id, filename, stream, session["username"],
-                        ocr_mode=ocr_mode,
                     )
                     return {"document": document}
 

@@ -191,7 +191,7 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
         return {
             "ok": True,
             "config": settings.view(saved, startup, bot is not None),
-            "restart_required": settings.needs_restart(saved, startup),
+            "restart_required": True,
         }
 
     @router.post(f"{ADMIN_PATH}/test")

@@ -73,7 +73,6 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
   const [issues, setIssues] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [dragging, setDragging] = useState(false);
-  const [ocrMode, setOcrMode] = useState<'ocr' | 'vl'>('ocr');
   const uploadInput = useRef<HTMLInputElement>(null);
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceTarget = useRef<KnowledgeDocument | null>(null);
@@ -195,9 +194,6 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
         const batch = files.slice(offset, offset + limits.max_batch_files);
         const body = new FormData();
         batch.forEach(file => body.append('files', file));
-        if (limits.ocr_enabled && limits.ocr_vl_enabled && ocrMode === 'vl') {
-          body.append('ocr_mode', 'vl');
-        }
         try {
           const response = await api.post<{ results: Array<{ filename: string; document?: { status?: string }; error?: string }> }>(path, body);
           response.results.forEach(result => {
@@ -226,9 +222,6 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
     if (!window.confirm(`使用「${file.name}」替换「${target.filename}」？新文档生成可查询分块后，将删除旧文档和索引。`)) return;
     const body = new FormData();
     body.append('file', file);
-    if (limits.ocr_enabled && limits.ocr_vl_enabled && ocrMode === 'vl') {
-      body.append('ocr_mode', 'vl');
-    }
     setAction('正在上传替换文件…');
     try {
       await api.post(`${path}/${encodeURIComponent(target.id)}/replace`, body);
@@ -312,21 +305,6 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
         replaceTarget.current = null;
         if (file && target) void replaceDocument(target, file);
       }} />
-      {limits.ocr_enabled && limits.ocr_vl_enabled && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs text-slate-600">
-          <span>图片识别模式（扫描 PDF 默认走标准 OCR）</span>
-          <div className="inline-flex gap-1 rounded-lg bg-white p-0.5 ring-1 ring-slate-200">
-            <button type="button" onClick={() => setOcrMode('ocr')}
-              className={`rounded-md px-2.5 py-1 font-medium ${ocrMode === 'ocr' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>
-              标准文档 / 表格 OCR
-            </button>
-            <button type="button" onClick={() => setOcrMode('vl')}
-              className={`rounded-md px-2.5 py-1 font-medium ${ocrMode === 'vl' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>
-              流程图 / 海报视觉理解
-            </button>
-          </div>
-        </div>
-      )}
       <button type="button" disabled={!!action || loading} onClick={() => uploadInput.current?.click()}
         onDragOver={event => { event.preventDefault(); if (!action && !loading) setDragging(true); }}
         onDragLeave={() => setDragging(false)}
@@ -375,7 +353,7 @@ export function KnowledgeDocuments({ endpoint, sourceId, sourceName, limits, onC
                         <span className="break-all">{doc.filename}</span>
                       </div>
                       {doc.ocr && <p className="text-xs text-slate-500">
-                        OCR 预处理 → {doc.ocr.target_filename}{doc.ocr.mode === 'vl' ? '（视觉理解模式）' : ''}
+                        OCR 预处理 → {doc.ocr.target_filename}
                       </p>}
                       {doc.warning && <p className="text-xs text-amber-800">{doc.warning}</p>}
                       {detail && <p className="break-words text-xs text-rose-700">{detail}</p>}

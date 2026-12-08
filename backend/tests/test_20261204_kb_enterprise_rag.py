@@ -370,35 +370,37 @@ def test_long_answer_h5_snapshot_and_realtime_expiry(env):
 
 
 def test_settings_encryption_validation_clear_and_probe(env, monkeypatch):
+    from dataclasses import replace
+
     cfg, store, _, _ = env
+    cfg = replace(cfg, kb=replace(
+        cfg.kb,
+        llm_base_url="https://llm.example.com/v1",
+        llm_model="qwen-plus",
+        llm_api_key="sk-llm-secret-1234",
+        rerank_url="https://llm.example.com/compatible-api/v1/reranks",
+        rerank_model="qwen3.7-text-rerank",
+        rerank_api_key="sk-rerank-secret-5678",
+        rerank_min_score="0.3",
+    ))
     chan = ZdxlzChannel(cfg)
     settings = KnowledgeSettings(store, cfg, chan)
 
-    # 半配置拦截
-    with pytest.raises(ValueError, match="同时填写"):
-        settings.save({"llm_base_url": "https://llm.example.com/v1"}, True, "admin")
+    # 后台只暴露 5 个通道/SAG 基础字段，模型配置统一收口到 .env
+    view = settings.view(settings.read(), cfg.kb, True)
+    assert [f["key"] for f in view["fields"]] == ["app_id", "app_secret", "verify_token", "encrypt_key", "sag_user"]
 
-    with pytest.raises(ValueError, match="0 到 1"):
-        settings.save({"rerank_min_score": "1.5"}, True, "admin")
-
-    # 正常保存并加密
+    # 后台 save 忽略透传的模型字段，始终以 .env 为准且不落盘模型密钥
     saved = settings.save({
-        "llm_base_url": "https://llm.example.com/v1",
-        "llm_model": "qwen-plus",
-        "llm_api_key": "sk-llm-secret-1234",
-        "rerank_url": "https://llm.example.com/compatible-api/v1/reranks",
-        "rerank_model": "qwen3.7-text-rerank",
-        "rerank_api_key": "sk-rerank-secret-5678",
-        "rerank_min_score": "0.3",
+        "llm_base_url": "https://other.example.com/v1",
+        "rerank_min_score": "0.9",
     }, True, "admin")
     assert saved.has_direct_llm and saved.has_rerank
+    assert saved.llm_base_url == "https://llm.example.com/v1"
     assert saved.rerank_min_score_value == pytest.approx(0.3)
+    assert "llm_api_key" not in (settings.store.read("kb") or {})
 
-    # 改 URL 不重填密钥时拒绝（防 SSRF 凭据外泄）
-    with pytest.raises(ValueError, match="重新填写问答模型 API Key"):
-        settings.save({"llm_base_url": "https://other.example.com/v1"}, True, "admin")
-
-    # probe 分项返回
+    # probe 分项返回（完整探测 .env 中的 llm 与 rerank）
     monkeypatch.setattr(ZdxlzChannel, "get_access_token", lambda self: "tok")
     monkeypatch.setattr(SagClient, "sources", lambda self: [])
     probe_clients = []
@@ -417,11 +419,6 @@ def test_settings_encryption_validation_clear_and_probe(env, monkeypatch):
     assert checks == {"zdxlz": True, "sag": True, "llm": True, "rerank": True}
     assert probe_clients[0] is not probe_clients[1]
     assert all(client.is_closed for client in probe_clients)
-
-    # 清空可选 Rerank 字段平滑降级
-    cleared = settings.save({"rerank_url": "", "rerank_model": ""}, True, "admin")
-    assert not cleared.has_rerank
-    assert cleared.rerank_api_key == ""
 
 
 def test_queue_backlog_notice_for_authorized_user(env):
@@ -506,33 +503,31 @@ def test_model_config_clear_overrides_environment(env):
 
     cfg, store, _, _ = env
     cfg = replace(cfg, kb=replace(
-        cfg.kb, llm_base_url="https://old.example/v1", llm_model="old", llm_api_key="synthetic-key",
-        rerank_url="https://old.example/rerank", rerank_model="old", rerank_api_key="synthetic-rerank",
+        cfg.kb, llm_base_url="https://env.example/v1", llm_model="qwen-plus", llm_api_key="synthetic-key",
+        rerank_url="https://env.example/rerank", rerank_model="qwen3.7-text-rerank", rerank_api_key="synthetic-rerank",
     ))
     with httpx.Client() as http:
         settings = KnowledgeSettings(store, cfg, ZdxlzChannel(cfg, http_client=http))
+        # 即使旧库残留历史模型字段，read() 仍严格以 .env 为准
+        settings.store.write_payload("kb", {
+            "llm_base_url": "https://stale-db.example/v1",
+            "llm_model": "stale",
+            "llm_api_key": "stale-key",
+            "sag_user": "kb-admin",
+            "enabled": "1",
+        }, now_str=store.now_str())
+        effective = settings.read()
+        assert effective.llm_base_url == "https://env.example/v1"
+        assert effective.llm_model == "qwen-plus"
+        assert effective.llm_api_key == "synthetic-key"
         for operation in (lambda changes: settings.save(changes, True, "admin"), settings.probe):
-            with pytest.raises(ValueError, match="重新填写问答模型 API Key"):
-                operation({"llm_base_url": "https://new.example/v1"})
             with pytest.raises(ValueError, match="缺少必填项"):
                 operation({"sag_user": " "})
-            with pytest.raises(ValueError, match="控制字符"):
-                operation({"llm_api_key": "synthetic-key\n"})
         saved = settings.save({}, True, "admin")
-        assert saved.llm_key_bound_url == "https://old.example/v1"
         payload = settings.store._row("kb")["payload"]
         assert "synthetic-key" not in str(payload)
-        assert "llm_key_bound_url" not in settings.view(saved, saved, False)["values"]
-        cleared = settings.save(dict.fromkeys(("llm_base_url", "llm_model", "rerank_url", "rerank_model"), ""), True, "admin")
-        assert not cleared.llm_api_key and not cleared.rerank_api_key
-        assert settings.store.read("kb")["llm_api_key"] == "__cleared__"
-        assert settings.store.read("kb")["rerank_api_key"] == "__cleared__"
-        assert settings.read() == cleared
-        settings.save({
-            "llm_base_url": "https://new.example/v1", "llm_model": "new",
-            "rerank_url": "https://new.example/rerank", "rerank_model": "new",
-        }, True, "admin")
-        assert not settings.read().llm_api_key and not settings.read().rerank_api_key
+        assert "llm_base_url" not in settings.view(saved, saved, False)["values"]
+        assert settings.read() == saved
 
 
 def test_bearer_secrets_are_redacted():
