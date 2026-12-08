@@ -835,7 +835,7 @@ def test_legacy_grants_and_replay_schema_migrate_without_losing_deduplication(st
     repo.init_schema()
     assert repo.scopes()["legacy-private"]["members"][0]["phone"] == "13800000001"
     assert repo.scopes()["legacy-global"]["mode"] == "all_except"
-    assert repo.scopes()["legacy-empty"] == {"mode": "allow_only", "departments": [], "members": []}
+    assert repo.scopes()["legacy-empty"] == {"mode": "allow_only", "departments": [], "roles": [], "members": []}
     assert not repo.claim(event_hash)
     columns = store.conn.execute("SHOW COLUMNS FROM kb_question_log").fetchall()
     assert {row["Field"] for row in columns} == {"id", "created_at", "event_hash"}

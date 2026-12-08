@@ -136,7 +136,7 @@ def test_default_minimal_scope_denies_unconfigured_and_new_sources(config, store
     member = repo.member("u-dev", "")
     assert member is not None
     # 1. 未配置授权记录的信源默认返回 allow_only 空名单，且拒绝员工访问
-    assert repo.scope("legacy-unconfigured") == {"mode": "allow_only", "departments": [], "members": []}
+    assert repo.scope("legacy-unconfigured") == {"mode": "allow_only", "departments": [], "roles": [], "members": []}
     assert repo.allowed_sources(member, ["legacy-unconfigured"]) == []
 
     with _managed_sag(config, store, monkeypatch, respond) as (client, headers, _manager, _sub):
@@ -147,13 +147,13 @@ def test_default_minimal_scope_denies_unconfigured_and_new_sources(config, store
             json={"name": "机密制度", "description": "新制度"},
         )
         assert resp.status_code == 201, resp.text
-        assert repo.scope("new-policy") == {"mode": "allow_only", "departments": [], "members": []}
-        assert repo.scopes()["new-policy"] == {"mode": "allow_only", "departments": [], "members": []}
+        assert repo.scope("new-policy") == {"mode": "allow_only", "departments": [], "roles": [], "members": []}
+        assert repo.scopes()["new-policy"] == {"mode": "allow_only", "departments": [], "roles": [], "members": []}
         assert repo.allowed_sources(member, ["legacy-unconfigured", "new-policy"]) == []
 
         overview = client.get(ADMIN)
         assert overview.status_code == 200
-        assert overview.json()["scopes"]["new-policy"] == {"mode": "allow_only", "departments": [], "members": []}
+        assert overview.json()["scopes"]["new-policy"] == {"mode": "allow_only", "departments": [], "roles": [], "members": []}
 
         # 3. 显式授权该成员后才允许访问
         grant = client.put(
@@ -482,4 +482,95 @@ def test_reconcile_clears_watch_when_sag_source_returns_404(config, store, monke
         # 404 已清理监听，后续 reconcile 不再持续轮询已删除信源
         manager.reconcile()
         assert doc_list_calls == 1
+
+
+def test_scope_role_groups_options_and_dynamic_membership(config, store, monkeypatch):
+    # 两位分级管理员分别创建角色分组，外加一个企微角色验证平台隔离。
+    sub_a_id = store.upsert_admin_user("sub_a", "Sub-A-Pass-2026")
+    sub_b_id = store.upsert_admin_user("sub_b", "Sub-B-Pass-2026")
+    store.conn.execute("UPDATE admin_user SET role_level = 'sub_admin', display_name = ? WHERE id = ?", ("张主管", sub_a_id))
+    store.conn.execute("UPDATE admin_user SET role_level = 'sub_admin', display_name = ? WHERE id = ?", ("李经理", sub_b_id))
+    store.conn.commit()
+    role_a = store.create_role("装维一线组", platform="zdxlz", owner_id=sub_a_id)
+    role_empty = store.create_role("预备试点组", platform="zdxlz", owner_id=sub_b_id)
+    role_wecom = store.create_role("企微专属组", platform="wecom", owner_id=sub_a_id)
+
+    # role_a 下 1 名激活成员 + 1 名停用成员 + 1 名离职成员；另加 1 名不在 role_a 的独立成员。
+    role_other = store.create_role("政企支撑组", platform="zdxlz", owner_id=sub_b_id)
+    for role_id, phone, ext_id, name, dept, owner in (
+        (role_a["role_id"], "13800001001", "u-a1", "王一", "公司/装维部", sub_a_id),
+        (role_a["role_id"], "13800001002", "u-a2", "王二", "公司/装维部", sub_a_id),
+        (role_a["role_id"], "13800001003", "u-a3", "王三", "公司/装维部", sub_a_id),
+        (role_other["role_id"], "13800001004", "u-b1", "赵四", "公司/政企部", sub_b_id),
+    ):
+        store.add_role_member(role_id, phone, name, dept=dept, owner_id=owner)
+        store.upsert_delivery_target(phone, ext_id, platform="zdxlz", external_type="user")
+    store.conn.execute("UPDATE member SET enabled = 0 WHERE phone = ?", ("13800001002",))
+    store.conn.execute("UPDATE member SET is_left_org = 1 WHERE phone = ?", ("13800001003",))
+    store.conn.commit()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v1")
+        if (request.method, path) == ("GET", "/sources"):
+            return httpx.Response(200, json=[
+                {"id": sid, "name": sid, "document_count": 2, "status": "ready"}
+                for sid in ("src-allow", "src-except")
+            ])
+        pytest.fail(f"unexpected SAG request: {request.method} {path}")
+
+    with _managed_sag(config, store, monkeypatch, respond) as (client, headers, _manager, _sub):
+        repo = KnowledgeBotStore(store)
+
+        # 1. /scope-options 返回全部量子密信角色分组（含空分组、归属管理员和有效激活人数），排除企微角色
+        opts_resp = client.get(ADMIN + "/scope-options", headers=headers)
+        assert opts_resp.status_code == 200, opts_resp.text
+        roles_by_id = {item["role_id"]: item for item in opts_resp.json()["roles"]}
+        assert role_a["role_id"] in roles_by_id
+        assert role_empty["role_id"] in roles_by_id
+        assert role_other["role_id"] in roles_by_id
+        assert role_wecom["role_id"] not in roles_by_id
+        assert roles_by_id[role_a["role_id"]]["owner_name"] == "张主管"
+        assert roles_by_id[role_a["role_id"]]["member_count"] == 1
+        assert roles_by_id[role_empty["role_id"]]["owner_name"] == "李经理"
+        assert roles_by_id[role_empty["role_id"]]["member_count"] == 0
+
+        # 2. 非法 role_id 返回 400
+        bad = client.put(
+            ADMIN + "/scope", headers=headers,
+            json={"source_id": "src-allow", "mode": "allow_only", "role_ids": ["non-existent-role"]},
+        )
+        assert bad.status_code == 400
+        assert bad.json()["code"] == "KB_ROLE_UNAVAILABLE"
+
+        # 3. 分别保存 allow_only（仅 role_a）与 all_except（排除 role_a）
+        r_allow = client.put(
+            ADMIN + "/scope", headers=headers,
+            json={"source_id": "src-allow", "mode": "allow_only", "role_ids": [role_a["role_id"]]},
+        )
+        assert r_allow.status_code == 200, r_allow.text
+        assert r_allow.json()["scope"]["roles"] == [{
+            "role_id": role_a["role_id"], "name": "装维一线组", "owner_name": "张主管",
+        }]
+        r_except = client.put(
+            ADMIN + "/scope", headers=headers,
+            json={"source_id": "src-except", "mode": "all_except", "role_ids": [role_a["role_id"]]},
+        )
+        assert r_except.status_code == 200, r_except.text
+
+        # 王一在 role_a 中：可查 src-allow，被 src-except 排除；赵四不在 role_a 中：相反
+        assert repo.allowed_sources(repo.member("u-a1", ""), ["src-allow", "src-except"]) == ["src-allow"]
+        assert repo.allowed_sources(repo.member("u-b1", ""), ["src-allow", "src-except"]) == ["src-except"]
+
+        # 4. 动态跟随角色成员变更：把赵四加入 role_a 后，立即获得 src-allow 并被 src-except 排除
+        store.add_role_member(role_a["role_id"], "13800001004", "赵四", dept="公司/政企部", owner_id=sub_a_id)
+        assert repo.allowed_sources(repo.member("u-b1", ""), ["src-allow", "src-except"]) == ["src-allow"]
+
+        # 停用赵四在 role_a 的行后，自动回退为仅受 role_other 影响
+        store.conn.execute(
+            "UPDATE member SET enabled = 0 WHERE role_id = ? AND phone = ?",
+            (role_a["role_id"], "13800001004"),
+        )
+        store.conn.commit()
+        assert repo.allowed_sources(repo.member("u-b1", ""), ["src-allow", "src-except"]) == ["src-except"]
+
 

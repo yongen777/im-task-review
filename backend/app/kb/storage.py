@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS kb_source_scope (
     source_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
     mode ENUM('all_except', 'allow_only') NOT NULL,
     departments JSON NOT NULL,
+    roles JSON NOT NULL,
     members JSON NOT NULL
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 """
@@ -50,15 +51,21 @@ def department_path(path: str) -> tuple[str, ...]:
 class MemberScope:
     phone: str
     departments: set[tuple[str, ...]]
+    role_ids: frozenset[str] = frozenset()
 
 
 def _default_scope() -> dict:
-    return {"mode": "allow_only", "departments": [], "members": []}
+    return {"mode": "allow_only", "departments": [], "roles": [], "members": []}
 
 
 def _decode_scope(row) -> dict:
-    return {"mode": row["mode"], "departments": json.loads(row["departments"]),
-            "members": json.loads(row["members"])}
+    raw_roles = row.get("roles") if isinstance(row, dict) else row["roles"]
+    return {
+        "mode": row["mode"],
+        "departments": json.loads(row["departments"]),
+        "roles": json.loads(raw_roles) if raw_roles else [],
+        "members": json.loads(row["members"]),
+    }
 
 
 def _table_exists(conn, name: str) -> bool:
@@ -81,6 +88,16 @@ class KnowledgeBotStore:
             conn = self.state.conn
             with self.state.lock, conn:
                 conn.execute(_CREATE_SCOPE)
+                scope_columns = {row["name"]: row["nullable"] for row in conn.execute(
+                    "SELECT COLUMN_NAME AS name, IS_NULLABLE AS nullable FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = 'kb_source_scope'"
+                ).fetchall()}
+                if "roles" not in scope_columns:
+                    # MySQL 5.7 的 JSON 列不支持 DEFAULT，先补齐旧行再收紧约束。
+                    conn.execute("ALTER TABLE kb_source_scope ADD roles JSON NULL AFTER departments")
+                if scope_columns.get("roles") != "NO":
+                    conn.execute("UPDATE kb_source_scope SET roles = '[]' WHERE roles IS NULL")
+                    conn.execute("ALTER TABLE kb_source_scope MODIFY roles JSON NOT NULL")
                 conn.execute(_CREATE_LOG)
                 conn.execute(_CREATE_SNAPSHOT)
                 snapshot_columns = {row["name"]: row["nullable"] for row in conn.execute(
@@ -128,7 +145,7 @@ class KnowledgeBotStore:
         for source_id, members in by_source.items():
             global_access = source_id in global_sources
             conn.execute(
-                "INSERT IGNORE INTO kb_source_scope(source_id, mode, departments, members) VALUES (?, ?, '[]', ?)",
+                "INSERT IGNORE INTO kb_source_scope(source_id, mode, departments, roles, members) VALUES (?, ?, '[]', '[]', ?)",
                 (source_id, "all_except" if global_access else "allow_only", json.dumps(
                     [] if global_access else [{"phone": phone, "name": name} for phone, name in members.items()],
                     ensure_ascii=False,
@@ -140,22 +157,36 @@ class KnowledgeBotStore:
         conn = self.state.conn
         with self.state.lock, conn:
             rows = conn.execute(
-                "SELECT source_id, mode, departments, members FROM kb_source_scope"
+                "SELECT source_id, mode, departments, roles, members FROM kb_source_scope"
             ).fetchall()
             conn.commit()
         return {row["source_id"]: _decode_scope(row) for row in rows}
 
-    def replace_scope(self, source_id: str, mode: str, departments: list[dict], members: list[dict], actor: str) -> None:
+    def replace_scope(
+        self, source_id: str, mode: str, departments: list[dict], members: list[dict], actor: str,
+        roles: list[dict] | None = None,
+    ) -> None:
         self.init_schema()
+        role_items = list(roles or [])
         conn = self.state.conn
         with self.state.lock, conn:
             conn.execute(
-                "INSERT INTO kb_source_scope(source_id, mode, departments, members) VALUES (?, ?, ?, ?) "
-                "ON DUPLICATE KEY UPDATE mode = VALUES(mode), departments = VALUES(departments), members = VALUES(members)",
-                (source_id, mode, json.dumps(departments, ensure_ascii=False), json.dumps(members, ensure_ascii=False)),
+                "INSERT INTO kb_source_scope(source_id, mode, departments, roles, members) VALUES (?, ?, ?, ?, ?) "
+                "ON DUPLICATE KEY UPDATE mode = VALUES(mode), departments = VALUES(departments), "
+                "roles = VALUES(roles), members = VALUES(members)",
+                (
+                    source_id,
+                    mode,
+                    json.dumps(departments, ensure_ascii=False),
+                    json.dumps(role_items, ensure_ascii=False),
+                    json.dumps(members, ensure_ascii=False),
+                ),
             )
             self.state._insert_audit_unlocked(actor, "kb.scope.replace", "kb_source", source_id, {
-                "mode": mode, "department_count": len(departments), "member_count": len(members),
+                "mode": mode,
+                "department_count": len(departments),
+                "role_count": len(role_items),
+                "member_count": len(members),
             })
             conn.commit()
 
@@ -164,7 +195,8 @@ class KnowledgeBotStore:
         conn = self.state.conn
         with self.state.lock, conn:
             conn.execute(
-                "INSERT IGNORE INTO kb_source_scope(source_id, mode, departments, members) VALUES (?, 'allow_only', '[]', '[]')",
+                "INSERT IGNORE INTO kb_source_scope(source_id, mode, departments, roles, members) "
+                "VALUES (?, 'allow_only', '[]', '[]', '[]')",
                 (source_id,),
             )
             conn.commit()
@@ -174,7 +206,7 @@ class KnowledgeBotStore:
         conn = self.state.conn
         with self.state.lock, conn:
             row = conn.execute(
-                "SELECT mode, departments, members FROM kb_source_scope WHERE source_id = ?", (source_id,),
+                "SELECT mode, departments, roles, members FROM kb_source_scope WHERE source_id = ?", (source_id,),
             ).fetchone()
             conn.commit()
         return _decode_scope(row) if row else _default_scope()
@@ -189,6 +221,20 @@ class KnowledgeBotStore:
                 "WHERE r.platform = 'zdxlz' AND m.enabled = 1 AND m.is_left_org = 0 "
                 "ORDER BY m.id DESC"
             ).fetchall()
+            role_rows = conn.execute(
+                "SELECT r.role_id, r.name, r.owner_id, "
+                "COALESCE(NULLIF(TRIM(u.display_name), ''), u.username, '') AS owner_name, "
+                "COUNT(DISTINCT CASE "
+                "WHEN m.enabled = 1 AND m.is_left_org = 0 AND d.phone IS NOT NULL THEN m.phone "
+                "ELSE NULL END) AS member_count "
+                "FROM role r "
+                "LEFT JOIN admin_user u ON u.id = r.owner_id "
+                "LEFT JOIN member m ON m.role_id = r.role_id AND m.owner_id = r.owner_id "
+                "LEFT JOIN delivery_target d ON d.phone = m.phone AND d.platform = r.platform AND d.usable = 1 "
+                "WHERE r.platform = 'zdxlz' "
+                "GROUP BY r.role_id, r.name, r.owner_id, u.display_name, u.username "
+                "ORDER BY owner_name ASC, r.name ASC, r.role_id ASC"
+            ).fetchall()
             conn.commit()
         members: dict[str, dict] = {}
         tree_rows = []
@@ -199,8 +245,19 @@ class KnowledgeBotStore:
             if path and path not in member["department_paths"]:
                 member["department_paths"].append(path)
                 tree_rows.append({"phone": phone, "dept_path": path})
+        roles = [
+            {
+                "role_id": row["role_id"],
+                "name": row["name"],
+                "owner_id": int(row["owner_id"]),
+                "owner_name": row["owner_name"] or "",
+                "member_count": int(row["member_count"] or 0),
+            }
+            for row in role_rows
+        ]
         return {
             "departments": self.state.dept_tree_from_members(tree_rows),
+            "roles": roles,
             "members": sorted(members.values(), key=lambda member: (member["name"], member["phone"])),
         }
 
@@ -232,7 +289,7 @@ class KnowledgeBotStore:
     @staticmethod
     def _member_by_phone(conn, phone: str) -> MemberScope | None:
         rows = conn.execute(
-            "SELECT DISTINCT m.dept_path FROM member m "
+            "SELECT DISTINCT m.dept_path, m.role_id FROM member m "
             "JOIN role r ON r.role_id = m.role_id AND r.owner_id = m.owner_id "
             "WHERE m.phone = ? AND m.enabled = 1 AND m.is_left_org = 0 AND r.platform = 'zdxlz' "
             "AND EXISTS (SELECT 1 FROM delivery_target d "
@@ -241,7 +298,11 @@ class KnowledgeBotStore:
         ).fetchall()
         if not rows:
             return None
-        return MemberScope(phone, {department_path(row["dept_path"] or "") for row in rows})
+        return MemberScope(
+            phone,
+            {department_path(row["dept_path"] or "") for row in rows},
+            frozenset(row["role_id"] for row in rows if row.get("role_id")),
+        )
 
     def allowed_sources(self, member: MemberScope, source_ids: list[str]) -> list[str]:
         if not source_ids:
@@ -249,7 +310,7 @@ class KnowledgeBotStore:
         conn = self.state.conn
         with self.state.lock, conn:
             rows = conn.execute(
-                "SELECT source_id, mode, departments, members FROM kb_source_scope "
+                "SELECT source_id, mode, departments, roles, members FROM kb_source_scope "
                 f"WHERE source_id IN ({','.join('?' for _ in source_ids)})",
                 tuple(source_ids),
             ).fetchall()
@@ -262,8 +323,10 @@ class KnowledgeBotStore:
             if scope is None:
                 # 未配置授权范围的信源默认按最小权限 allow_only（空名单）拒绝访问。
                 continue
-            matched = any(item["phone"] == member.phone for item in scope["members"]) or any(
-                department_path(item["path"]) in ancestors for item in scope["departments"]
+            matched = (
+                any(item["phone"] == member.phone for item in scope["members"])
+                or any(item["role_id"] in member.role_ids for item in scope["roles"])
+                or any(department_path(item["path"]) in ancestors for item in scope["departments"])
             )
             if matched == (scope["mode"] == "allow_only"):
                 allowed.append(source_id)

@@ -5,7 +5,7 @@ import { copyText } from '../../lib/clipboard';
 import { useToast } from '../../lib/toast';
 import { AdminScopeHeader } from './AdminScopeHeader';
 import { KnowledgeDocuments, type KnowledgeUploadLimits } from './KnowledgeDocuments';
-import { KnowledgeScopeOptions, type ScopeDepartment, type ScopeMember } from './KnowledgeScopeOptions';
+import { KnowledgeScopeOptions, type ScopeDepartment, type ScopeMember, type ScopeRole } from './KnowledgeScopeOptions';
 
 const endpoint = '/api/admin/channel-config/kb';
 
@@ -14,6 +14,7 @@ type ScopeMode = 'all_except' | 'allow_only';
 interface SourceScope {
   mode: ScopeMode;
   departments: ScopeDepartment[];
+  roles: ScopeRole[];
   members: ScopeMember[];
 }
 
@@ -44,7 +45,7 @@ interface KnowledgeSource {
   deletion_job?: { id: string; status: string; error: string | null } | null;
 }
 
-const defaultScope: SourceScope = { mode: 'allow_only', departments: [], members: [] };
+const defaultScope: SourceScope = { mode: 'allow_only', departments: [], roles: [], members: [] };
 const input = 'w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-800';
 const button = 'inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 disabled:opacity-50';
 const primary = 'inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50';
@@ -142,7 +143,10 @@ export function KnowledgeBotView() {
       if (field.secret) return Boolean(value.trim()) || (!field.required && value === '' && Boolean(config.values[key]));
       return value.trim() !== (config.values[key] ?? '');
     })));
-  const storedScope = data?.scopes[sourceId] ?? defaultScope;
+  const rawStoredScope = data?.scopes[sourceId];
+  const storedScope: SourceScope = rawStoredScope
+    ? { ...defaultScope, ...rawStoredScope, roles: rawStoredScope.roles ?? [], members: rawStoredScope.members ?? [] }
+    : defaultScope;
   const selectedSource = data?.sources.find(source => source.id === sourceId && !unavailableSource.has(source.status));
   const scope = draft ?? storedScope;
   const actionLabel = scope.mode === 'all_except' ? '排除' : '允许';
@@ -261,6 +265,7 @@ export function KnowledgeBotView() {
         source_id: sourceId,
         mode: scope.mode,
         department_ids: scope.departments.map(dept => dept.dept_id),
+        role_ids: scope.roles.map(role => role.role_id),
         members: scope.members,
       });
       setData(current => current && { ...current, scopes: { ...current.scopes, [sourceId]: result.scope } });
@@ -419,7 +424,9 @@ export function KnowledgeBotView() {
                       {(() => {
                         const sourceScope = data.scopes[source.id] ?? defaultScope;
                         const emptyAllowOnly = sourceScope.mode === 'allow_only'
-                          && !sourceScope.departments.length && !sourceScope.members.length;
+                          && !sourceScope.departments.length
+                          && !(sourceScope.roles?.length)
+                          && !sourceScope.members.length;
                         return (
                           <span className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
                             emptyAllowOnly ? 'bg-amber-50 text-amber-800' : 'bg-slate-100 text-slate-600'
@@ -466,14 +473,14 @@ export function KnowledgeBotView() {
                   <span>范围模式</span>
                   <select autoFocus className={input} value={scope.mode} disabled={scopeSaving || busy}
                     onChange={event => setDraft({ ...scope, mode: event.target.value as ScopeMode })}>
-                    <option value="all_except">全员可查，可排除指定部门或成员</option>
-                    <option value="allow_only">仅所选部门或成员可查</option>
+                    <option value="all_except">全员可查，可排除指定部门或角色分组</option>
+                    <option value="allow_only">仅所选部门或角色分组可查</option>
                   </select>
                 </label>
-                <p className="text-xs text-slate-500">部门来自已激活的量子密信成员名册，勾选后含全部下级。</p>
+                <p className="text-xs text-slate-500">左侧部门来自已激活的量子密信成员名册（勾选含全部下级）；右侧为分级管理员创建的全部角色分组（成员变动实时生效）。</p>
                 <KnowledgeScopeOptions key={sourceId} endpoint={endpoint} departments={scope.departments}
-                  members={scope.members} disabled={busy}
-                  onChange={(departments, members) => setDraft({ ...scope, departments, members })} />
+                  roles={scope.roles} disabled={busy}
+                  onChange={(departments, roles) => setDraft({ ...scope, departments, roles })} />
                 <div className="flex max-h-24 flex-wrap gap-2 overflow-y-auto">
                   {scope.departments.map(dept => (
                     <button type="button" key={dept.dept_id} className={button} disabled={scopeSaving || busy}
@@ -482,15 +489,22 @@ export function KnowledgeBotView() {
                       部门 · {dept.name}<X className="h-3.5 w-3.5" />
                     </button>
                   ))}
-                  {scope.members.map(member => (
-                    <button type="button" key={member.phone} className={button} disabled={scopeSaving || busy}
-                      aria-label={`移除${actionLabel}成员 ${member.name} ${maskPhone(member.phone)}`}
-                      onClick={() => setDraft({ ...scope, members: scope.members.filter(m => m.phone !== member.phone) })}>
-                      成员 · {member.name} {maskPhone(member.phone)}<X className="h-3.5 w-3.5" />
+                  {scope.roles.map(role => (
+                    <button type="button" key={role.role_id} className={button} disabled={scopeSaving || busy}
+                      aria-label={`移除${actionLabel}角色分组 ${role.name}`}
+                      onClick={() => setDraft({ ...scope, roles: scope.roles.filter(r => r.role_id !== role.role_id) })}>
+                      角色 · {role.name}{role.owner_name ? `（${role.owner_name}）` : ''}<X className="h-3.5 w-3.5" />
                     </button>
                   ))}
-                  {!scope.departments.length && !scope.members.length &&
-                    <span className="text-sm text-slate-500">尚未选择{actionLabel}的部门或成员</span>}
+                  {scope.members.map(member => (
+                    <button type="button" key={member.phone} className={button} disabled={scopeSaving || busy}
+                      aria-label={`移除历史${actionLabel}成员 ${member.name} ${maskPhone(member.phone)}`}
+                      onClick={() => setDraft({ ...scope, members: scope.members.filter(m => m.phone !== member.phone) })}>
+                      历史成员 · {member.name} {maskPhone(member.phone)}<X className="h-3.5 w-3.5" />
+                    </button>
+                  ))}
+                  {!scope.departments.length && !scope.roles.length && !scope.members.length &&
+                    <span className="text-sm text-slate-500">尚未选择{actionLabel}的部门或角色分组</span>}
                 </div>
                 {scopeError && <p role="alert" className="text-sm text-rose-700">{scopeError}</p>}
                 <div className="flex flex-wrap justify-end gap-2">
@@ -521,7 +535,7 @@ export function KnowledgeBotView() {
               <textarea rows={3} className={input} disabled={sourceSaving} value={editor.description}
                 onChange={event => setEditor({ ...editor, description: event.target.value })} />
             </label>
-            {!editor.id && <p className="text-xs text-slate-500">新信源默认仅所选部门或成员可查（初始为空，任何员工不可查），创建后请在范围设置中配置授权。</p>}
+            {!editor.id && <p className="text-xs text-slate-500">新信源默认仅所选部门或角色分组可查（初始为空，任何员工不可查），创建后请在范围设置中配置授权。</p>}
             {sourceError && <p role="alert" className="text-sm text-rose-700">{sourceError}</p>}
             <div className="flex justify-end gap-2">
               <button type="button" className={button} disabled={sourceSaving} onClick={() => { setSourceError(''); setEditor(null); }}>取消</button>

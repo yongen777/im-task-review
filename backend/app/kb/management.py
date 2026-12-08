@@ -199,11 +199,14 @@ class KnowledgeManagement:
         if self.bot is not None:
             self.bot.invalidate_sources(source_id)
 
-    def save_scope(self, source_id: str, mode: str, departments: list[dict], members: list[dict], actor: str) -> None:
+    def save_scope(
+        self, source_id: str, mode: str, departments: list[dict], members: list[dict], actor: str,
+        roles: list[dict] | None = None,
+    ) -> None:
         with self._source_operation(source_id), self.sag_for(self.config()) as sag:
             if not any(source["id"] == source_id and source["status"] not in DELETING for source in sag.sources()):
                 raise BizError(404, "KB_SOURCE_NOT_FOUND", "所选信源已不存在或正在删除，请刷新后重试")
-            self.repository.replace_scope(source_id, mode, departments, members, actor)
+            self.repository.replace_scope(source_id, mode, departments, members, actor, roles=roles)
             self.invalidate_sources(source_id)
 
     def delete_source(self, sag: SagClient, engine: str, source_id: str, actor: str) -> dict:

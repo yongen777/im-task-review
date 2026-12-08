@@ -31,6 +31,7 @@ _KB_ANSWER_HTML = FilePath(__file__).resolve().parent.parent / "h5" / "kb-answer
 
 SourceId = constr(strict=True, min_length=1, max_length=128)
 DepartmentId = constr(strict=True, min_length=1, max_length=1024)
+RoleId = constr(strict=True, min_length=1, max_length=64)
 
 
 class MemberSelection(BaseModel):
@@ -42,6 +43,7 @@ class ScopeUpdate(BaseModel):
     source_id: SourceId
     mode: Literal["all_except", "allow_only"]
     department_ids: list[DepartmentId] = Field(default_factory=list, max_length=5000)
+    role_ids: list[RoleId] = Field(default_factory=list, max_length=5000)
     members: list[MemberSelection] = Field(default_factory=list, max_length=5000)
 
 
@@ -229,17 +231,35 @@ def create_knowledge_admin(manager: KnowledgeManagement) -> APIRouter:
             return error_response(400, "KB_DEPARTMENT_UNAVAILABLE", "所选部门不在已激活成员覆盖范围内，请重新选择")
         departments = list({department_choices[dept_id]["path"]: department_choices[dept_id]
                             for dept_id in update.department_ids}.values())
+        role_choices = {
+            role["role_id"]: {
+                "role_id": role["role_id"],
+                "name": role.get("name", ""),
+                "owner_name": role.get("owner_name", ""),
+            }
+            for role in current.get("roles", [])
+            if isinstance(role, dict) and role.get("role_id")
+        }
+        for role in options["roles"]:
+            role_choices[role["role_id"]] = {
+                "role_id": role["role_id"],
+                "name": role["name"],
+                "owner_name": role["owner_name"],
+            }
+        if any(role_id not in role_choices for role_id in update.role_ids):
+            return error_response(400, "KB_ROLE_UNAVAILABLE", "所选角色分组不存在，请重新选择")
+        roles = [role_choices[role_id] for role_id in dict.fromkeys(update.role_ids)]
         member_choices = {member["phone"]: member["name"] for member in [*current["members"], *options["members"]]}
         if any(member.phone not in member_choices for member in update.members):
             return error_response(400, "KB_MEMBER_UNAVAILABLE", "所选成员未激活或已停用，请重新选择")
         members = [{"phone": phone, "name": member_choices[phone]} for phone in dict.fromkeys(m.phone for m in update.members)]
         try:
-            manager.save_scope(update.source_id, update.mode, departments, members, session["username"])
+            manager.save_scope(update.source_id, update.mode, departments, members, session["username"], roles=roles)
         except BizError as exc:
             return error_response(exc.status_code, exc.code, exc.message)
         except (httpx.HTTPError, ValueError, KeyError):
             return error_response(503, "KB_SAG_UNAVAILABLE", "SAG 暂不可用，无法核验信源")
-        return {"ok": True, "scope": {"mode": update.mode, "departments": departments, "members": members}}
+        return {"ok": True, "scope": {"mode": update.mode, "departments": departments, "roles": roles, "members": members}}
 
     @router.get(f"{ADMIN_PATH}/scope-options")
     def scope_options(request: Request):
