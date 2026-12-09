@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import math
 import random
 import re
 import shutil
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
+from threading import Event
 
 import httpx
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
@@ -28,7 +30,7 @@ def _chat_completions_url(base_url: str) -> str:
 
 
 def _parse_retry_after(value: str | None) -> float | None:
-    """解析 Retry-After 响应头（支持秒数或 HTTP-date），钳位至安全上限。"""
+    """解析 Retry-After 响应头（支持有限非负秒数或未来 HTTP-date）；非法/负数/过期返回 None 回落指数退避。"""
     raw = (value or "").strip()
     if not raw:
         return None
@@ -42,18 +44,31 @@ def _parse_retry_after(value: str | None) -> float | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         seconds = (dt - datetime.now(timezone.utc)).total_seconds()
-    if seconds <= 0:
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        return min(30.0, seconds)
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    if seconds == 0:
         return 0.1
     return min(30.0, seconds)
 
 
 def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
-    """指数退避 + 随机 Jitter；上游提供 Retry-After 时优先尊重。"""
+    """指数退避 + 随机 Jitter；上游提供合法 Retry-After 时优先尊重，最终结果严格钳位 <= 30s。"""
     hint = _parse_retry_after(retry_after)
     if hint is not None:
-        return hint + random.uniform(0.0, 0.3)
+        return min(30.0, hint + random.uniform(0.0, 0.3))
     base = min(16.0, 1.0 * (2 ** max(0, int(attempt))))
-    return base + random.uniform(0.0, 0.5)
+    return min(30.0, base + random.uniform(0.0, 0.5))
+
+
+def _wait_retry_delay(delay: float, stop_event: Event | None) -> None:
+    if stop_event is not None:
+        if stop_event.wait(delay):
+            raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
+        return
+    time.sleep(delay)
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 OCR_MODES = ("ocr", "vl")
@@ -313,11 +328,13 @@ class VisionOcrClient:
         timeout: float = PAGE_OCR_TIMEOUT_SECONDS,
         max_retries: int = PAGE_OCR_MAX_RETRIES,
         http: httpx.Client | None = None,
+        stop_event: Event | None = None,
     ) -> None:
         self._url = _chat_completions_url(base_url)
         self._model = model.strip()
         self._api_key = api_key.strip()
         self._max_retries = max(0, int(max_retries))
+        self._stop_event = stop_event
         self._http = http if http is not None else httpx.Client(
             transport=SafeHttpTransport(trust_env=False),
             timeout=httpx.Timeout(float(timeout), connect=5.0),
@@ -355,6 +372,8 @@ class VisionOcrClient:
         headers = _auth_headers(self._api_key)
         last_error: str = "OCR 模型服务暂不可用，请稍后重试"
         for attempt in range(self._max_retries + 1):
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
             try:
                 response = self._http.post(self._url, headers=headers, json=payload)
                 if response.status_code in {429, 500, 502, 503, 504}:
@@ -364,7 +383,7 @@ class VisionOcrClient:
                         else f"OCR 模型服务暂时异常（HTTP {response.status_code}）"
                     )
                     if attempt < self._max_retries:
-                        time.sleep(_retry_delay(attempt, response.headers.get("Retry-After")))
+                        _wait_retry_delay(_retry_delay(attempt, response.headers.get("Retry-After")), self._stop_event)
                         continue
                     raise OcrProcessingError(last_error)
                 if response.status_code in {401, 403}:
@@ -404,13 +423,13 @@ class VisionOcrClient:
             except httpx.TimeoutException:
                 last_error = "OCR 模型识别超时，请点击重试"
                 if attempt < self._max_retries:
-                    time.sleep(_retry_delay(attempt))
+                    _wait_retry_delay(_retry_delay(attempt), self._stop_event)
                     continue
                 raise OcrProcessingError(last_error) from None
             except httpx.HTTPError:
                 last_error = "连接 OCR 模型服务失败，请检查网络与接口地址"
                 if attempt < self._max_retries:
-                    time.sleep(_retry_delay(attempt))
+                    _wait_retry_delay(_retry_delay(attempt), self._stop_event)
                     continue
                 raise OcrProcessingError(last_error) from None
             except (ValueError, KeyError, TypeError):

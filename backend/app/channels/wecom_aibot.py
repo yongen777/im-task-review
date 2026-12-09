@@ -244,15 +244,29 @@ class AibotBridge:
         body: Dict[str, Any] = {"msgtype": "markdown", "markdown": {"content": content}}
         try:
             frame = self._run_sync(self._client.send_message(target, body), timeout)
-        except (asyncio.TimeoutError, FutureTimeoutError):
-            # Python 3.10 里 concurrent.futures.TimeoutError 与 asyncio.TimeoutError 是两个类，
-            # 3.11 才合并；生产是 3.10，所以两个都要捕获。WebSocket 无幂等去重参数，
+        except (TimeoutError, asyncio.TimeoutError, FutureTimeoutError):
+            # Python 3.10 里内建 TimeoutError / concurrent.futures.TimeoutError / asyncio.TimeoutError
+            # 是三个独立类，SDK 回执超时抛内建 TimeoutError，必须全部捕获。WebSocket 无幂等去重参数，
             # 等回执超时说明服务端可能已投递，标为未知状态且禁止自动重发防重复消息。
             return SendResult(
                 ok=False, result="failed", retryable=False,
                 error="SEND_TIMEOUT_UNKNOWN: 等待回执超时，结果未知",
             )
         except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            # SDK 收到明确非零 errcode 会转成 RuntimeError("Reply ack error: errcode=..., errmsg=...")
+            ack_err = re.match(r"Reply ack error: errcode=(-?\d+), errmsg=(.*)", msg, re.DOTALL)
+            if ack_err and int(ack_err[1]):
+                return SendResult(
+                    ok=False, result="failed", status_code=200,
+                    retryable=False, error=f"{int(ack_err[1])}: {ack_err[2]}",
+                )
+            # SDK 发帧后等待回执期间断线清理待回执队列，结果未知，禁止生成新 req_id 重发。
+            if "reply for reqId:" in msg or "Connection closed" in msg or "disconnected" in msg.lower():
+                return SendResult(
+                    ok=False, result="failed", retryable=False,
+                    error=f"SEND_TIMEOUT_UNKNOWN: 发帧后连接中断，结果未知（{msg}）",
+                )
             return SendResult(ok=False, result="failed", retryable=True, error=f"EXCEPTION: {exc}")
 
         errcode = 0

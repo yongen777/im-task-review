@@ -43,7 +43,7 @@ from .ocr_store import (
     ocr_job_document_view,
     remove_job_dir,
 )
-from .sag import SagClient
+from .sag import SagAuthError, SagClient
 from .settings import KnowledgeSettings, valid_api_url
 from .storage import KnowledgeBotStore
 
@@ -82,37 +82,76 @@ def _parse_doc_timestamp(raw: object) -> datetime | None:
         return None
 
 
-def _find_recent_uploaded_document(
-    documents: list[dict], *, filename: str, size_bytes: int, exclude_id: str, created_at: str,
-) -> dict | None:
-    """核查 SAG 中是否已有本 OCR 任务超时前落库的同名新文档，避免重试造成重复创建。"""
-    job_created = _parse_doc_timestamp(created_at)
-    cutoff = (job_created - timedelta(seconds=5)) if job_created is not None else None
-    candidates: list[tuple[int, datetime, dict]] = []
+def _exact_int_size(raw: object) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.isascii() and text.isdigit():
+            return int(text)
+    return None
+
+
+def _match_uploaded_document(
+    documents: object,
+    *,
+    filename: str,
+    size_bytes: int,
+    exclude_id: str,
+    started_at: str,
+    now_dt: datetime,
+) -> tuple[str, dict | None]:
+    """严格核查 SAG 中是否已有本次上传尝试后落库的同名新文档。
+
+    返回三态：
+    - ("matched", doc)：严格满足同名 + 精确整数字节数 + created_at 在 [started_at-5s, now+60s] 窗口内的唯一文档；
+    - ("ambiguous", None)：响应格式异常、存在多条候选、或存在缺 id/非法状态/缺合法 created_at/size_bytes 的同名记录；
+    - ("missing", None)：响应为合法列表且确认不存在匹配的新文档，允许安全重传。
+    """
+    if not isinstance(documents, list):
+        return "ambiguous", None
+    started_ts = _parse_doc_timestamp(started_at)
+    if started_ts is None:
+        return "ambiguous", None
+    lower = started_ts - timedelta(seconds=5)
+    upper = (now_dt.astimezone(SHANGHAI_TZ) if now_dt.tzinfo else now_dt.replace(tzinfo=SHANGHAI_TZ)) + timedelta(seconds=60)
+    matched: list[dict] = []
+    unverifiable_same_name = False
     for doc in documents:
         if not isinstance(doc, dict):
-            continue
-        doc_id = str(doc.get("id") or "").strip()
-        if not doc_id or doc_id == exclude_id:
-            continue
+            return "ambiguous", None
         if doc.get("filename") != filename:
             continue
-        if doc.get("status") in DELETING:
+        raw_id = doc.get("id")
+        doc_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not doc_id:
+            unverifiable_same_name = True
             continue
-        doc_ts = _parse_doc_timestamp(doc.get("created_at") or doc.get("updated_at"))
-        doc_size = doc.get("size_bytes")
-        if doc_ts is not None and cutoff is not None:
-            if doc_ts < cutoff:
-                continue
-        elif doc_size is None or int(doc_size) != int(size_bytes):
-            # SAG 既无时间戳又无字节数匹配时不做猜测，宁可不误认旧文档。
+        if doc_id == exclude_id:
             continue
-        size_match = 1 if (doc_size is not None and int(doc_size) == int(size_bytes)) else 0
-        candidates.append((size_match, doc_ts or datetime.min.replace(tzinfo=SHANGHAI_TZ), doc))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return candidates[0][2]
+        raw_status = doc.get("status")
+        if raw_status is not None and not isinstance(raw_status, str):
+            unverifiable_same_name = True
+            continue
+        if raw_status in DELETING:
+            continue
+        doc_created = _parse_doc_timestamp(doc.get("created_at"))
+        doc_size = _exact_int_size(doc.get("size_bytes"))
+        if doc_created is None or doc_size is None:
+            unverifiable_same_name = True
+            continue
+        if doc_created < lower or doc_created > upper:
+            continue
+        if doc_size != int(size_bytes):
+            continue
+        matched.append(doc)
+    if len(matched) == 1 and not unverifiable_same_name:
+        return "matched", matched[0]
+    if len(matched) > 1 or unverifiable_same_name:
+        return "ambiguous", None
+    return "missing", None
 
 
 def pdf_warning(document: dict) -> str | None:
@@ -474,7 +513,6 @@ class KnowledgeManagement:
         cache_dir = job_dir / "cache"
 
         uploaded_doc_id = job.uploaded_document_id
-        had_upload_attempt = int(job.progress or 0) >= 95
         md_bytes: bytes | None = None
 
         try:
@@ -501,7 +539,10 @@ class KnowledgeManagement:
                 )
 
                 page_texts: dict[int, str] = {}
-                with VisionOcrClient(ocr_cfg.effective_ocr_base_url, model_name, ocr_cfg.effective_ocr_api_key) as client:
+                with VisionOcrClient(
+                    ocr_cfg.effective_ocr_base_url, model_name, ocr_cfg.effective_ocr_api_key,
+                    stop_event=self._ocr_stop,
+                ) as client:
                     if not is_pdf:
                         if self._ocr_stop.is_set():
                             raise OcrProcessingError("服务重启导致 OCR 转换中断，请点击「重试解析」继续处理")
@@ -587,39 +628,78 @@ class KnowledgeManagement:
                 doc_status = ""
                 if not doc_id:
                     assert md_bytes is not None
-                    matched_doc: dict | None = None
-                    if had_upload_attempt:
+                    # 1. 先预热 SAG 登录令牌，严格隔离「登录超时」与「上传 POST 超时」。
+                    sag.ensure_authenticated()
+
+                    document: dict | None = None
+                    if current_job.upload_started_at:
+                        # 曾经发起过上传 POST 但结果未知：必须先向 SAG 对账；对账失败绝不盲目二次 POST。
                         try:
-                            matched_doc = _find_recent_uploaded_document(
-                                sag.document_list(source_id),
+                            existing_docs = sag.document_list(source_id)
+                        except (httpx.HTTPError, SagAuthError):
+                            raise OcrProcessingError(
+                                "无法核对上次上传结果（SAG 暂不可用），为防重复创建已中止上传，请稍后重试"
+                            ) from None
+                        match_state, matched_doc = _match_uploaded_document(
+                            existing_docs,
+                            filename=current_job.target_filename,
+                            size_bytes=len(md_bytes),
+                            exclude_id=current_job.replace_document_id,
+                            started_at=current_job.upload_started_at,
+                            now_dt=self.repository.state.now(),
+                        )
+                        if match_state == "ambiguous":
+                            raise OcrProcessingError(
+                                "检测到无法唯一确认归属的同名文档，为防重复或误删已中止自动入库，请刷新文档列表人工核对"
+                            )
+                        if match_state == "matched" and matched_doc is not None:
+                            if current_job.replace_document_id:
+                                raise OcrProcessingError(
+                                    "上次替换上传结果未确认，为防误删原文档已暂停自动替换，请刷新文档列表人工核对"
+                                )
+                            document = matched_doc
+
+                    if document is None:
+                        had_prior_upload = bool(current_job.upload_started_at)
+                        started_at = self.ocr_store.mark_upload_started(job_id)
+                        try:
+                            document = sag.upload_document(source_id, current_job.target_filename, io.BytesIO(md_bytes))
+                        except SagAuthError:
+                            # 401 后刷新访问令牌失败/超时说明前一次 POST 已被 401 拒绝、二次 POST 尚未发出。
+                            if not had_prior_upload:
+                                self.ocr_store.clear_upload_started(job_id)
+                            raise OcrProcessingError("知识库鉴权刷新失败，请稍后点击「重试解析」") from None
+                        except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError):
+                            # 请求超时/中断不等于 SAG 未创建：立即严格对账；仅普通上传且唯一精确命中才接管。
+                            try:
+                                existing_docs = sag.document_list(source_id)
+                            except (httpx.HTTPError, SagAuthError):
+                                raise OcrProcessingError(
+                                    "上传至知识库超时且暂无法核对结果，请稍后点击「重试解析」自动对账（不会盲目重复创建）"
+                                ) from None
+                            match_state, recovered = _match_uploaded_document(
+                                existing_docs,
                                 filename=current_job.target_filename,
                                 size_bytes=len(md_bytes),
                                 exclude_id=current_job.replace_document_id,
-                                created_at=current_job.created_at,
+                                started_at=started_at,
+                                now_dt=self.repository.state.now(),
                             )
-                        except httpx.HTTPError:
-                            matched_doc = None
-                    if matched_doc is not None:
-                        document = matched_doc
-                    else:
-                        try:
-                            document = sag.upload_document(source_id, current_job.target_filename, io.BytesIO(md_bytes))
-                        except (httpx.TimeoutException, httpx.RemoteProtocolError):
-                            # 请求超时不等于 SAG 未创建：立即核查同名新文档，已存在则接管防重复创建。
-                            recovered: dict | None = None
-                            try:
-                                recovered = _find_recent_uploaded_document(
-                                    sag.document_list(source_id),
-                                    filename=current_job.target_filename,
-                                    size_bytes=len(md_bytes),
-                                    exclude_id=current_job.replace_document_id,
-                                    created_at=current_job.created_at,
-                                )
-                            except httpx.HTTPError:
-                                recovered = None
-                            if recovered is None:
-                                raise
-                            document = recovered
+                            if match_state == "matched" and recovered is not None and not current_job.replace_document_id:
+                                document = recovered
+                            elif match_state == "matched" and current_job.replace_document_id:
+                                raise OcrProcessingError(
+                                    "替换文档上传超时且检测到同名新文档，为防误删原文档已暂停自动替换，请刷新文档列表核对"
+                                ) from None
+                            elif match_state == "ambiguous":
+                                raise OcrProcessingError(
+                                    "上传至知识库超时且存在多份无法区分的同名文档，请刷新文档列表人工核对"
+                                ) from None
+                            else:
+                                raise OcrProcessingError(
+                                    "上传至知识库超时，当前未确认文档是否已创建，请稍后点击「重试解析」继续对账"
+                                ) from None
+
                     doc_id = document["id"]
                     doc_status = str(document.get("status") or "")
                     if current_job.replace_document_id and (
@@ -656,8 +736,9 @@ class KnowledgeManagement:
             self.ocr_store.update_state(job_id, status="failed", error=str(exc))
         except BizError as exc:
             self.ocr_store.update_state(job_id, status="failed", error=exc.message)
-        except httpx.HTTPError as exc:
-            self.ocr_store.update_state(job_id, status="failed", error=upstream_error(exc).message)
+        except (httpx.HTTPError, SagAuthError) as exc:
+            msg = "知识库鉴权失败，请检查固定登录账号及 SAG 状态" if isinstance(exc, SagAuthError) else upstream_error(exc).message
+            self.ocr_store.update_state(job_id, status="failed", error=msg)
         finally:
             if pages_dir.exists() and not pages_dir.is_symlink():
                 shutil.rmtree(pages_dir, ignore_errors=True)
@@ -957,9 +1038,10 @@ class KnowledgeManagement:
         try:
             yield
         finally:
-            stop.set()
-            await task
+            # 停机时先关闭 OCR 接单并立即置位 _ocr_stop 唤醒所有退避等待，再等待后台任务退出。
             with self._operations_lock:
                 self._ocr_closing = True
             self._ocr_stop.set()
+            stop.set()
+            await task
             await asyncio.to_thread(self._ocr_executor.shutdown, wait=True, cancel_futures=True)

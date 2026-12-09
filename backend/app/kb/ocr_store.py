@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS kb_ocr_job (
     ocr_mode VARCHAR(16) NOT NULL,
     replace_document_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
     uploaded_document_id VARCHAR(128) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+    upload_started_at VARCHAR(32) NOT NULL DEFAULT '',
     status VARCHAR(32) NOT NULL,
     total_pages INT NOT NULL DEFAULT 0,
     done_pages INT NOT NULL DEFAULT 0,
@@ -53,6 +54,7 @@ class OcrJob:
     ocr_mode: str
     replace_document_id: str = ""
     uploaded_document_id: str = ""
+    upload_started_at: str = ""
     status: str = "ocr_pending"
     total_pages: int = 0
     done_pages: int = 0
@@ -137,29 +139,50 @@ class OcrJobStore:
     def _ensure_table_unlocked(self, conn) -> None:
         if not self._ready:
             conn.execute(_CREATE)
-            has_col = conn.execute(
-                "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
-                "AND table_name = 'kb_ocr_job' AND column_name = 'uploaded_document_id'"
-            ).fetchone()
-            if not has_col:
+            existing_cols = {
+                row["COLUMN_NAME"]
+                for row in conn.execute(
+                    "SELECT COLUMN_NAME FROM information_schema.columns "
+                    "WHERE table_schema = DATABASE() AND table_name = 'kb_ocr_job'"
+                ).fetchall()
+            }
+            if "uploaded_document_id" not in existing_cols:
                 conn.execute(
                     "ALTER TABLE kb_ocr_job ADD COLUMN uploaded_document_id "
                     "VARCHAR(128) COLLATE utf8mb4_bin NOT NULL DEFAULT ''"
                 )
+            if "upload_started_at" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE kb_ocr_job ADD COLUMN upload_started_at "
+                    "VARCHAR(32) NOT NULL DEFAULT ''"
+                )
+            # 每次初始化均幂等回填升级前已走到上传阶段（progress >= 95 且尚无 uploaded_document_id）的旧行；
+            # 使用 created_at 作最保守下界，既不怕 ALTER TABLE 隐式提交后中断，也不受旧版恢复改写 updated_at 影响。
+            conn.execute(
+                "UPDATE kb_ocr_job "
+                "SET upload_started_at = created_at "
+                "WHERE uploaded_document_id = '' AND progress >= 95 AND upload_started_at = ''"
+            )
             self._ready = True
+
+    def _ensure_existing_table_unlocked(self, conn) -> bool:
+        """若表已存在则确保完成全部列迁移后再置 _ready=True；绝不跳过列迁移。"""
+        if self._ready:
+            return True
+        if not _table_exists(conn, _TABLE):
+            return False
+        self._ensure_table_unlocked(conn)
+        return True
 
     def list_jobs(self, engine_key: str, source_id: str | None = None) -> list[OcrJob]:
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready:
-                if _table_exists(conn, _TABLE):
-                    self._ensure_table_unlocked(conn)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return []
             sql = (
                 "SELECT job_id, engine_key, source_id, actor, orig_filename, target_filename, ocr_mode, "
-                "replace_document_id, uploaded_document_id, status, total_pages, done_pages, progress, error, "
-                "created_at, updated_at FROM kb_ocr_job WHERE engine_key = ?"
+                "replace_document_id, uploaded_document_id, upload_started_at, status, total_pages, "
+                "done_pages, progress, error, created_at, updated_at FROM kb_ocr_job WHERE engine_key = ?"
             )
             params: tuple = (engine_key,)
             if source_id is not None:
@@ -175,14 +198,13 @@ class OcrJobStore:
             return None
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready and _table_exists(conn, _TABLE):
-                self._ensure_table_unlocked(conn)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return None
             row = conn.execute(
                 "SELECT job_id, engine_key, source_id, actor, orig_filename, target_filename, ocr_mode, "
-                "replace_document_id, uploaded_document_id, status, total_pages, done_pages, progress, error, "
-                "created_at, updated_at FROM kb_ocr_job WHERE job_id = ? AND engine_key = ? AND source_id = ?",
+                "replace_document_id, uploaded_document_id, upload_started_at, status, total_pages, "
+                "done_pages, progress, error, created_at, updated_at "
+                "FROM kb_ocr_job WHERE job_id = ? AND engine_key = ? AND source_id = ?",
                 (job_id, engine_key, source_id),
             ).fetchone()
             conn.commit()
@@ -198,23 +220,56 @@ class OcrJobStore:
             self._ensure_table_unlocked(conn)
             conn.execute(
                 "INSERT INTO kb_ocr_job (job_id, engine_key, source_id, actor, orig_filename, target_filename, "
-                "ocr_mode, replace_document_id, uploaded_document_id, status, total_pages, done_pages, progress, "
-                "error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "ocr_mode, replace_document_id, uploaded_document_id, upload_started_at, status, total_pages, "
+                "done_pages, progress, error, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (stored.job_id, stored.engine_key, stored.source_id, stored.actor, stored.orig_filename,
                  stored.target_filename, stored.ocr_mode, stored.replace_document_id, stored.uploaded_document_id,
-                 stored.status, stored.total_pages, stored.done_pages, stored.progress, stored.error,
-                 stored.created_at, stored.updated_at),
+                 stored.upload_started_at, stored.status, stored.total_pages, stored.done_pages, stored.progress,
+                 stored.error, stored.created_at, stored.updated_at),
             )
             conn.commit()
         return stored
+
+    def mark_upload_started(self, job_id: str) -> str:
+        """持久化记录最早一次发起 SAG 上传 POST 的时刻，保留已有更早值不缩窄对账窗口。"""
+        now_s = self.state.now_str()
+        conn = self.state.conn
+        with self.state.lock, conn:
+            if not self._ensure_existing_table_unlocked(conn):
+                return now_s
+            conn.execute(
+                "UPDATE kb_ocr_job "
+                "SET upload_started_at = CASE WHEN upload_started_at <> '' THEN upload_started_at ELSE ? END, "
+                "updated_at = ? WHERE job_id = ?",
+                (now_s, now_s, job_id),
+            )
+            row = conn.execute(
+                "SELECT upload_started_at FROM kb_ocr_job WHERE job_id = ?", (job_id,),
+            ).fetchone()
+            conn.commit()
+        return (row["upload_started_at"] if row and row["upload_started_at"] else now_s)
+
+    def clear_upload_started(self, job_id: str) -> bool:
+        """仅在确认未发出有效上传请求（如 401 刷新令牌超时）时回滚刚打上的上传标记。"""
+        now_s = self.state.now_str()
+        conn = self.state.conn
+        with self.state.lock, conn:
+            if not self._ensure_existing_table_unlocked(conn):
+                return False
+            res = conn.execute(
+                "UPDATE kb_ocr_job SET upload_started_at = '', updated_at = ? "
+                "WHERE job_id = ? AND uploaded_document_id = ''",
+                (now_s, job_id),
+            )
+            conn.commit()
+            return res.rowcount > 0
 
     def mark_uploaded(self, job_id: str, document_id: str) -> bool:
         now_s = self.state.now_str()
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready and _table_exists(conn, _TABLE):
-                self._ensure_table_unlocked(conn)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return False
             res = conn.execute(
                 "UPDATE kb_ocr_job SET uploaded_document_id = ?, updated_at = ? WHERE job_id = ?",
@@ -230,9 +285,7 @@ class OcrJobStore:
         now_s = self.state.now_str()
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready and _table_exists(conn, _TABLE):
-                self._ensure_table_unlocked(conn)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return None
             res = conn.execute(
                 "UPDATE kb_ocr_job SET status = 'ocr_pending', error = NULL, updated_at = ? "
@@ -244,8 +297,8 @@ class OcrJobStore:
                 return None
             row = conn.execute(
                 "SELECT job_id, engine_key, source_id, actor, orig_filename, target_filename, ocr_mode, "
-                "replace_document_id, uploaded_document_id, status, total_pages, done_pages, progress, error, "
-                "created_at, updated_at FROM kb_ocr_job WHERE job_id = ?",
+                "replace_document_id, uploaded_document_id, upload_started_at, status, total_pages, "
+                "done_pages, progress, error, created_at, updated_at FROM kb_ocr_job WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             conn.commit()
@@ -258,9 +311,7 @@ class OcrJobStore:
         now_s = self.state.now_str()
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready:
-                self._ready = _table_exists(conn, _TABLE)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return False
             fields = ["status = ?", "error = ?", "updated_at = ?"]
             params: list = [status, (error[:500] if error else None), now_s]
@@ -282,9 +333,7 @@ class OcrJobStore:
         remove_job_dir(self.state.data_dir, job_id)
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready:
-                self._ready = _table_exists(conn, _TABLE)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return False
             res = conn.execute("DELETE FROM kb_ocr_job WHERE job_id = ?", (job_id,))
             conn.commit()
@@ -293,9 +342,7 @@ class OcrJobStore:
     def delete_for_source(self, engine_key: str, source_id: str) -> int:
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready:
-                self._ready = _table_exists(conn, _TABLE)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return 0
             rows = conn.execute(
                 "SELECT job_id FROM kb_ocr_job WHERE engine_key = ? AND source_id = ?",
@@ -315,9 +362,7 @@ class OcrJobStore:
         now_s = self.state.now_str()
         conn = self.state.conn
         with self.state.lock, conn:
-            if not self._ready:
-                self._ready = _table_exists(conn, _TABLE)
-            if not self._ready:
+            if not self._ensure_existing_table_unlocked(conn):
                 return 0
             res = conn.execute(
                 "UPDATE kb_ocr_job SET status = 'failed', error = ?, updated_at = ? "

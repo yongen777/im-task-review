@@ -49,6 +49,10 @@ class RetrievedEvidence:
     filename: str = ""
 
 
+class SagAuthError(httpx.HTTPError):
+    """SAG 鉴权或 401 刷新访问令牌失败（尚未发出新的业务写请求；继承 HTTPError 保持管理路由 503 映射兼容）。"""
+
+
 class SagClient:
     def __init__(self, api_url: str, user: str, *, http: httpx.Client | None = None) -> None:
         base = api_url.rstrip("/")
@@ -87,8 +91,15 @@ class SagClient:
             self._token = token
             return token
 
+    def ensure_authenticated(self) -> None:
+        """在发起带副作用写请求前预获取访问令牌，隔离登录超时与写请求超时边界。"""
+        self._access_token()
+
     def _request(self, method: str, path: str, **kwargs):
-        token = self._access_token()
+        try:
+            token = self._access_token()
+        except httpx.HTTPError as exc:
+            raise SagAuthError(str(exc)) from exc
 
         def request(bearer: str) -> httpx.Response:
             return self._http.request(
@@ -97,7 +108,11 @@ class SagClient:
 
         response = request(token)
         if response.status_code == 401:
-            response = request(self._access_token(rejected=token))
+            try:
+                refreshed = self._access_token(rejected=token)
+            except httpx.HTTPError as exc:
+                raise SagAuthError(str(exc)) from exc
+            response = request(refreshed)
         response.raise_for_status()
         return response.json()
 

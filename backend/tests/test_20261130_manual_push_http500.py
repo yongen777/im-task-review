@@ -23,7 +23,7 @@ def test_quantum_http500_never_disables_target_and_preserves_media_fallback(monk
                   channel._send_media_message("test-recipient", kind, {}, "same-key", "user", "测试"))
 
     assert result.status_code == 500 and not result.need_activate
-    assert result.retryable is True
+    assert result.retryable is (kind == "text")
     assert result.error.startswith("HTTP_500:")
 
 

@@ -203,6 +203,7 @@ plats = state.parse_admin_account(target).get("allowed_platforms") or []
     ②智能机器人 MCP 通讯录（`app/channels/wecom_mcp.py`，姓名+部门匹配，唯一命中才绑）。
     aibot 长连接直接按 userid 投递。⚠️ getuserid 凭证 = 自建应用 corpid+secret（与 aibot bot_id/secret 互不相干）；
     MCP apikey（IMT_WECOM_MCP_APIKEY）只是兜底通道，走完会切回自建应用路径
+    - **2026-12-09 通道收敛约定**：后续确认企业微信正式采用的通道后，**只允许保留一种实现（企微自建或企微智能机器人二选一）**，清理冗余通道，不再同时保留两套企微发送/配置方式。
   - **resolver 平台隔离**：`store.contacts`（zdxlz）/ `store.wecom_contacts`（wecom）各管各的，
     跨平台导入绝不串用解析器（有专项用例守住）
   - **组织架构选择器（2026-11-11 任务二；组件就绪、入口当前隐藏）**：`OrgPickerModal.tsx`

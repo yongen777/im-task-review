@@ -56,6 +56,7 @@ _NO_RETRY_ERROR_PREFIXES = (
     _INTERRUPTED_REMINDER_PREFIX,
     _NON_RETRYABLE_PREFIX,
     _TIMEOUT_UNKNOWN_PREFIX,
+    "MEDIA_LINK_FALLBACK:" + _TIMEOUT_UNKNOWN_PREFIX,
 )
 
 
@@ -886,9 +887,11 @@ class Scheduler:
 
     @staticmethod
     def _can_fallback_notice_media(result):
+        err = str((result.error if result is not None else "") or "")
         return bool(result is not None and not result.ok and result.result == "failed"
                     and not result.retryable and not result.need_activate
-                    and not (result.error or "").startswith("EXC:"))
+                    and result.status_code != 401
+                    and not err.startswith(("EXC:", _TIMEOUT_UNKNOWN_PREFIX)))
 
     @staticmethod
     def _notice_media_link_text(name, action, url):
@@ -1076,8 +1079,9 @@ class Scheduler:
                     elif res is None and breaker.is_open():
                         breaker.record_failure()
                     elif (res is not None and not res.ok and res.status_code != 429 and res.result != "skipped"
-                          and (res.retryable or str(res.error or "").startswith(_TIMEOUT_UNKNOWN_PREFIX))
-                          and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))):
+                          and (res.status_code == 401
+                               or ((res.retryable or str(res.error or "").startswith(_TIMEOUT_UNKNOWN_PREFIX))
+                                   and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))))):
                         breaker.record_failure()
                     if outcomes is not None:
                         outcomes.append(res)
@@ -1622,7 +1626,13 @@ class Scheduler:
         try:
             return prepare(source, asset)
         except Exception as exc:  # noqa: BLE001
-            return SendResult(False, "failed", retryable=False, error=f"UPLOAD_FAILED:{exc}"[:255])
+            status_code = getattr(exc, "status_code", None)
+            return SendResult(
+                False, "failed",
+                status_code=status_code if isinstance(status_code, int) else None,
+                retryable=False,
+                error=f"UPLOAD_FAILED:{exc}"[:255],
+            )
 
     @staticmethod
     def _native_notice_sender(notifier, source, asset, external_id, external_type, idem, prepared, channel):
@@ -1711,6 +1721,9 @@ class Scheduler:
 
                     previous = self.state.get_reminder_by_idem_key(media_idem, sent_only=False)
                     error = (previous or {}).get("error") or ""
+                    if error.startswith((_TIMEOUT_UNKNOWN_PREFIX, "MEDIA_LINK_FALLBACK:" + _TIMEOUT_UNKNOWN_PREFIX)):
+                        targets.pop(target, None)
+                        continue
                     native = self._native_notice_sender(
                         notifier, source, asset, external_id, external_type, media_idem, prepared, channel,
                     )

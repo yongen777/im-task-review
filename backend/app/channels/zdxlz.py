@@ -36,6 +36,10 @@ TOKEN_REFRESH_MARGIN_SECONDS = 300
 class ChannelError(Exception):
     """通道调用异常。"""
 
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class SignatureVerificationError(Exception):
     """事件回调验签失败（对应 HTTP 401）。"""
@@ -49,6 +53,14 @@ class SendResult:
     need_activate: bool = False
     retryable: bool = False
     error: Optional[str] = None
+
+
+def _is_unknown_send_exception(exc: Exception) -> bool:
+    """已发起消息 POST 后读/写超时或协议中断，服务端可能已投递，结果未知。"""
+    return bool(
+        httpx is not None
+        and isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError))
+    )
 
 
 def verify_event_signature(
@@ -308,7 +320,7 @@ class ZdxlzChannel:
             try:
                 resp = self._client.post(url, headers=headers, json=body)
             except Exception as exc:
-                if httpx is not None and isinstance(exc, httpx.ReadTimeout):
+                if _is_unknown_send_exception(exc):
                     return SendResult(
                         ok=False,
                         result="failed",
@@ -364,6 +376,16 @@ class ZdxlzChannel:
                     need_activate=False,
                     retryable=True,
                     error=f"HTTP_500: {resp.text}",
+                )
+
+            if resp.status_code == 429:
+                return SendResult(
+                    ok=False,
+                    result="failed",
+                    status_code=429,
+                    need_activate=False,
+                    retryable=True,
+                    error=f"HTTP_429: {resp.text}",
                 )
 
             if 400 <= resp.status_code < 500:
@@ -438,7 +460,10 @@ class ZdxlzChannel:
                     data = envelope.get("data")
                     if isinstance(data, dict):
                         return data
-        raise ChannelError(f"upload {stage} 失败: HTTP {resp.status_code} {resp.text[:300]}")
+        raise ChannelError(
+            f"upload {stage} 失败: HTTP {resp.status_code} {resp.text[:300]}",
+            status_code=resp.status_code,
+        )
 
     def upload_media(self, file_path: str, category: int = 1, *, filename: Optional[str] = None,
                      mime_type: Optional[str] = None) -> str:
@@ -646,7 +671,7 @@ class ZdxlzChannel:
             try:
                 resp = self._client.post(url, headers=headers, json=body)
             except Exception as exc:
-                if httpx is not None and isinstance(exc, httpx.ReadTimeout):
+                if _is_unknown_send_exception(exc):
                     return SendResult(False, "failed", None, False, False, error=f"SEND_TIMEOUT_UNKNOWN: {exc}")
                 return SendResult(False, "failed", None, False, True, error=f"NETWORK_ERROR: {exc}")
 
@@ -667,8 +692,11 @@ class ZdxlzChannel:
                 return SendResult(False, "failed", 200, False, False, error=resp.text or "HTTP_200_WITHOUT_SUCCESS_FLAG")
 
             if resp.status_code == 500:
-                # 媒体 HTTP 500 与文本一致标为可重试，不把通用 500 解释为绑定失效。
-                return SendResult(False, "failed", 500, False, True, error=f"HTTP_500: {resp.text}")
+                # 媒体 HTTP 500 保留原直链降级口径（retryable=False），不把通用 500 解释为绑定失效。
+                return SendResult(False, "failed", 500, False, False, error=f"HTTP_500: {resp.text}")
+
+            if resp.status_code == 429:
+                return SendResult(False, "failed", 429, False, True, error=f"HTTP_429: {resp.text}")
 
             if 400 <= resp.status_code < 500:
                 return SendResult(False, "failed", resp.status_code, False, False, error=resp.text)

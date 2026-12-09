@@ -47,6 +47,21 @@ class WecomError(Exception):
         self.errmsg = errmsg
 
 
+class WecomTransientError(WecomError):
+    """企业微信临时性 HTTP/服务端错误（如 429/5xx），可有限重试。"""
+
+
+class WecomSendUnknownError(RuntimeError):
+    """消息 POST 已发出但响应读/写超时或协议中断，结果未知，禁止自动重发。"""
+
+
+def _is_unknown_post_exception(exc: Exception) -> bool:
+    return bool(
+        httpx is not None
+        and isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.RemoteProtocolError))
+    )
+
+
 class WecomClient:
     """企业微信 API 客户端（只实现当前需要的能力，不追求全覆盖）。"""
 
@@ -92,10 +107,17 @@ class WecomClient:
             raise WecomError(-1, "httpx 未安装，无法调用企业微信接口")
         url = f"{self.api_base}{path}"
         resp = self._client.request(method, url, **kwargs)
+        # 先按 HTTP 状态码分类并保留原始状态码；非 200 响应绝不信任正文中的 errcode=0。
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise WecomTransientError(resp.status_code, f"HTTP {resp.status_code}: {resp.text[:200]}")
+        if resp.status_code != 200:
+            raise WecomError(resp.status_code, f"HTTP {resp.status_code}: {resp.text[:200]}")
         try:
             data = resp.json()
         except Exception:  # noqa: BLE001
             raise WecomError(-1, f"返回非 JSON（HTTP {resp.status_code}）: {resp.text[:200]}")
+        if not isinstance(data, dict):
+            raise WecomError(-1, f"返回非对象 JSON（HTTP {resp.status_code}）")
         return data
 
     # ── access_token ───────────────────────────────────────────────
@@ -194,13 +216,19 @@ class WecomClient:
         return SendResult(ok=True, result="sent", status_code=200)
 
     def _post_message(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        # 先在消息 POST 之外获取 token；取 token 阶段任何网络/读超时均未发信，可安全重试。
         token = self.get_token()
-        return self._request(
-            "POST",
-            "/cgi-bin/message/send",
-            params={"access_token": token},
-            json=body,
-        )
+        try:
+            return self._request(
+                "POST",
+                "/cgi-bin/message/send",
+                params={"access_token": token},
+                json=body,
+            )
+        except Exception as exc:
+            if _is_unknown_post_exception(exc):
+                raise WecomSendUnknownError(str(exc)) from exc
+            raise
 
     # ── 通讯录组织架构（2026-11-11 任务二：Org Picker）────────────────
     def department_list(self) -> List[Dict[str, Any]]:
@@ -427,14 +455,25 @@ class WecomNotifier:
         del receive_type
         try:
             return self.client.send_text(receive_id, text, idem_key=idem_key)
+        except WecomSendUnknownError as exc:
+            logger.warning("企业微信发送读超时/中断（结果未知，禁止自动重发） to=%s: %s", receive_id, exc)
+            return SendResult(ok=False, result="failed", retryable=False, error=f"SEND_TIMEOUT_UNKNOWN: {exc}")
+        except WecomTransientError as exc:
+            logger.warning("企业微信临时故障（可重试） to=%s: %s", receive_id, exc)
+            return SendResult(
+                ok=False, result="failed",
+                status_code=exc.errcode if 100 <= exc.errcode < 600 else None,
+                retryable=True, error=str(exc),
+            )
         except WecomError as exc:
             logger.warning("企业微信发送失败 to=%s: %s", receive_id, exc)
             # 42001 之外的配置类错误都不值得重试
-            return SendResult(ok=False, result="failed", retryable=False, error=str(exc))
+            return SendResult(
+                ok=False, result="failed",
+                status_code=exc.errcode if 100 <= exc.errcode < 600 else None,
+                retryable=False, error=str(exc),
+            )
         except Exception as exc:  # noqa: BLE001
-            if httpx is not None and isinstance(exc, httpx.ReadTimeout):
-                logger.warning("企业微信发送读超时（结果未知，禁止自动重发） to=%s: %s", receive_id, exc)
-                return SendResult(ok=False, result="failed", retryable=False, error=f"SEND_TIMEOUT_UNKNOWN: {exc}")
             logger.warning("企业微信发送异常 to=%s: %s", receive_id, exc)
             return SendResult(ok=False, result="failed", retryable=True, error=f"EXCEPTION: {exc}")
 
