@@ -432,6 +432,9 @@ class WecomNotifier:
             # 42001 之外的配置类错误都不值得重试
             return SendResult(ok=False, result="failed", retryable=False, error=str(exc))
         except Exception as exc:  # noqa: BLE001
+            if httpx is not None and isinstance(exc, httpx.ReadTimeout):
+                logger.warning("企业微信发送读超时（结果未知，禁止自动重发） to=%s: %s", receive_id, exc)
+                return SendResult(ok=False, result="failed", retryable=False, error=f"SEND_TIMEOUT_UNKNOWN: {exc}")
             logger.warning("企业微信发送异常 to=%s: %s", receive_id, exc)
             return SendResult(ok=False, result="failed", retryable=True, error=f"EXCEPTION: {exc}")
 

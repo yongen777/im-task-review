@@ -49,6 +49,14 @@ from .throttle import (  # noqa: E402
 logger = logging.getLogger(__name__)
 
 _INTERRUPTED_REMINDER_PREFIX = "INTERRUPTED_NO_RETRY:"
+_NON_RETRYABLE_PREFIX = "NON_RETRYABLE:"
+_TIMEOUT_UNKNOWN_PREFIX = "SEND_TIMEOUT_UNKNOWN:"
+_NO_RETRY_ERROR_PREFIXES = (
+    "NO_SESSION_500:",
+    _INTERRUPTED_REMINDER_PREFIX,
+    _NON_RETRYABLE_PREFIX,
+    _TIMEOUT_UNKNOWN_PREFIX,
+)
 
 
 def fail_interrupted_reminders(state: StateStore) -> int:
@@ -800,10 +808,10 @@ class Scheduler:
             return 0
         max_retries = self.MAX_RETRIES
         for row in attempts:
-            if row["result"] in ("sent", "missed", "skipped", "pending"):
+            if row["result"] in ("sent", "missed", "skipped", "pending", "invalid_user", "unlicensed"):
                 return None
             error = str(row.get("error") or "")
-            if error.startswith(("NO_SESSION_500:", _INTERRUPTED_REMINDER_PREFIX)):
+            if error.startswith(_NO_RETRY_ERROR_PREFIXES):
                 return None
             if row["result"] == "failed" and error.startswith("HTTP_500:"):
                 max_retries = min(max_retries, self.HTTP_500_MAX_RETRIES)
@@ -973,6 +981,10 @@ class Scheduler:
         error = send_res.error if send_res else "CIRCUIT_OPEN"
         if task.get("allow_media_fallback") and self._can_fallback_notice_media(send_res):
             error = f"MEDIA_LINK_FALLBACK:{error or 'SEND_FAILED'}"
+        elif (send_res is not None and not send_res.ok and send_res.result == "failed"
+              and not send_res.retryable
+              and not str(error or "").startswith(_NO_RETRY_ERROR_PREFIXES)):
+            error = f"{_NON_RETRYABLE_PREFIX}{error or 'FAILED'}"
         outcome = {"attempted_at": completed_at, "sent_at": completed_at if ok else None,
                    "result": send_res.result if send_res else "failed",
                    "error": error[:255] if error else None}
@@ -1064,6 +1076,7 @@ class Scheduler:
                     elif res is None and breaker.is_open():
                         breaker.record_failure()
                     elif (res is not None and not res.ok and res.status_code != 429 and res.result != "skipped"
+                          and (res.retryable or str(res.error or "").startswith(_TIMEOUT_UNKNOWN_PREFIX))
                           and not (task.get("allow_media_fallback") and self._can_fallback_notice_media(res))):
                         breaker.record_failure()
                     if outcomes is not None:

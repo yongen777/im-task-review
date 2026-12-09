@@ -4,11 +4,14 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import random
 import re
 import shutil
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
 
 import httpx
@@ -22,6 +25,35 @@ logger = logging.getLogger(__name__)
 def _chat_completions_url(base_url: str) -> str:
     base = base_url.strip().rstrip("/")
     return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """解析 Retry-After 响应头（支持秒数或 HTTP-date），钳位至安全上限。"""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+    if seconds <= 0:
+        return 0.1
+    return min(30.0, seconds)
+
+
+def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    """指数退避 + 随机 Jitter；上游提供 Retry-After 时优先尊重。"""
+    hint = _parse_retry_after(retry_after)
+    if hint is not None:
+        return hint + random.uniform(0.0, 0.3)
+    base = min(16.0, 1.0 * (2 ** max(0, int(attempt))))
+    return base + random.uniform(0.0, 0.5)
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 OCR_MODES = ("ocr", "vl")
@@ -332,7 +364,7 @@ class VisionOcrClient:
                         else f"OCR 模型服务暂时异常（HTTP {response.status_code}）"
                     )
                     if attempt < self._max_retries:
-                        time.sleep(1.0 * (attempt + 1))
+                        time.sleep(_retry_delay(attempt, response.headers.get("Retry-After")))
                         continue
                     raise OcrProcessingError(last_error)
                 if response.status_code in {401, 403}:
@@ -372,13 +404,13 @@ class VisionOcrClient:
             except httpx.TimeoutException:
                 last_error = "OCR 模型识别超时，请点击重试"
                 if attempt < self._max_retries:
-                    time.sleep(1.0 * (attempt + 1))
+                    time.sleep(_retry_delay(attempt))
                     continue
                 raise OcrProcessingError(last_error) from None
             except httpx.HTTPError:
                 last_error = "连接 OCR 模型服务失败，请检查网络与接口地址"
                 if attempt < self._max_retries:
-                    time.sleep(1.0 * (attempt + 1))
+                    time.sleep(_retry_delay(attempt))
                     continue
                 raise OcrProcessingError(last_error) from None
             except (ValueError, KeyError, TypeError):

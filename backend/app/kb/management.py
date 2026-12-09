@@ -10,13 +10,14 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Condition, Event
 from typing import BinaryIO
 
 import httpx
 
-from ..config import KnowledgeBotConfig
+from ..config import KnowledgeBotConfig, SHANGHAI_TZ, parse_dt
 from ..state import BizError
 from .bot import KnowledgeBot
 from .management_store import ManagementStore, Operation
@@ -61,6 +62,57 @@ def job_view(job: dict | None) -> dict | None:
     if job is None:
         return None
     return {key: job.get(key) for key in ("id", "status", "error")}
+
+
+def _parse_doc_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=SHANGHAI_TZ)
+        return dt.astimezone(SHANGHAI_TZ)
+    except ValueError:
+        pass
+    try:
+        dt = parse_dt(text)
+        return dt.astimezone(SHANGHAI_TZ) if dt.tzinfo else dt.replace(tzinfo=SHANGHAI_TZ)
+    except Exception:
+        return None
+
+
+def _find_recent_uploaded_document(
+    documents: list[dict], *, filename: str, size_bytes: int, exclude_id: str, created_at: str,
+) -> dict | None:
+    """核查 SAG 中是否已有本 OCR 任务超时前落库的同名新文档，避免重试造成重复创建。"""
+    job_created = _parse_doc_timestamp(created_at)
+    cutoff = (job_created - timedelta(seconds=5)) if job_created is not None else None
+    candidates: list[tuple[int, datetime, dict]] = []
+    for doc in documents:
+        if not isinstance(doc, dict):
+            continue
+        doc_id = str(doc.get("id") or "").strip()
+        if not doc_id or doc_id == exclude_id:
+            continue
+        if doc.get("filename") != filename:
+            continue
+        if doc.get("status") in DELETING:
+            continue
+        doc_ts = _parse_doc_timestamp(doc.get("created_at") or doc.get("updated_at"))
+        doc_size = doc.get("size_bytes")
+        if doc_ts is not None and cutoff is not None:
+            if doc_ts < cutoff:
+                continue
+        elif doc_size is None or int(doc_size) != int(size_bytes):
+            # SAG 既无时间戳又无字节数匹配时不做猜测，宁可不误认旧文档。
+            continue
+        size_match = 1 if (doc_size is not None and int(doc_size) == int(size_bytes)) else 0
+        candidates.append((size_match, doc_ts or datetime.min.replace(tzinfo=SHANGHAI_TZ), doc))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
 
 
 def pdf_warning(document: dict) -> str | None:
@@ -422,6 +474,7 @@ class KnowledgeManagement:
         cache_dir = job_dir / "cache"
 
         uploaded_doc_id = job.uploaded_document_id
+        had_upload_attempt = int(job.progress or 0) >= 95
         md_bytes: bytes | None = None
 
         try:
@@ -534,11 +587,43 @@ class KnowledgeManagement:
                 doc_status = ""
                 if not doc_id:
                     assert md_bytes is not None
-                    document = sag.upload_document(source_id, current_job.target_filename, io.BytesIO(md_bytes))
+                    matched_doc: dict | None = None
+                    if had_upload_attempt:
+                        try:
+                            matched_doc = _find_recent_uploaded_document(
+                                sag.document_list(source_id),
+                                filename=current_job.target_filename,
+                                size_bytes=len(md_bytes),
+                                exclude_id=current_job.replace_document_id,
+                                created_at=current_job.created_at,
+                            )
+                        except httpx.HTTPError:
+                            matched_doc = None
+                    if matched_doc is not None:
+                        document = matched_doc
+                    else:
+                        try:
+                            document = sag.upload_document(source_id, current_job.target_filename, io.BytesIO(md_bytes))
+                        except (httpx.TimeoutException, httpx.RemoteProtocolError):
+                            # 请求超时不等于 SAG 未创建：立即核查同名新文档，已存在则接管防重复创建。
+                            recovered: dict | None = None
+                            try:
+                                recovered = _find_recent_uploaded_document(
+                                    sag.document_list(source_id),
+                                    filename=current_job.target_filename,
+                                    size_bytes=len(md_bytes),
+                                    exclude_id=current_job.replace_document_id,
+                                    created_at=current_job.created_at,
+                                )
+                            except httpx.HTTPError:
+                                recovered = None
+                            if recovered is None:
+                                raise
+                            document = recovered
                     doc_id = document["id"]
                     doc_status = str(document.get("status") or "")
                     if current_job.replace_document_id and (
-                        doc_id == current_job.replace_document_id or document["source_id"] != source_id
+                        doc_id == current_job.replace_document_id or document.get("source_id", source_id) != source_id
                     ):
                         raise OcrProcessingError("SAG 未返回独立的新文档，原文档已保留")
                     self.ocr_store.mark_uploaded(job_id, doc_id)

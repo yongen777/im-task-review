@@ -246,8 +246,12 @@ class AibotBridge:
             frame = self._run_sync(self._client.send_message(target, body), timeout)
         except (asyncio.TimeoutError, FutureTimeoutError):
             # Python 3.10 里 concurrent.futures.TimeoutError 与 asyncio.TimeoutError 是两个类，
-            # 3.11 才合并；生产是 3.10，所以两个都要捕获，否则超时会被记成未知异常。
-            return SendResult(ok=False, result="failed", retryable=True, error="SEND_TIMEOUT")
+            # 3.11 才合并；生产是 3.10，所以两个都要捕获。WebSocket 无幂等去重参数，
+            # 等回执超时说明服务端可能已投递，标为未知状态且禁止自动重发防重复消息。
+            return SendResult(
+                ok=False, result="failed", retryable=False,
+                error="SEND_TIMEOUT_UNKNOWN: 等待回执超时，结果未知",
+            )
         except Exception as exc:  # noqa: BLE001
             return SendResult(ok=False, result="failed", retryable=True, error=f"EXCEPTION: {exc}")
 

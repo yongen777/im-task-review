@@ -128,13 +128,13 @@ def test_errcode_inside_headers_is_detected() -> None:
     assert res.ok is False and "40003" in (res.error or "")
 
 
-def test_timeout_is_retryable() -> None:
+def test_timeout_is_unknown_and_not_retryable() -> None:
     client = FakeAibotClient(delay=0.5)
     bridge = _make_ready_bridge(client)
     res = bridge.send_markdown("u1", "x", timeout=0.05)
     assert res.ok is False
-    assert res.retryable is True
-    assert res.error == "SEND_TIMEOUT"
+    assert res.retryable is False
+    assert (res.error or "").startswith("SEND_TIMEOUT_UNKNOWN:")
 
 
 # ── 4. notifier 适配层 ─────────────────────────────────────────────

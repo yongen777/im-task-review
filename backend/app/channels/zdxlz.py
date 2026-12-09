@@ -308,6 +308,15 @@ class ZdxlzChannel:
             try:
                 resp = self._client.post(url, headers=headers, json=body)
             except Exception as exc:
+                if httpx is not None and isinstance(exc, httpx.ReadTimeout):
+                    return SendResult(
+                        ok=False,
+                        result="failed",
+                        status_code=None,
+                        need_activate=False,
+                        retryable=False,
+                        error=f"SEND_TIMEOUT_UNKNOWN: {exc}",
+                    )
                 return SendResult(
                     ok=False,
                     result="failed",
@@ -637,6 +646,8 @@ class ZdxlzChannel:
             try:
                 resp = self._client.post(url, headers=headers, json=body)
             except Exception as exc:
+                if httpx is not None and isinstance(exc, httpx.ReadTimeout):
+                    return SendResult(False, "failed", None, False, False, error=f"SEND_TIMEOUT_UNKNOWN: {exc}")
                 return SendResult(False, "failed", None, False, True, error=f"NETWORK_ERROR: {exc}")
 
             if resp.status_code == 401 and attempt == 0:
@@ -656,8 +667,8 @@ class ZdxlzChannel:
                 return SendResult(False, "failed", 200, False, False, error=resp.text or "HTTP_200_WITHOUT_SUCCESS_FLAG")
 
             if resp.status_code == 500:
-                # 媒体沿用现有失败兜底，不把通用 500 解释为绑定失效。
-                return SendResult(False, "failed", 500, error=f"HTTP_500: {resp.text}")
+                # 媒体 HTTP 500 与文本一致标为可重试，不把通用 500 解释为绑定失效。
+                return SendResult(False, "failed", 500, False, True, error=f"HTTP_500: {resp.text}")
 
             if 400 <= resp.status_code < 500:
                 return SendResult(False, "failed", resp.status_code, False, False, error=resp.text)
