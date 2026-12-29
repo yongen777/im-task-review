@@ -25,6 +25,72 @@ def _read(name):
     return load_h5_html(name)
 
 
+def _css_rule(css, selector):
+    match = re.search(r"^\s*" + re.escape(selector) + r"\s*\{([^{}]*)\}", css, re.M)
+    assert match, selector
+    return re.sub(r"\s+", " ", match.group(1)).strip()
+
+
+def test_portal_header_scrolls_away_and_both_scroll_positions_reset():
+    portal = _read("portal.html")
+    for removed in ("compact-title", "is-scrolled", "syncHeader", "header::before"):
+        assert removed not in portal
+    assert "position: sticky" not in _css_rule(portal, "header")
+    assert portal.count('<h1 class="large-title">个人任务工作台</h1>') == 1
+    reset = re.search(r"function resetScroll\(\)\s*\{([^}]*)\}", portal).group(1)
+    assert "window.scrollTo(0, 0);" in reset
+    assert "shell.scrollTop = 0;" in reset
+    for switch in ("setTab", "switchTodoView"):
+        assert re.search(rf"function {switch}\(next\).*?resetScroll\(\);", portal, re.S)
+
+
+def test_portal_mobile_document_scroll_and_desktop_preview():
+    css = _read("portal.html").split("<style>", 1)[1].split("</style>", 1)[0]
+    mobile, desktop = css.split("@media (min-width: 520px)", 1)
+    assert "min-height: 100%; background: #e4edf8;" in _css_rule(mobile, "html, body")
+    stage = _css_rule(mobile, ".stage")
+    assert "min-height: 100%; min-height: 100dvh;" in stage
+    assert not re.search(r"(?<!-)\bheight:", stage)
+    shell = _css_rule(mobile, ".shell")
+    assert "height: auto;" in shell and "overflow-y: auto" not in shell
+    assert "overflow: visible;" in stage and "overflow: visible;" in shell
+    layer = _css_rule(mobile, ".stage::before")
+    assert "radial-gradient(" in stage and "linear-gradient(" in stage
+    for value in ("position: fixed;", "inset: 0;", "pointer-events: none;", "background: var(--stage-gradient);"):
+        assert value in layer
+    assert mobile.index(".lg-host {") < mobile.index(".dock {")
+    dock = _css_rule(mobile, ".dock")
+    assert "position: fixed;" in dock
+    assert "bottom: 10px; bottom: max(10px, var(--bottom));" in dock
+    main = _css_rule(mobile, "main")
+    assert "padding-bottom: calc(102px + var(--bottom));" in main
+    assert "padding-bottom: calc(92px + max(10px, var(--bottom)));" in main
+    assert "background: #e4ebf5;" in _css_rule(desktop, "html, body")
+    preview = _css_rule(desktop, ".stage")
+    assert "width: 480px;" in preview and "min-height: 0;" in preview and "background: var(--stage-gradient);" in preview
+    assert "display: none;" in _css_rule(desktop, ".stage::before")
+    assert "overflow-y: auto;" in _css_rule(desktop, ".shell")
+    assert "position: absolute; bottom: 14px;" in _css_rule(desktop, ".dock")
+
+
+def test_portal_selects_keep_mobile_height_and_inline_arrow():
+    portal = _read("portal.html")
+    assert "https://" not in portal and "crypto.randomUUID" not in portal
+    select = _css_rule(portal, "select")
+    for value in ("-webkit-appearance: none; appearance: none;", "height: 42px; min-height: 42px;",
+                  'background-image: url("data:image/svg+xml,',
+                  "http://www.w3.org/2000/svg", "background-size: 16px 16px;"):
+        assert value in select
+    label = _css_rule(portal, ".period-label > span")
+    assert "flex: none;" in label and "white-space: nowrap;" in label
+    for selector, color in ((".period-label select", "#f2f5fa"), ("#history-calendar select", "#f3f6fb")):
+        rule = _css_rule(portal, selector)
+        assert f"background-color: {color};" in rule
+        assert "background:" not in rule
+        assert "width: 100%;" in rule
+    assert "height: 44px; min-height: 44px;" in _css_rule(portal, "#history-calendar select")
+
+
 # ── ① 全部页面标题统一 IMTask ───────────────────────────────────────────
 def test_all_h5_titles_are_imtask():
     for name in PAGES:

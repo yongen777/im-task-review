@@ -19,10 +19,13 @@
       --gutter: 16px;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      min-height: 100%;
+      background: #e4edf8;
+    }
     body {
       margin: 0;
       color: var(--ink);
-      background: #e4ebf5;
       font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
       -webkit-font-smoothing: antialiased;
     }
@@ -41,40 +44,33 @@
     button:disabled { opacity: 0.5; cursor: default; }
     :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
     .stage {
-      position: relative;
-      height: 100vh;
-      height: 100dvh;
-      overflow: hidden;
-      background:
+      --stage-gradient:
         radial-gradient(ellipse 90% 45% at 18% 6%, rgba(56, 152, 255, 0.36), transparent 62%),
         radial-gradient(ellipse 75% 42% at 88% 18%, rgba(129, 140, 248, 0.28), transparent 60%),
         radial-gradient(ellipse 85% 40% at 22% 88%, rgba(56, 189, 248, 0.28), transparent 65%),
         radial-gradient(ellipse 70% 35% at 86% 78%, rgba(251, 191, 36, 0.18), transparent 60%),
         linear-gradient(180deg, #e7effa, #f2f5fb 48%, #e4edf8);
+      position: relative;
+      min-height: 100%;
+      min-height: 100dvh;
+      background: transparent;
+      overflow: visible;
+    }
+    .stage::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background: var(--stage-gradient);
     }
     .shell {
-      height: 100%;
-      overflow-x: hidden;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      scrollbar-width: none;
-      scroll-padding: calc(56px + env(safe-area-inset-top, 0px)) 0 calc(100px + var(--bottom));
-    }
-    .shell::-webkit-scrollbar { display: none; }
-    @media (min-width: 520px) {
-      .stage {
-        width: 480px;
-        margin: 16px auto;
-        height: calc(100vh - 32px);
-        height: calc(100dvh - 32px);
-        border-radius: 32px;
-        box-shadow: 0 22px 64px rgba(15, 23, 42, 0.15), 0 2px 8px rgba(15, 23, 42, 0.06);
-      }
+      position: relative;
+      z-index: 1;
+      height: auto;
+      overflow: visible;
     }
     header {
-      position: sticky;
-      top: 0;
-      z-index: 10;
       padding-top: env(safe-area-inset-top, 0px);
       padding-left: calc(12px + var(--left));
       padding-right: calc(12px + var(--right));
@@ -82,40 +78,6 @@
       grid-template-columns: 44px 1fr 44px;
       align-items: center;
     }
-    header::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      z-index: 0;
-      pointer-events: none;
-      opacity: 0;
-      transition: opacity 180ms;
-      background: rgba(242, 245, 250, 0.96);
-      box-shadow: 0 0.5px rgba(15, 23, 42, 0.08);
-    }
-    @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-      header::before {
-        background: rgba(242, 245, 250, 0.78);
-        -webkit-backdrop-filter: blur(20px) saturate(180%);
-        backdrop-filter: blur(20px) saturate(180%);
-      }
-    }
-    header.is-scrolled::before { opacity: 1; }
-    header > * {
-      position: relative;
-      z-index: 1;
-    }
-    .compact-title {
-      grid-column: 2;
-      text-align: center;
-      font-size: 17px;
-      font-weight: 600;
-      opacity: 0;
-      transform: translateY(6px);
-      pointer-events: none;
-      transition: opacity 180ms, transform 220ms;
-    }
-    .is-scrolled .compact-title { opacity: 1; transform: translateY(0); }
     .page-back, #admin-btn { width: 44px; height: 44px; border-radius: 50%; }
     .page-back svg { width: 24px; vertical-align: middle; }
     #admin-btn {
@@ -136,7 +98,10 @@
       line-height: 1.2;
       margin-bottom: 18px;
     }
-    main { padding-bottom: calc(106px + var(--bottom)); }
+    main {
+      padding-bottom: calc(102px + var(--bottom));
+      padding-bottom: calc(92px + max(10px, var(--bottom)));
+    }
     .lg-host {
       position: relative;
       border-radius: var(--lg-r);
@@ -196,12 +161,41 @@
       background: radial-gradient(circle at var(--lg-mx, 50%) var(--lg-my, 15%), #ffffff77, transparent 58%);
     }
     .dock {
-      position: absolute;
-      bottom: calc(14px + var(--bottom));
+      position: fixed;
+      bottom: 10px;
+      bottom: max(10px, var(--bottom));
       left: calc(var(--gutter) + var(--left));
       right: calc(var(--gutter) + var(--right));
       --lg-r: 32px;
       z-index: 12;
+    }
+    @media (min-width: 520px) {
+      html, body { background: #e4ebf5; }
+      .stage {
+        width: 480px;
+        margin: 16px auto;
+        min-height: 0;
+        height: calc(100vh - 32px);
+        height: calc(100dvh - 32px);
+        overflow: hidden;
+        border-radius: 32px;
+        background: var(--stage-gradient);
+        box-shadow: 0 22px 64px rgba(15, 23, 42, 0.15), 0 2px 8px rgba(15, 23, 42, 0.06);
+      }
+      .stage::before { display: none; }
+      .shell {
+        height: 100%;
+        overflow-x: hidden;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        scrollbar-width: none;
+        scroll-padding: 0 0 calc(100px + var(--bottom));
+      }
+      .shell::-webkit-scrollbar { display: none; }
+      .dock {
+        position: absolute;
+        bottom: 14px;
+      }
     }
     .dock-grid {
       position: relative;
@@ -304,13 +298,11 @@
       color: var(--ink);
       font-weight: 600;
     }
-    .history-filter, select {
+    .history-filter {
       border: 1px solid rgba(255,255,255,0.9);
       background: rgba(255,255,255,0.72);
       border-radius: 22px;
       min-height: 44px;
-    }
-    .history-filter {
       display: flex;
       align-items: center;
       padding: 0 8px 0 12px;
@@ -349,7 +341,25 @@
       border-left: 1px solid var(--line);
       margin-left: 4px;
     }
-    select { padding: 0 10px; border-radius: 12px; min-width: 0; }
+    select {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 42px;
+      min-height: 42px;
+      min-width: 0;
+      padding: 8px 34px 8px 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(15, 23, 42, 0.12);
+      background-color: #f3f6fb;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='%23616978' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      background-size: 16px 16px;
+      color: var(--ink);
+      font-size: 14px;
+      line-height: 1.3;
+      text-overflow: ellipsis;
+    }
     .card {
       background: rgba(255,255,255,0.86);
       border: 1px solid rgba(255,255,255,0.96);
@@ -432,7 +442,13 @@
     .empty { padding: 28px 16px; text-align: center; color: var(--muted); }
     .empty p:not(:last-child) { margin-bottom: 12px; }
     .period-label, .progress-head { margin-top: 12px; color: var(--muted); font-size: 13px; }
-    .period-label select { flex: 1; max-width: 220px; background: #f2f5fa; }
+    .period-label > span { flex: none; white-space: nowrap; }
+    .period-label select {
+      flex: 1;
+      width: 100%;
+      max-width: 210px;
+      background-color: #f2f5fa;
+    }
     .kpis {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -573,8 +589,10 @@
       margin: 12px 0;
     }
     #history-calendar select {
+      width: 100%;
+      height: 44px;
       min-height: 44px;
-      background: #f3f6fb;
+      background-color: #f3f6fb;
       border: 1px solid rgba(15, 23, 42, 0.10);
     }
     .calendar-grid {
@@ -629,7 +647,6 @@
           <button type="button" id="page-back" class="page-back" aria-label="返回上一级" title="返回上一级" hidden>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
           </button>
-        <span class="compact-title" aria-hidden="true">个人任务工作台</span>
         <small data-bot-name>{{BOT_NAME}}</small>
         <button type="button" id="admin-btn" class="lg-host" data-elastic="0.24"
           aria-label="有问题就找管理员" aria-haspopup="dialog" aria-controls="admin-dialog">
@@ -879,18 +896,10 @@
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(type => document.addEventListener(type, releaseGlass));
 
     const shell = document.querySelector('.shell');
-    const header = shell.querySelector('header');
-    const largeTitle = shell.querySelector('.large-title');
-    function syncHeader() {
-      header.classList.toggle('is-scrolled', shell.scrollTop >= largeTitle.offsetHeight);
-    }
     function resetScroll() {
+      window.scrollTo(0, 0);
       shell.scrollTop = 0;
-      syncHeader();
     }
-    shell.addEventListener('scroll', syncHeader, { passive: true });
-    window.addEventListener('resize', syncHeader);
-    syncHeader();
     const CHEVRON_SVG = '<svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>';
     const ATTACHMENT_ICON_SVG = '<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5.5 6.5 10a1.4 1.4 0 0 1-2-2l4.8-4.8a2.7 2.7 0 0 1 3.8 3.8l-5.6 5.6a3.7 3.7 0 0 1-5.2-5.2l4.9-4.9"/></svg>';
     const params = new URLSearchParams(location.hash.slice(1));
@@ -1275,7 +1284,6 @@
       };
       const previous = document.getElementById('home-history');
       if (previous) previous.replaceWith(section); else main.appendChild(section);
-      syncHeader();
       const results = section.querySelector('[data-history-results]');
       bindHistory(results);
       try {
