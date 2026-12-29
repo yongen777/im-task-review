@@ -99,8 +99,7 @@
       margin-bottom: 18px;
     }
     main {
-      padding-bottom: calc(102px + var(--bottom));
-      padding-bottom: calc(92px + max(10px, var(--bottom)));
+      padding-bottom: calc(80px + var(--bottom));
     }
     .lg-host {
       position: relative;
@@ -134,7 +133,7 @@
       .dock .lg-warp, #admin-btn .lg-warp { background: rgba(255,255,255,0.96); }
     }
     .lg-content { position: relative; }
-    #admin-btn:active, .dock:active { transform: scale(0.97); }
+    #admin-btn:active { transform: scale(0.97); }
     .lg-rim-1, .lg-rim-2 {
       padding: 1.5px;
       -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -162,11 +161,11 @@
     }
     .dock {
       position: fixed;
-      bottom: 10px;
-      bottom: max(10px, var(--bottom));
-      left: calc(var(--gutter) + var(--left));
-      right: calc(var(--gutter) + var(--right));
-      --lg-r: 32px;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      padding: 0 var(--right) var(--bottom) var(--left);
+      --lg-r: 22px 22px 0 0;
       z-index: 12;
     }
     @media (min-width: 520px) {
@@ -192,10 +191,16 @@
         scroll-padding: 0 0 calc(100px + var(--bottom));
       }
       .shell::-webkit-scrollbar { display: none; }
+      main { padding-bottom: calc(96px + var(--bottom)); }
       .dock {
         position: absolute;
         bottom: 14px;
+        left: calc(var(--gutter) + var(--left));
+        right: calc(var(--gutter) + var(--right));
+        padding: 0;
+        --lg-r: 32px;
       }
+      .dock:active { transform: scale(0.97); }
     }
     .dock-grid {
       position: relative;
@@ -550,7 +555,7 @@
     .admin-phone-empty { color: var(--muted); }
     .toast {
       position: fixed;
-      bottom: calc(90px + var(--bottom));
+      bottom: calc(78px + var(--bottom));
       left: 50%;
       transform: translateX(-50%);
       width: max-content;
@@ -782,16 +787,27 @@
       !/Firefox|FxiOS|CriOS|EdgiOS|iPhone|iPad|iPod/.test(navigator.userAgent) &&
       window.CSS && CSS.supports('backdrop-filter', 'url(#lg-opt-filter-0)');
 
+    function isMobileDock(host) {
+      return host.classList.contains('dock') && window.innerWidth < 520;
+    }
+
     function updateGlass(host) {
       if (!supportsOptics) return;
       const width = host.offsetWidth, height = host.offsetHeight;
       const previous = glassFilters.get(host);
+      const warp = host.querySelector('.lg-warp');
+      if (isMobileDock(host)) {
+        warp.style.removeProperty('backdrop-filter');
+        warp.style.removeProperty('-webkit-backdrop-filter');
+        previous?.filter.remove();
+        glassFilters.delete(host);
+        return;
+      }
       if (!width || !height || (previous?.width === width && previous.height === height)) return;
       const radius = Math.min(width / 2, height / 2, parseFloat(getComputedStyle(host).borderTopLeftRadius));
       const bevel = Math.min(height * 0.5, 32);
       const maxShiftPx = bevel * 0.24;
       const scale = Number(((maxShiftPx * 2.15) / height).toFixed(4));
-      const warp = host.querySelector('.lg-warp');
       let url;
       try {
         url = buildShaderDisplacementUrl(width, height, radius, scale);
@@ -850,9 +866,8 @@
       if (window.ResizeObserver) {
         const observer = new ResizeObserver(scheduleResize);
         glassHosts.forEach(host => observer.observe(host));
-      } else {
-        window.addEventListener('resize', scheduleResize);
       }
+      window.addEventListener('resize', scheduleResize);
       requestAnimationFrame(updateAll);
     }
 
@@ -868,8 +883,14 @@
     function releaseGlass() {
       glassHosts.forEach(host => { host.style.transform = ''; });
     }
+    window.addEventListener('resize', () => {
+      glassHosts.forEach(host => {
+        if (isMobileDock(host)) host.style.transform = '';
+      });
+    });
     document.addEventListener('pointermove', event => {
       glassHosts.forEach(host => {
+        if (isMobileDock(host)) return;
         const rect = host.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
         const dx = event.clientX - rect.left - rect.width / 2;
@@ -891,7 +912,7 @@
     }, { passive: true });
     document.addEventListener('pointerdown', event => {
       const host = event.target.closest('#admin-btn, .dock');
-      if (host && !reducedMotion.matches) host.style.transform = 'scale(0.97)';
+      if (host && !isMobileDock(host) && !reducedMotion.matches) host.style.transform = 'scale(0.97)';
     });
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(type => document.addEventListener(type, releaseGlass));
 
