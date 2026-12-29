@@ -165,6 +165,36 @@ def test_portal_second_level_switch_and_swipe():
     assert "history-filter" in portal and "全部日期" in portal and "加载更多" in portal
 
 
+def test_portal_history_live_search_preserves_input_and_guards_races():
+    portal = _read("portal.html")
+    history = portal.split("function showHistory(", 1)[1].split("function renderHistoryResults(", 1)[0]
+    assert "async function loadHistoryResults(" in history
+    mount, load = history.split("async function loadHistoryResults(", 1)
+    poll = portal.split("async function refreshHistory(", 1)[1].split("\n    }", 1)[0]
+
+    for event in ("compositionstart", "compositionend", "input"):
+        assert f"input.addEventListener('{event}'" in mount
+    assert "if (isComposing) return;" in mount
+    assert "scheduleSearch(query ? 250 : 0)" in mount
+    assert "historySearchTimer = setTimeout(" in mount
+    assert "loadHistoryResults(section, 0, [], false)" in mount
+    assert "event.preventDefault();" in mount and "scheduleSearch(0)" in mount
+    assert "clearTimeout(historySearchTimer)" in portal
+    assert "clearHistorySearchTimer()" in load
+    assert "replaceWith(section)" not in portal
+    assert "showHistory(" not in mount.split("const input = search.querySelector", 1)[1]
+    assert "data-history-search" in mount and "data-history-search" not in load
+    assert "results.innerHTML" in load and "section.innerHTML" not in load
+    assert "const reqId = ++historyRequestId;" in load
+    guard = "if (!section.isConnected || reqId !== historyRequestId) return;"
+    success, failure = load.split("catch (error)", 1)
+    assert guard in success.split("await api('history'", 1)[1]
+    assert guard in failure
+    assert "historySearchTimer === null" in poll.split("if (!canRefresh())", 1)[0]
+    assert "const reqId = historyRequestId;" in poll
+    assert "reqId === historyRequestId && canRefresh()" in poll.split("await api('history'", 1)[1]
+
+
 def test_info_returns_history_count_matching_records(portal):
     """info.history_count（二级 Tab 徽标）与 submission_history 全量口径一致。"""
     from fastapi import FastAPI

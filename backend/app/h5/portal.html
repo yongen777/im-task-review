@@ -621,6 +621,11 @@
       * { transition: none !important; }
       .lg-host, .primary:active, .secondary:active { transform: none !important; }
     }
+    /* 临时 5 秒红底定性测试（仅移动端，确认后立即移除） */
+    @media (max-width: 519px) {
+      html, body { background: #ff0000 !important; }
+      .stage { border-bottom: 4px solid #ff0000 !important; }
+    }
   </style>
 </head>
 <body>
@@ -1075,6 +1080,7 @@
     let pollTimer;
     function expiry() {
       expired = true;
+      clearHistorySearchTimer();
       clearInterval(pollTimer);
       if (!document.getElementById('image-viewer').hidden) viewerClose(false);
       closeAdminDialog();
@@ -1152,6 +1158,13 @@
       return shanghaiTime().slice(0, 10);
     }
     let historyDate = '', historyQuery = '';
+    let historySearchTimer = null;
+    let historyRequestId = 0;
+
+    function clearHistorySearchTimer() {
+      clearTimeout(historySearchTimer);
+      historySearchTimer = null;
+    }
     let todoQuery = '', adhocQuery = '', publishedQuery = '';
 
     function bindListSearch(input, items, empty, onQuery) {
@@ -1231,8 +1244,13 @@
       if (date && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > shanghaiToday())) return;
       closeHistoryCalendar();
       historyDate = date;
-      showHistory();
-      main.querySelector('[data-history-date]')?.focus({ preventScroll: true });
+      const section = document.getElementById('home-history');
+      if (!section) return;
+      const trigger = section.querySelector('[data-history-date]');
+      trigger.querySelector('span').textContent = date ? displayHistoryDate(date) : '全部日期';
+      section.querySelector('[data-history-all]').hidden = !date;
+      loadHistoryResults(section, 0, [], true);
+      trigger.focus({ preventScroll: true });
     }
 
     calendarYear.onchange = () => renderCalendar(Number(calendarMonth.value));
@@ -1245,68 +1263,121 @@
     document.getElementById('calendar-today').onclick = () => chooseHistoryDate(shanghaiToday());
     historyCalendar.addEventListener('click', event => { if (event.target === historyCalendar) closeHistoryCalendar(); });
 
-    async function showHistory(offset = 0, previousItems = []) {
-      const date = historyDate;
-      const q = historyQuery;
+    function showHistory() {
+      const existing = document.getElementById('home-history');
+      if (existing) return loadHistoryResults(existing, 0, [], true);
       const section = document.createElement('section');
       section.id = 'home-history';
       section.innerHTML = '<div class="history-filter"><button type="button" class="history-date-trigger" ' +
         'data-history-date aria-haspopup="dialog" aria-controls="history-calendar"><span>' +
-        (date ? displayHistoryDate(date) : '全部日期') + '</span>' + CHEVRON_SVG + '</button>' +
-        (date ? '<button type="button" data-history-all aria-label="清除日期">清除</button>' : '') +
+        (historyDate ? displayHistoryDate(historyDate) : '全部日期') + '</span>' + CHEVRON_SVG + '</button>' +
+        '<button type="button" data-history-all aria-label="清除日期">清除</button>' +
         '<form data-history-search>' + SEARCH_ICON + '<input type="search" aria-label="搜索提交记录的任务名称" ' +
-        'placeholder="搜索任务名称" value="' + esc(q) + '"><button type="submit">搜索</button></form></div>' +
-        '<div data-history-results>' + historyCards(previousItems, true) + '<div class="card empty">正在读取提交记录…</div></div>';
+        'placeholder="搜索任务名称" value="' + esc(historyQuery) + '"><button type="submit">搜索</button></form></div>' +
+        '<div data-history-results></div>';
       section.querySelector('[data-history-date]').onclick = openHistoryCalendar;
       const clear = section.querySelector('[data-history-all]');
-      if (clear) clear.onclick = () => chooseHistoryDate('');
+      clear.hidden = !historyDate;
+      clear.onclick = () => chooseHistoryDate('');
       const search = section.querySelector('[data-history-search]');
+      const input = search.querySelector('input');
+      let isComposing = false;
+      function scheduleSearch(delay) {
+        clearHistorySearchTimer();
+        historyQuery = input.value.trim();
+        // 防抖期间旧请求也不能更新列表，旧分页按钮不能继续追加。
+        historyRequestId++;
+        const action = section.querySelector('[data-history-results] .pager button, [data-history-results] .empty button');
+        if (action) action.disabled = true;
+        historySearchTimer = setTimeout(() => loadHistoryResults(section, 0, [], false), delay);
+      }
+      input.addEventListener('compositionstart', () => {
+        isComposing = true;
+        clearHistorySearchTimer();
+        historyRequestId++;
+      });
+      input.addEventListener('compositionend', () => {
+        isComposing = false;
+        scheduleSearch(0);
+      });
+      input.addEventListener('input', () => {
+        if (isComposing) return;
+        const query = input.value.trim();
+        // 部分浏览器在 compositionend 后再发一次同值 input。
+        if (historySearchTimer !== null && query === historyQuery) return;
+        scheduleSearch(query ? 250 : 0);
+      });
       search.onsubmit = event => {
         event.preventDefault();
-        historyQuery = search.querySelector('input').value.trim();
-        showHistory();
+        scheduleSearch(0);
       };
-      const previous = document.getElementById('home-history');
-      if (previous) previous.replaceWith(section); else main.appendChild(section);
+      main.appendChild(section);
+      return loadHistoryResults(section, 0, [], true);
+    }
+
+    async function loadHistoryResults(section, offset = 0, previousItems = [], showLoading = false) {
+      clearHistorySearchTimer();
+      const reqId = ++historyRequestId;
+      const date = historyDate, q = historyQuery;
+      section.dataset.canRefresh = 'false';
       const results = section.querySelector('[data-history-results]');
-      bindHistory(results);
+      if (showLoading) {
+        delete results.dataset.snapshot;
+        results.innerHTML = '<div class="card empty">正在读取提交记录…</div>';
+      }
       try {
         const result = await api('history', { offset, date, q });
-        if (!section.isConnected) return;
-        renderHistoryResults(results, result, offset, previousItems, date, q);
+        if (!section.isConnected || reqId !== historyRequestId) return;
+        renderHistoryResults(section, result, offset, previousItems, date, q);
         section.dataset.canRefresh = String(offset === 0);
       } catch (error) {
-        if (!section.isConnected) return;
+        if (!section.isConnected || reqId !== historyRequestId) return;
+        delete results.dataset.snapshot;
         results.innerHTML = historyCards(previousItems, true) + '<div class="card empty"><p></p><button type="button" class="secondary">重试</button></div>';
         bindHistory(results);
         results.querySelector('.empty p').textContent = error.message;
-        results.querySelector('.empty button').onclick = () => showHistory(offset, previousItems);
+        const retry = results.querySelector('.empty button');
+        retry.onclick = () => {
+          retry.disabled = true;
+          loadHistoryResults(section, offset, previousItems);
+        };
         toast(error.message);
       }
     }
-    function renderHistoryResults(results, result, offset, previousItems, date, q) {
+    function renderHistoryResults(section, result, offset, previousItems, date, q) {
+      const results = section.querySelector('[data-history-results]');
       const items = result.items || [];
       const matched = [...previousItems, ...items];
-      const snapshot = JSON.stringify([matched, result.has_more]);
-      if (results.dataset.snapshot === snapshot) return;
+      const snapshot = JSON.stringify([date, q, matched, result.has_more]);
+      if (results.dataset.snapshot === snapshot) {
+        const more = results.querySelector('.pager button');
+        if (more) more.disabled = false;
+        return;
+      }
       results.dataset.snapshot = snapshot;
       results.innerHTML = (matched.length ? historyCards(matched, true) : '<div class="card empty">' +
         (q ? '没有匹配的提交记录' : date ? '这一天暂无提交记录' : '暂无提交记录') + '</div>') +
         (result.has_more ? '<div class="pager"><button type="button" class="secondary">加载更多</button></div>' : '');
       bindHistory(results);
       const more = results.querySelector('.pager button');
-      if (more) more.onclick = () => showHistory(offset + items.length, matched);
+      if (more) more.onclick = () => {
+        more.disabled = true;
+        loadHistoryResults(section, offset + items.length, matched, false);
+      };
     }
 
     async function refreshHistory(section) {
-      const canRefresh = () => section.isConnected && section.dataset.canRefresh === 'true' &&
+      const canRefresh = () => historySearchTimer === null && section.isConnected && section.dataset.canRefresh === 'true' &&
         !section.contains(document.activeElement) && !historyCalendar.open &&
         !historyCalendar.classList.contains('fallback-open') && !section.querySelector('[data-history][disabled]');
       if (!canRefresh()) return;
+      const reqId = historyRequestId;
       const date = historyDate, q = historyQuery;
       try {
         const result = await api('history', { offset: 0, date, q });
-        if (canRefresh()) renderHistoryResults(section.querySelector('[data-history-results]'), result, 0, [], date, q);
+        if (reqId === historyRequestId && canRefresh()) {
+          renderHistoryResults(section, result, 0, [], date, q);
+        }
       } catch (error) { /* 静默刷新失败保留当前列表 */ }
     }
 
@@ -1388,6 +1459,7 @@
     }
     function switchTodoView(next) {
       if (todoView === next) return;
+      clearHistorySearchTimer();
       todoView = next;
       params.set('tab', next === 'history' ? 'history' : 'todo');
       history.replaceState(null, '', '#' + params.toString());
@@ -1425,7 +1497,9 @@
         });
       }
       updateTodoSwitch(control);
-      control.nextElementSibling?.remove();
+      if (todoView !== 'history' || control.nextElementSibling?.id !== 'home-history') {
+        control.nextElementSibling?.remove();
+      }
       if (todoView === 'history') return showHistory();
       const body = document.createElement('section');
       body.id = 'home-todos';
@@ -1504,6 +1578,7 @@
       });
     }
     function setTab(next) {
+      clearHistorySearchTimer();
       tab = next;
       params.set('tab', next === 'todo' ? (todoView === 'history' ? 'history' : 'todo') : next);
       history.replaceState(null, '', '#' + params.toString());
