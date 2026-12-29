@@ -20,8 +20,10 @@
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body {
-      min-height: 100%;
+      height: 100%;
+      overflow: hidden;
       background: #e4edf8;
+      overscroll-behavior: none;
     }
     body {
       margin: 0;
@@ -51,25 +53,22 @@
         radial-gradient(ellipse 70% 35% at 86% 78%, rgba(251, 191, 36, 0.18), transparent 60%),
         linear-gradient(180deg, #e7effa, #f2f5fb 48%, #e4edf8);
       position: relative;
-      min-height: 100%;
-      min-height: 100dvh;
-      background: transparent;
-      overflow: visible;
-    }
-    .stage::before {
-      content: "";
-      position: fixed;
-      inset: 0;
-      z-index: 0;
-      pointer-events: none;
+      height: 100%;
+      overflow: hidden;
       background: var(--stage-gradient);
     }
     .shell {
       position: relative;
       z-index: 1;
-      height: auto;
-      overflow: visible;
+      height: 100%;
+      overflow-x: hidden;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-y: contain;
+      scrollbar-width: none;
+      scroll-padding: 0 0 calc(92px + var(--bottom));
     }
+    .shell::-webkit-scrollbar { display: none; }
     header {
       padding-top: env(safe-area-inset-top, 0px);
       padding-left: calc(12px + var(--left));
@@ -99,7 +98,7 @@
       margin-bottom: 18px;
     }
     main {
-      padding-bottom: calc(80px + var(--bottom));
+      padding-bottom: calc(92px + var(--bottom));
     }
     .lg-host {
       position: relative;
@@ -133,7 +132,7 @@
       .dock .lg-warp, #admin-btn .lg-warp { background: rgba(255,255,255,0.96); }
     }
     .lg-content { position: relative; }
-    #admin-btn:active { transform: scale(0.97); }
+    #admin-btn:active, .dock:active { transform: scale(0.97); }
     .lg-rim-1, .lg-rim-2 {
       padding: 1.5px;
       -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -160,12 +159,12 @@
       background: radial-gradient(circle at var(--lg-mx, 50%) var(--lg-my, 15%), #ffffff77, transparent 58%);
     }
     .dock {
-      position: fixed;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      padding: 0 var(--right) var(--bottom) var(--left);
-      --lg-r: 22px 22px 0 0;
+      position: absolute;
+      bottom: calc(10px + var(--bottom));
+      left: calc(var(--gutter) + var(--left));
+      right: calc(var(--gutter) + var(--right));
+      padding: 0;
+      --lg-r: 32px;
       z-index: 12;
     }
     @media (min-width: 520px) {
@@ -176,31 +175,11 @@
         min-height: 0;
         height: calc(100vh - 32px);
         height: calc(100dvh - 32px);
-        overflow: hidden;
         border-radius: 32px;
-        background: var(--stage-gradient);
         box-shadow: 0 22px 64px rgba(15, 23, 42, 0.15), 0 2px 8px rgba(15, 23, 42, 0.06);
       }
-      .stage::before { display: none; }
-      .shell {
-        height: 100%;
-        overflow-x: hidden;
-        overflow-y: auto;
-        overscroll-behavior: contain;
-        scrollbar-width: none;
-        scroll-padding: 0 0 calc(100px + var(--bottom));
-      }
-      .shell::-webkit-scrollbar { display: none; }
       main { padding-bottom: calc(96px + var(--bottom)); }
-      .dock {
-        position: absolute;
-        bottom: 14px;
-        left: calc(var(--gutter) + var(--left));
-        right: calc(var(--gutter) + var(--right));
-        padding: 0;
-        --lg-r: 32px;
-      }
-      .dock:active { transform: scale(0.97); }
+      .dock { bottom: 14px; }
     }
     .dock-grid {
       position: relative;
@@ -555,7 +534,7 @@
     .admin-phone-empty { color: var(--muted); }
     .toast {
       position: fixed;
-      bottom: calc(78px + var(--bottom));
+      bottom: calc(86px + var(--bottom));
       left: 50%;
       transform: translateX(-50%);
       width: max-content;
@@ -787,22 +766,11 @@
       !/Firefox|FxiOS|CriOS|EdgiOS|iPhone|iPad|iPod/.test(navigator.userAgent) &&
       window.CSS && CSS.supports('backdrop-filter', 'url(#lg-opt-filter-0)');
 
-    function isMobileDock(host) {
-      return host.classList.contains('dock') && window.innerWidth < 520;
-    }
-
     function updateGlass(host) {
       if (!supportsOptics) return;
       const width = host.offsetWidth, height = host.offsetHeight;
       const previous = glassFilters.get(host);
       const warp = host.querySelector('.lg-warp');
-      if (isMobileDock(host)) {
-        warp.style.removeProperty('backdrop-filter');
-        warp.style.removeProperty('-webkit-backdrop-filter');
-        previous?.filter.remove();
-        glassFilters.delete(host);
-        return;
-      }
       if (!width || !height || (previous?.width === width && previous.height === height)) return;
       const radius = Math.min(width / 2, height / 2, parseFloat(getComputedStyle(host).borderTopLeftRadius));
       const bevel = Math.min(height * 0.5, 32);
@@ -883,14 +851,9 @@
     function releaseGlass() {
       glassHosts.forEach(host => { host.style.transform = ''; });
     }
-    window.addEventListener('resize', () => {
-      glassHosts.forEach(host => {
-        if (isMobileDock(host)) host.style.transform = '';
-      });
-    });
+    window.addEventListener('resize', releaseGlass);
     document.addEventListener('pointermove', event => {
       glassHosts.forEach(host => {
-        if (isMobileDock(host)) return;
         const rect = host.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
         const dx = event.clientX - rect.left - rect.width / 2;
@@ -912,7 +875,7 @@
     }, { passive: true });
     document.addEventListener('pointerdown', event => {
       const host = event.target.closest('#admin-btn, .dock');
-      if (host && !isMobileDock(host) && !reducedMotion.matches) host.style.transform = 'scale(0.97)';
+      if (host && !reducedMotion.matches) host.style.transform = 'scale(0.97)';
     });
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(type => document.addEventListener(type, releaseGlass));
 

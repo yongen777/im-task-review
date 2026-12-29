@@ -44,51 +44,45 @@ def test_portal_header_scrolls_away_and_both_scroll_positions_reset():
         assert re.search(rf"function {switch}\(next\).*?resetScroll\(\);", portal, re.S)
 
 
-def test_portal_mobile_document_scroll_and_desktop_preview():
+def test_portal_mobile_fullscreen_shell_and_desktop_preview():
     portal = _read("portal.html")
     css = portal.split("<style>", 1)[1].split("</style>", 1)[0]
     mobile, desktop = css.split("@media (min-width: 520px)", 1)
-    assert "min-height: 100%; background: #e4edf8;" in _css_rule(mobile, "html, body")
+    assert "height: 100%; overflow: hidden; background: #e4edf8; overscroll-behavior: none;" in _css_rule(
+        mobile, "html, body"
+    )
     stage = _css_rule(mobile, ".stage")
-    assert "min-height: 100%; min-height: 100dvh;" in stage
-    assert not re.search(r"(?<!-)\bheight:", stage)
-    shell = _css_rule(mobile, ".shell")
-    assert "height: auto;" in shell and "overflow-y: auto" not in shell
-    assert "overflow: visible;" in stage and "overflow: visible;" in shell
-    layer = _css_rule(mobile, ".stage::before")
     assert "radial-gradient(" in stage and "linear-gradient(" in stage
-    for value in ("position: fixed;", "inset: 0;", "pointer-events: none;", "background: var(--stage-gradient);"):
-        assert value in layer
+    assert "position: relative; height: 100%; overflow: hidden; background: var(--stage-gradient);" in stage
+    assert "height: 100dvh;" not in mobile
+    assert ".stage::before" not in css
+
+    shell = _css_rule(mobile, ".shell")
+    assert "position: relative; z-index: 1; height: 100%;" in shell
+    assert "overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch;" in shell
+    assert "overscroll-behavior-y: contain; scrollbar-width: none;" in shell
+    assert "scroll-padding: 0 0 calc(92px + var(--bottom));" in shell
+    assert "display: none;" in _css_rule(mobile, ".shell::-webkit-scrollbar")
+    assert "padding-bottom: calc(92px + var(--bottom));" in _css_rule(mobile, "main")
+
     assert mobile.index(".lg-host {") < mobile.index(".dock {")
     dock = _css_rule(mobile, ".dock")
-    for value in ("position: fixed;", "bottom: 0;", "left: 0;", "right: 0;",
-                  "padding: 0 var(--right) var(--bottom) var(--left);",
-                  "--lg-r: 22px 22px 0 0;", "z-index: 12;"):
+    for value in ("position: absolute;", "bottom: calc(10px + var(--bottom));",
+                  "left: calc(var(--gutter) + var(--left));", "right: calc(var(--gutter) + var(--right));",
+                  "padding: 0;", "--lg-r: 32px;", "z-index: 12;"):
         assert value in dock
-    assert "padding-bottom: calc(80px + var(--bottom));" in _css_rule(mobile, "main")
-    assert "bottom: calc(78px + var(--bottom));" in _css_rule(css, ".toast")
-    assert ".dock:active" not in mobile
-    assert "transform: scale(0.97);" in _css_rule(mobile, "#admin-btn:active")
+    assert "bottom: calc(86px + var(--bottom));" in _css_rule(css, ".toast")
+    assert "transform: scale(0.97);" in _css_rule(mobile, "#admin-btn:active, .dock:active")
+    assert "isMobileDock" not in portal
+    assert "if (host && !reducedMotion.matches) host.style.transform = 'scale(0.97)';" in portal
+
     assert "background: #e4ebf5;" in _css_rule(desktop, "html, body")
     preview = _css_rule(desktop, ".stage")
-    assert "width: 480px;" in preview and "min-height: 0;" in preview and "background: var(--stage-gradient);" in preview
-    assert "display: none;" in _css_rule(desktop, ".stage::before")
-    assert "overflow-y: auto;" in _css_rule(desktop, ".shell")
-    dock = _css_rule(desktop, ".dock")
-    for value in ("position: absolute;", "bottom: 14px;", "padding: 0;", "--lg-r: 32px;",
-                  "left: calc(var(--gutter) + var(--left));", "right: calc(var(--gutter) + var(--right));"):
-        assert value in dock
+    assert "width: 480px; margin: 16px auto; min-height: 0;" in preview
+    assert "height: calc(100vh - 32px); height: calc(100dvh - 32px);" in preview
+    assert "border-radius: 32px;" in preview and "box-shadow:" in preview
     assert "padding-bottom: calc(96px + var(--bottom));" in _css_rule(desktop, "main")
-    assert "transform: scale(0.97);" in _css_rule(desktop, ".dock:active")
-
-    assert "host.classList.contains('dock') && window.innerWidth < 520" in portal
-    for event in ("pointermove", "pointerdown"):
-        handler = portal.split(f"addEventListener('{event}'", 1)[1].split("host.style.transform = 'scale(", 1)[0]
-        assert "isMobileDock(host)" in handler
-    optics = portal.split("function updateGlass(host)", 1)[1].split("buildShaderDisplacementUrl(", 1)[0]
-    assert "isMobileDock(host)" in optics
-    assert "warp.style.removeProperty('backdrop-filter')" in optics
-    assert "warp.style.removeProperty('-webkit-backdrop-filter')" in optics
+    assert _css_rule(desktop, ".dock") == "bottom: 14px;"
 
 
 def test_portal_selects_keep_mobile_height_and_inline_arrow():
