@@ -46,6 +46,8 @@ def test_portal_header_scrolls_away_and_both_scroll_positions_reset():
 
 def test_portal_mobile_fullscreen_shell_and_desktop_preview():
     portal = _read("portal.html")
+    assert "#ff0000" not in portal.lower()
+    assert "临时 5 秒红底定性测试" not in portal
     css = portal.split("<style>", 1)[1].split("</style>", 1)[0]
     mobile, desktop = css.split("@media (min-width: 520px)", 1)
     assert "height: 100%; overflow: hidden; background: #e4edf8; overscroll-behavior: none;" in _css_rule(
@@ -61,20 +63,31 @@ def test_portal_mobile_fullscreen_shell_and_desktop_preview():
     assert "position: relative; z-index: 1; height: 100%;" in shell
     assert "overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch;" in shell
     assert "overscroll-behavior-y: contain; scrollbar-width: none;" in shell
-    assert "scroll-padding: 0 0 calc(92px + var(--bottom));" in shell
+    assert "scroll-padding: 0 0 calc(80px + var(--bottom));" in shell
     assert "display: none;" in _css_rule(mobile, ".shell::-webkit-scrollbar")
-    assert "padding-bottom: calc(92px + var(--bottom));" in _css_rule(mobile, "main")
+    assert "padding-bottom: calc(80px + var(--bottom));" in _css_rule(mobile, "main")
 
     assert mobile.index(".lg-host {") < mobile.index(".dock {")
     dock = _css_rule(mobile, ".dock")
-    for value in ("position: absolute;", "bottom: calc(10px + var(--bottom));",
-                  "left: calc(var(--gutter) + var(--left));", "right: calc(var(--gutter) + var(--right));",
-                  "padding: 0;", "--lg-r: 32px;", "z-index: 12;"):
+    for value in ("position: absolute;", "bottom: 0; left: 0; right: 0;",
+                  "padding: 0 var(--right) var(--bottom) var(--left);", "--lg-r: 20px 20px 0 0;",
+                  "0 -4px 16px rgba(15, 23, 42, 0.06)", "0 -0.5px 0 rgba(15, 23, 42, 0.08)",
+                  "z-index: 12;"):
         assert value in dock
-    assert "bottom: calc(86px + var(--bottom));" in _css_rule(css, ".toast")
-    assert "transform: scale(0.97);" in _css_rule(mobile, "#admin-btn:active, .dock:active")
-    assert "isMobileDock" not in portal
-    assert "if (host && !reducedMotion.matches) host.style.transform = 'scale(0.97)';" in portal
+    warp = _css_rule(mobile, ".dock .lg-warp")
+    assert "rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.96) 75%, #ffffff 100%" in warp
+    assert "box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96);" in warp
+    assert _css_rule(mobile, ".dock .lg-rim-2") == "display: none;"
+    assert "bottom: calc(78px + var(--bottom));" in _css_rule(css, ".toast")
+    assert "transform: scale(0.97);" in _css_rule(mobile, "#admin-btn:active")
+    assert ".dock:active" not in mobile
+    assert "function isMobileDock(host)" in portal
+    assert "if (isMobileDock(host)) return;" in portal.split("function updateGlass(host)", 1)[1].split("const width", 1)[0]
+    move = portal.split("document.addEventListener('pointermove'", 1)[1].split("document.addEventListener('pointerdown'", 1)[0]
+    assert "if (isMobileDock(host)) return;" in move
+    assert "host && !isMobileDock(host) && !reducedMotion.matches" in portal
+    assert "window.addEventListener('resize', releaseGlass);" in portal
+    assert "host.style.transform = '';" in portal.split("function releaseGlass()", 1)[1].split("window.addEventListener", 1)[0]
 
     assert "background: #e4ebf5;" in _css_rule(desktop, "html, body")
     preview = _css_rule(desktop, ".stage")
@@ -82,7 +95,20 @@ def test_portal_mobile_fullscreen_shell_and_desktop_preview():
     assert "height: calc(100vh - 32px); height: calc(100dvh - 32px);" in preview
     assert "border-radius: 32px;" in preview and "box-shadow:" in preview
     assert "padding-bottom: calc(96px + var(--bottom));" in _css_rule(desktop, "main")
-    assert _css_rule(desktop, ".dock") == "bottom: 14px;"
+    dock = _css_rule(desktop, ".dock")
+    for value in ("bottom: 14px;", "left: calc(var(--gutter) + var(--left));",
+                  "right: calc(var(--gutter) + var(--right));", "padding: 0;", "--lg-r: 32px;",
+                  "0 8px 24px rgba(15, 23, 42, 0.08)", "0 1px 3px rgba(15, 23, 42, 0.04)",
+                  "0 0 0 0.75px rgba(15, 23, 42, 0.10)"):
+        assert value in dock
+    warp = _css_rule(desktop, ".dock .lg-warp")
+    assert warp == _css_rule(mobile, "#admin-btn .lg-warp")
+    filters = _css_rule(mobile, ".dock .lg-warp, #admin-btn .lg-warp")
+    assert "-webkit-backdrop-filter: blur(2.6px)" in filters and " backdrop-filter: blur(2.6px)" in filters
+    assert "rgba(255, 255, 255, 0.66) 0%, rgba(247, 250, 255, 0.56) 100%" in warp
+    assert "inset 0 1.5px 1.5px" in warp and "inset 0 -1px 2px" in warp
+    assert _css_rule(desktop, ".dock .lg-rim-2") == "display: block;"
+    assert "transform: scale(0.97);" in _css_rule(desktop, ".dock:active")
 
 
 def test_portal_selects_keep_mobile_height_and_inline_arrow():
@@ -93,14 +119,60 @@ def test_portal_selects_keep_mobile_height_and_inline_arrow():
                   'background-image: url("data:image/svg+xml,',
                   "http://www.w3.org/2000/svg", "background-size: 16px 16px;"):
         assert value in select
-    label = _css_rule(portal, ".period-label > span")
-    assert "flex: none;" in label and "white-space: nowrap;" in label
-    for selector, color in ((".period-label select", "#f2f5fa"), ("#history-calendar select", "#f3f6fb")):
-        rule = _css_rule(portal, selector)
-        assert f"background-color: {color};" in rule
-        assert "background:" not in rule
-        assert "width: 100%;" in rule
-    assert "height: 44px; min-height: 44px;" in _css_rule(portal, "#history-calendar select")
+    calendar = _css_rule(portal, "#history-calendar select")
+    assert "background-color: #f3f6fb;" in calendar and "background:" not in calendar
+    assert "width: 100%;" in calendar and "height: 44px; min-height: 44px;" in calendar
+    assert "outline: none;" in _css_rule(portal, "#history-calendar select:focus, #history-calendar select:focus-visible")
+
+
+def test_portal_period_dropdown_is_white_and_trigger_only():
+    portal = _read("portal.html")
+    assert '<label class="period-label">' not in portal and ".period-label select" not in portal
+    assert '<div class="period-label"><span>统计周期</span>' in portal
+    assert 'class="period-dropdown" data-period-task="' in portal
+    assert 'class="period-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="统计周期"' in portal
+    assert 'class="period-menu" role="listbox" hidden' in portal
+    assert 'class="period-option" role="option" data-value="' in portal
+    assert _css_rule(portal, ".period-label > span") == "flex: none; white-space: nowrap;"
+    assert "max-width: 210px; min-width: 0;" in _css_rule(portal, ".period-dropdown")
+    trigger = _css_rule(portal, ".period-trigger")
+    assert "height: 40px; min-height: 40px;" in trigger
+    assert "border: 1px solid rgba(15, 23, 42, 0.14);" in trigger
+    focus = ".period-trigger:focus, .period-trigger:focus-visible, .period-option:focus, .period-option:focus-visible"
+    assert _css_rule(portal, focus) == "outline: none; box-shadow: none;"
+    assert _css_rule(portal, '.period-trigger[aria-expanded="true"]') == "border-color: rgba(15, 23, 42, 0.24);"
+    menu = _css_rule(portal, ".period-menu")
+    assert "background: #ffffff;" in trigger and "background: #ffffff;" in menu
+    assert "max-height: 220px; overflow-y: auto; overscroll-behavior: contain;" in menu
+    assert "bottom: calc(100% + 6px);" in _css_rule(portal, ".period-menu.open-up")
+    assert "min-height: 38px;" in _css_rule(portal, ".period-option")
+    selected = _css_rule(portal, '.period-option[aria-selected="true"]')
+    assert "background: #f3f5f8;" in selected and "font-weight: 600;" in selected
+    assert "trigger.onclick" in portal and "dropdown.onclick" not in portal
+    assert "menu.hidden = false;" in portal and "menu.hidden = true;" in portal
+    assert "trigger.setAttribute('aria-expanded', 'true');" in portal
+    assert "setAttribute('aria-expanded', 'false');" in portal
+    assert "dock.getBoundingClientRect().top - rect.bottom" in portal
+    assert "trigger.getBoundingClientRect()" in portal
+    assert "below < 180 && above > below" in portal
+
+
+def test_portal_period_dropdown_closes_and_preserves_selection_on_poll():
+    portal = _read("portal.html")
+    assert "function closePeriodMenus(except = null)" in portal
+    assert "closePeriodMenus(dropdown);" in portal
+    assert "if (!event.target.closest('.period-dropdown')) closePeriodMenus();" in portal
+    assert "if (event.key === 'Escape') closePeriodMenus();" in portal
+    for function in ("expiry()", "setTab(next)"):
+        assert "closePeriodMenus();" in portal.split("function " + function, 1)[1].split("}", 1)[0]
+    stats = portal.split("async function stats(silent = false)", 1)[1].split("function refs", 1)[0]
+    assert "|| main.querySelector('.period-menu:not([hidden])')" in stats
+    assert "period: el.dataset.value" in stats and "select.value" not in stats
+    assert "render(saved?.opened || new Set());" in stats
+    assert "dropdown.dataset.value = option.dataset.value;" in stats
+    assert "triggerText.textContent = option.textContent;" in stats
+    assert "setAttribute('aria-selected'" in stats
+    assert "closePeriodMenus();\n            render(new Set());" in stats
 
 
 # ── ① 全部页面标题统一 IMTask ───────────────────────────────────────────

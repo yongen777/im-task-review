@@ -66,7 +66,7 @@
       -webkit-overflow-scrolling: touch;
       overscroll-behavior-y: contain;
       scrollbar-width: none;
-      scroll-padding: 0 0 calc(92px + var(--bottom));
+      scroll-padding: 0 0 calc(80px + var(--bottom));
     }
     .shell::-webkit-scrollbar { display: none; }
     header {
@@ -98,7 +98,7 @@
       margin-bottom: 18px;
     }
     main {
-      padding-bottom: calc(92px + var(--bottom));
+      padding-bottom: calc(80px + var(--bottom));
     }
     .lg-host {
       position: relative;
@@ -117,22 +117,33 @@
       pointer-events: none;
     }
     .dock .lg-warp, #admin-btn .lg-warp {
+      -webkit-backdrop-filter: blur(2.6px) saturate(165%) brightness(1.06);
+      backdrop-filter: blur(2.6px) saturate(165%) brightness(1.06);
+    }
+    .dock .lg-warp {
+      background: linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.72) 0%,
+        rgba(255, 255, 255, 0.96) 75%,
+        #ffffff 100%
+      );
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    }
+    #admin-btn .lg-warp {
       background: linear-gradient(
         180deg,
         rgba(255, 255, 255, 0.66) 0%,
         rgba(247, 250, 255, 0.56) 100%
       );
-      -webkit-backdrop-filter: blur(2.6px) saturate(165%) brightness(1.06);
-      backdrop-filter: blur(2.6px) saturate(165%) brightness(1.06);
       box-shadow:
         inset 0 1.5px 1.5px rgba(255, 255, 255, 0.96),
         inset 0 -1px 2px rgba(255, 255, 255, 0.72);
     }
     @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-      .dock .lg-warp, #admin-btn .lg-warp { background: rgba(255,255,255,0.96); }
+      #admin-btn .lg-warp { background: rgba(255,255,255,0.96); }
     }
     .lg-content { position: relative; }
-    #admin-btn:active, .dock:active { transform: scale(0.97); }
+    #admin-btn:active { transform: scale(0.97); }
     .lg-rim-1, .lg-rim-2 {
       padding: 1.5px;
       -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
@@ -160,13 +171,16 @@
     }
     .dock {
       position: absolute;
-      bottom: calc(10px + var(--bottom));
-      left: calc(var(--gutter) + var(--left));
-      right: calc(var(--gutter) + var(--right));
-      padding: 0;
-      --lg-r: 32px;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      padding: 0 var(--right) var(--bottom) var(--left);
+      --lg-r: 20px 20px 0 0;
+      box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.06), 0 -0.5px 0 rgba(15, 23, 42, 0.08);
+      transition: none;
       z-index: 12;
     }
+    .dock .lg-rim-2 { display: none; }
     @media (min-width: 520px) {
       html, body { background: #e4ebf5; }
       .stage {
@@ -179,7 +193,33 @@
         box-shadow: 0 22px 64px rgba(15, 23, 42, 0.15), 0 2px 8px rgba(15, 23, 42, 0.06);
       }
       main { padding-bottom: calc(96px + var(--bottom)); }
-      .dock { bottom: 14px; }
+      .dock {
+        bottom: 14px;
+        left: calc(var(--gutter) + var(--left));
+        right: calc(var(--gutter) + var(--right));
+        padding: 0;
+        --lg-r: 32px;
+        box-shadow:
+          0 8px 24px rgba(15, 23, 42, 0.08),
+          0 1px 3px rgba(15, 23, 42, 0.04),
+          0 0 0 0.75px rgba(15, 23, 42, 0.10);
+        transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      .dock .lg-warp {
+        background: linear-gradient(
+          180deg,
+          rgba(255, 255, 255, 0.66) 0%,
+          rgba(247, 250, 255, 0.56) 100%
+        );
+        box-shadow:
+          inset 0 1.5px 1.5px rgba(255, 255, 255, 0.96),
+          inset 0 -1px 2px rgba(255, 255, 255, 0.72);
+      }
+      @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+        .dock .lg-warp { background: rgba(255,255,255,0.96); }
+      }
+      .dock .lg-rim-2 { display: block; }
+      .dock:active { transform: scale(0.97); }
     }
     .dock-grid {
       position: relative;
@@ -427,12 +467,82 @@
     .empty p:not(:last-child) { margin-bottom: 12px; }
     .period-label, .progress-head { margin-top: 12px; color: var(--muted); font-size: 13px; }
     .period-label > span { flex: none; white-space: nowrap; }
-    .period-label select {
+    .period-dropdown {
+      position: relative;
       flex: 1;
       width: 100%;
       max-width: 210px;
-      background-color: #f2f5fa;
+      min-width: 0;
     }
+    .period-trigger {
+      width: 100%;
+      height: 40px;
+      min-height: 40px;
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #ffffff;
+      border: 1px solid rgba(15, 23, 42, 0.14);
+      border-radius: 10px;
+      color: var(--ink);
+      font-size: 14px;
+      line-height: 1.3;
+      text-align: left;
+    }
+    .period-trigger:focus, .period-trigger:focus-visible, .period-option:focus, .period-option:focus-visible {
+      outline: none;
+      box-shadow: none;
+    }
+    .period-trigger[aria-expanded="true"] { border-color: rgba(15, 23, 42, 0.24); }
+    .period-trigger-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .period-arrow {
+      width: 16px;
+      height: 16px;
+      flex: none;
+      color: var(--muted);
+      transition: transform 160ms;
+    }
+    .period-trigger[aria-expanded="true"] .period-arrow { transform: rotate(180deg); }
+    .period-menu {
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0;
+      right: 0;
+      z-index: 25;
+      background: #ffffff;
+      border: 1px solid rgba(15, 23, 42, 0.10);
+      border-radius: 12px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+      padding: 4px;
+      max-height: 220px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .period-menu.open-up { top: auto; bottom: calc(100% + 6px); }
+    .period-option {
+      width: 100%;
+      min-height: 38px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 14px;
+      color: var(--ink);
+      text-align: left;
+      background: transparent;
+      overflow-wrap: anywhere;
+    }
+    .period-option:hover, .period-option:active { background: #f3f5f8; }
+    .period-option[aria-selected="true"] { background: #f3f5f8; font-weight: 600; }
     .kpis {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -534,7 +644,7 @@
     .admin-phone-empty { color: var(--muted); }
     .toast {
       position: fixed;
-      bottom: calc(86px + var(--bottom));
+      bottom: calc(78px + var(--bottom));
       left: 50%;
       transform: translateX(-50%);
       width: max-content;
@@ -579,6 +689,7 @@
       background-color: #f3f6fb;
       border: 1px solid rgba(15, 23, 42, 0.10);
     }
+    #history-calendar select:focus, #history-calendar select:focus-visible { outline: none; }
     .calendar-grid {
       display: grid;
       grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -620,11 +731,6 @@
     @media (prefers-reduced-motion: reduce) {
       * { transition: none !important; }
       .lg-host, .primary:active, .secondary:active { transform: none !important; }
-    }
-    /* 临时 5 秒红底定性测试（仅移动端，确认后立即移除） */
-    @media (max-width: 519px) {
-      html, body { background: #ff0000 !important; }
-      .stage { border-bottom: 4px solid #ff0000 !important; }
     }
   </style>
 </head>
@@ -766,12 +872,18 @@
     }
 
     const glassHosts = document.querySelectorAll('#admin-btn, .dock');
+    const dock = document.querySelector('.dock');
+    const desktopLayout = window.matchMedia('(min-width: 520px)');
+    function isMobileDock(host) {
+      return host === dock && !desktopLayout.matches;
+    }
     const glassFilters = new Map();
     const supportsOptics = /Chrome\//.test(navigator.userAgent) &&
       !/Firefox|FxiOS|CriOS|EdgiOS|iPhone|iPad|iPod/.test(navigator.userAgent) &&
       window.CSS && CSS.supports('backdrop-filter', 'url(#lg-opt-filter-0)');
 
     function updateGlass(host) {
+      if (isMobileDock(host)) return;
       if (!supportsOptics) return;
       const width = host.offsetWidth, height = host.offsetHeight;
       const previous = glassFilters.get(host);
@@ -855,10 +967,18 @@
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
     function releaseGlass() {
       glassHosts.forEach(host => { host.style.transform = ''; });
+      if (isMobileDock(dock) && glassFilters.has(dock)) {
+        const warp = dock.querySelector('.lg-warp');
+        warp.style.removeProperty('backdrop-filter');
+        warp.style.removeProperty('-webkit-backdrop-filter');
+        glassFilters.get(dock).filter.remove();
+        glassFilters.delete(dock);
+      }
     }
     window.addEventListener('resize', releaseGlass);
     document.addEventListener('pointermove', event => {
       glassHosts.forEach(host => {
+        if (isMobileDock(host)) return;
         const rect = host.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
         const dx = event.clientX - rect.left - rect.width / 2;
@@ -880,7 +1000,7 @@
     }, { passive: true });
     document.addEventListener('pointerdown', event => {
       const host = event.target.closest('#admin-btn, .dock');
-      if (host && !reducedMotion.matches) host.style.transform = 'scale(0.97)';
+      if (host && !isMobileDock(host) && !reducedMotion.matches) host.style.transform = 'scale(0.97)';
     });
     ['pointerup', 'pointercancel', 'pointerleave'].forEach(type => document.addEventListener(type, releaseGlass));
 
@@ -1079,6 +1199,7 @@
     });
     let pollTimer;
     function expiry() {
+      closePeriodMenus();
       expired = true;
       clearHistorySearchTimer();
       clearInterval(pollTimer);
@@ -1578,6 +1699,7 @@
       });
     }
     function setTab(next) {
+      closePeriodMenus();
       clearHistorySearchTimer();
       tab = next;
       params.set('tab', next === 'todo' ? (todoView === 'history' ? 'history' : 'todo') : next);
@@ -1726,40 +1848,91 @@
       });
     }
 
+    function closePeriodMenus(except = null) {
+      main.querySelectorAll('.period-menu:not([hidden])').forEach(menu => {
+        const dropdown = menu.closest('.period-dropdown');
+        if (dropdown === except) return;
+        menu.hidden = true;
+        dropdown.querySelector('.period-trigger').setAttribute('aria-expanded', 'false');
+      });
+    }
+    document.addEventListener('click', event => {
+      if (!event.target.closest('.period-dropdown')) closePeriodMenus();
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') closePeriodMenus();
+    });
+
+    function periodDropdown(task, savedKey) {
+      const selected = task.periods.find(period => period.period_key === savedKey) || task.periods[0];
+      const label = period => esc(period.period_key === 'once' ? '一次性任务' : period.period_key);
+      const options = task.periods.map(period =>
+        '<button type="button" class="period-option" role="option" data-value="' + esc(period.period_key) +
+        '" aria-selected="' + (period === selected) + '">' + label(period) + '</button>').join('');
+      return '<div class="period-label"><span>统计周期</span>' +
+        '<div class="period-dropdown" data-period-task="' + esc(task.task_id) + '" data-value="' + esc(selected.period_key) + '">' +
+        '<button type="button" class="period-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="统计周期">' +
+        '<span class="period-trigger-text">' + label(selected) + '</span>' +
+        '<svg class="period-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>' +
+        '<div class="period-menu" role="listbox" hidden>' + options + '</div></div></div>';
+    }
+
     async function stats(silent = false) {
       const el = document.getElementById('tasks');
       try {
         const result = await api('tasks');
         if (!el || !el.isConnected) return;
-        if (silent && main.contains(document.activeElement) &&
-            document.activeElement.matches('input[type="search"], select')) return;
+        if (silent && ((main.contains(document.activeElement) &&
+            document.activeElement.matches('input[type="search"], select'))
+            || main.querySelector('.period-menu:not([hidden])'))) return;
         const now = shanghaiTime();
         const overdue = result.items.map(task => task.periods.map(period =>
           period.members.map(member => member.status !== 'approved' && member.deadline_at < now)));
         const snapshot = JSON.stringify([result.items, overdue]);
         if (el.dataset.snapshot === snapshot) return;
         el.dataset.snapshot = snapshot;
-        const previous = new Map([...el.querySelectorAll('[data-period-task]')].map(select => [
-          select.dataset.periodTask,
-          { period: select.value, opened: new Set([...select.closest('article').querySelectorAll('[data-member][open]')]
+        const previous = new Map([...el.querySelectorAll('[data-period-task]')].map(el => [
+          el.dataset.periodTask,
+          { period: el.dataset.value, opened: new Set([...el.closest('article').querySelectorAll('[data-member][open]')]
             .map(detail => detail.dataset.member)) }
         ]));
-        el.innerHTML = result.items.map(task => '<article class="card"><h3>' + esc(task.name) +
-          (task.periods.length ? '</h3><label class="period-label"><span>统计周期</span><select data-period-task="' +
-            esc(task.task_id) + '">' + task.periods.map(period => '<option value="' + esc(period.period_key) + '">' +
-              esc(period.period_key === 'once' ? '一次性任务' : period.period_key) + '</option>').join('') +
-            '</select></label><div data-period-panel></div>' : '</h3><p class="muted" style="margin:8px 0 0;">等待首个执行周期</p>') +
+        el.innerHTML = result.items.map(task => '<article class="card"><h3>' + esc(task.name) + '</h3>' +
+          (task.periods.length ? periodDropdown(task, previous.get(task.task_id)?.period) +
+            '<div data-period-panel></div>' : '<p class="muted" style="margin:8px 0 0;">等待首个执行周期</p>') +
           '</article>').join('') || '<div class="card empty">还没有发布任务</div>';
         const tasks = new Map(result.items.map(task => [task.task_id, task]));
         bindListSearch(main.querySelector('[data-task-search]'), el.querySelectorAll('article'),
           main.querySelector('[data-no-match]'), value => { publishedQuery = value; });
-        el.querySelectorAll('[data-period-task]').forEach(select => {
-          const task = tasks.get(select.dataset.periodTask);
+        el.querySelectorAll('[data-period-task]').forEach(dropdown => {
+          const task = tasks.get(dropdown.dataset.periodTask);
           const saved = previous.get(task.task_id);
-          if (saved && task.periods.some(period => period.period_key === saved.period)) select.value = saved.period;
-          const panel = select.closest('article').querySelector('[data-period-panel]');
-          const render = opened => renderPeriod(panel, task, task.periods.find(period => period.period_key === select.value), opened);
-          select.onchange = () => render(new Set());
+          const panel = dropdown.closest('article').querySelector('[data-period-panel]');
+          const trigger = dropdown.querySelector('.period-trigger');
+          const triggerText = trigger.querySelector('.period-trigger-text');
+          const menu = dropdown.querySelector('.period-menu');
+          const options = menu.querySelectorAll('.period-option');
+          const render = opened => renderPeriod(panel, task,
+            task.periods.find(period => period.period_key === dropdown.dataset.value), opened);
+          trigger.onclick = () => {
+            if (!menu.hidden) return closePeriodMenus();
+            closePeriodMenus(dropdown);
+            const rect = trigger.getBoundingClientRect();
+            const above = rect.top - shell.getBoundingClientRect().top;
+            const below = dock.getBoundingClientRect().top - rect.bottom;
+            menu.classList.toggle('open-up', below < 180 && above > below);
+            menu.hidden = false;
+            trigger.setAttribute('aria-expanded', 'true');
+          };
+          menu.onclick = event => {
+            const option = event.target.closest('.period-option');
+            if (!option) return;
+            dropdown.dataset.value = option.dataset.value;
+            triggerText.textContent = option.textContent;
+            options.forEach(item => item.setAttribute('aria-selected', String(item === option)));
+            closePeriodMenus();
+            render(new Set());
+          };
           render(saved?.opened || new Set());
         });
       } catch (error) { if (!silent) toast(error.message); }
