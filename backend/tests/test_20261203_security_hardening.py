@@ -340,8 +340,8 @@ def test_kb_probe_does_not_follow_redirects(ctx, monkeypatch):
     assert seen == ["gateway.test", "sag.test"]
 
 
-def test_legacy_h5_bind_is_disabled_by_default(tmp_path, monkeypatch):
-    monkeypatch.delenv("IMT_ENABLE_LEGACY_H5_BIND", raising=False)
+def test_legacy_h5_bind_routes_are_removed(tmp_path, monkeypatch):
+    monkeypatch.setenv("IMT_ENABLE_LEGACY_H5_BIND", "1")
     app = FastAPI()
     app.include_router(create_h5_router(state=object(), uploads_dir=tmp_path))
     with TestClient(app) as client:
@@ -351,7 +351,6 @@ def test_legacy_h5_bind_is_disabled_by_default(tmp_path, monkeypatch):
         ):
             response = client.request(method, path)
             assert response.status_code == 404
-            assert response.json()["code"] == "LEGACY_BIND_DISABLED"
 
 
 @pytest.mark.parametrize("ready", [True, False])

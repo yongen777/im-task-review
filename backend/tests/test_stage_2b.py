@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import tempfile
 import time
 import unittest
-import pytest
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,9 +20,10 @@ from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 from mysql_testbank import mysql_test_cfg  # noqa: E402
 from app.api.events import process_app_event
-from app.api.h5 import load_h5_html, process_h5_bind, process_h5_task_info, process_h5_task_submit, process_h5_task_upload, reset_bind_rate
+from app.api.h5 import load_h5_html, process_h5_bind, process_h5_task_info, process_h5_task_submit, process_h5_task_upload
 from app.channels.zdxlz import ZdxlzChannel, encrypt_event_payload
 from app.config import SHANGHAI_TZ, Config
+from app.h5log import H5AccessLogMiddleware
 from app.scheduler import FakeNotifier, Scheduler, calc_resubmit_deadline, make_idem_key
 from app.state import BizError, StateStore
 
@@ -70,8 +71,8 @@ class _DirectPublicClient:
         self.notifier = notifier
 
     def get(self, path: str) -> _DirectResponse:
-        if path in ("/h5/bind", "/h5/task"):
-            return _DirectResponse(200, None, load_h5_html("bind.html" if path == "/h5/bind" else "task.html"))
+        if path == "/h5/task":
+            return _DirectResponse(200, None, load_h5_html("task.html"))
         return _DirectResponse(404, {"code": "NOT_FOUND"})
 
     def post(
@@ -91,9 +92,6 @@ class _DirectPublicClient:
                 timestamp=hdrs.get("X-CTQ-Timestamp", ""), nonce=hdrs.get("X-CTQ-Nonce", ""),
                 signature=hdrs.get("X-CTQ-Signature", ""), body_text=content or "", notifier=self.notifier,
             )
-            return _DirectResponse(code, body)
-        if path == "/api/h5/bind":
-            code, body = process_h5_bind(state=self.state, data=json or {}, notifier=self.notifier)
             return _DirectResponse(code, body)
         if path == "/api/h5/task/info":
             raw_token = (json or {}).get("token") or hdrs.get("X-H5-Token", "")
@@ -115,15 +113,6 @@ class _DirectPublicClient:
 
 
 class TestStage2B(unittest.TestCase):
-    @pytest.fixture(autouse=True)
-    def enable_legacy_bind_for_registration_tests(self, request, monkeypatch):
-        if request.node.name in {
-            "test_app_events_three_paths_and_three_guardrails",
-            "test_rebind_same_phone_returns_already_same",
-            "test_h5_registration_not_imported_rejected",
-        }:
-            monkeypatch.setenv("IMT_ENABLE_LEGACY_H5_BIND", "1")
-
     def setUp(self) -> None:
         self._orig_env = dict(os.environ)
         self._tmp = tempfile.TemporaryDirectory()
@@ -161,13 +150,24 @@ class TestStage2B(unittest.TestCase):
             self.pub_client: Any = TestClient(pub_app)
         except ImportError:
             self.pub_client = _DirectPublicClient(self.store, self.channel, self.cfg, self.notifier)
-        # 2026-11-03：登记表单测试增多，每个用例前清空绑定接口的 IP 限流，避免跨用例误伤
-        reset_bind_rate()
 
     def tearDown(self) -> None:
         try:
             self.channel.close()
             self.store.close()
+            # Windows 删除临时目录前，先释放本次测试打开的日志文件。
+            if not isinstance(self.pub_client, _DirectPublicClient):
+                middleware = self.pub_client.app.middleware_stack
+                while middleware is not None:
+                    if isinstance(middleware, H5AccessLogMiddleware):
+                        middleware.close()
+                        break
+                    middleware = getattr(middleware, "app", None)
+                root = logging.getLogger()
+                for handler in root.handlers[:]:
+                    if getattr(handler, "_imtask_managed", False):
+                        root.removeHandler(handler)
+                        handler.close()
             self._tmp.cleanup()
         finally:
             os.environ.clear()
@@ -339,15 +339,10 @@ class TestStage2B(unittest.TestCase):
             self.store.submit_h5_task(raw_token=tok3, fields={"summary": "超期了"})
 
     def test_app_events_three_paths_and_three_guardrails(self) -> None:
-        reset_bind_rate()  # 2026-11-11：本用例新增一次 H5 兜底绑定，先清绑定限流（5 次/分）防 429
         rid = self.store.create_role("全员角色", actor="admin")["role_id"]
         self.store.add_role_member(rid, "13800008001", "张A", "研发", actor="admin")
-        # 2026-11-09：这条用例要测「未登记 → 走登记路径」，
-        # 所以**不能**预先建绑定（建了就不是"未登记"了）。
         self.store.add_role_member(rid, "13800008002", "李B", "产品", actor="admin")
-        # 2026-11-09：这条用例要测三人都是「未登记」→ 都不预先建绑定
         self.store.add_role_member(rid, "13800008003", "王C", "设计", actor="admin")
-        # 2026-11-09：同上，三人都从「未登记」开始
         # 2026-11-03：H5 登记表单必填部门，先配置部门选项
         self.store.create_department("研发", actor="admin")
         self.store.create_department("产品", actor="admin")
@@ -380,64 +375,86 @@ class TestStage2B(unittest.TestCase):
         self.assertEqual(pending_cnt, 0, "⛔ 不再有待归纳池")
         self.assertIsNone(self.store.get_delivery_target("13999999999"))
 
-        self.assertEqual(self.pub_client.get("/h5/bind").status_code, 200)
-        # 2026-11-11：路径 A 已废除，改用 H5 兜底先把 13800008001 绑到 uid_zhang_a
-        resp_c_first = self.pub_client.post("/api/h5/bind", json={"phone": "13800008001", "external_id": "uid_zhang_a", "name": "张A", "dept": "研发"})
-        self.assertEqual(resp_c_first.status_code, 200)
+        self.assertEqual(self.pub_client.get("/h5/bind").status_code, 404)
+        self.assertEqual(self.pub_client.post("/api/h5/bind", json={}).status_code, 404)
+
+        code, body = process_h5_bind(
+            state=self.store,
+            data={"phone": "13800008001", "external_id": "uid_zhang_a", "name": "张A", "dept": "研发"},
+            notifier=self.notifier,
+        )
+        self.assertEqual(code, 200)
         # 护栏：已绑定的手机号不能被别的账号覆盖（409）
-        resp_c_dup = self.pub_client.post("/api/h5/bind", json={"phone": "13800008001", "external_id": "uid_attacker", "name": "攻", "dept": "研发"})
-        self.assertEqual((resp_c_dup.status_code, resp_c_dup.json()["code"]), (409, "DUPLICATE"))
+        code, body = process_h5_bind(
+            state=self.store,
+            data={"phone": "13800008001", "external_id": "uid_attacker", "name": "攻", "dept": "研发"},
+            notifier=self.notifier,
+        )
+        self.assertEqual((code, body["code"]), (409, "DUPLICATE"))
         self.assertEqual(self.store.get_delivery_target("13800008001")["external_id"], "uid_zhang_a")
 
-        # 名册内：H5 登记表单（姓名+手机号与后台一致）提交即绑定
-        resp_c_ok = self.pub_client.post("/api/h5/bind", json={"phone": "13800008003", "external_id": "uid_wang_c", "name": "王C", "dept": "设计"})
-        self.assertEqual((resp_c_ok.status_code, resp_c_ok.json()["phone_masked"]), (200, "138****8003"))
+        # 姓名和手机号与名册一致时允许绑定
+        code, body = process_h5_bind(
+            state=self.store,
+            data={"phone": "13800008003", "external_id": "uid_wang_c", "name": "王C", "dept": "设计"},
+            notifier=self.notifier,
+        )
+        self.assertEqual((code, body["phone_masked"]), (200, "138****8003"))
         self.assertEqual(self.store.get_delivery_target("13800008003")["external_id"], "uid_wang_c")
 
         # 姓名与后台不一致 → 拒绝（2026-11-03 新模型比对规则）
-        # 2026-11-11：本用例 H5 POST 已有 4 次（首绑/冒绑/王C/假名），再清一次限流计数
-        # （5 次/分上限会卡住后面的字段校验调用——这里测的是护栏不是限流器）
-        reset_bind_rate()
-        resp_name_bad = self.pub_client.post("/api/h5/bind", json={"phone": "13800008002", "external_id": "uid_li_b", "name": "假李B", "dept": "产品"})
-        self.assertEqual((resp_name_bad.status_code, resp_name_bad.json().get("code")), (400, "ROSTER_MISMATCH"))
+        code, body = process_h5_bind(
+            state=self.store,
+            data={"phone": "13800008002", "external_id": "uid_li_b", "name": "假李B", "dept": "产品"},
+            notifier=self.notifier,
+        )
+        self.assertEqual((code, body.get("code")), (400, "ROSTER_MISMATCH"))
         # 登记表单字段校验：缺部门 / 缺姓名直接 400
-        resp_no_dept = self.pub_client.post("/api/h5/bind", json={"phone": "13800008002", "external_id": "uid_li_b", "name": "李B", "dept": ""})
-        self.assertEqual(resp_no_dept.status_code, 400)
-        resp_no_name = self.pub_client.post("/api/h5/bind", json={"phone": "13800008002", "external_id": "uid_li_b", "name": "", "dept": "产品"})
-        self.assertEqual(resp_no_name.status_code, 400)
+        code, body = process_h5_bind(
+            state=self.store,
+            data={"phone": "13800008002", "external_id": "uid_li_b", "name": "李B", "dept": ""},
+            notifier=self.notifier,
+        )
+        self.assertEqual(code, 400)
+        code, body = process_h5_bind(
+            state=self.store,
+            data={"phone": "13800008002", "external_id": "uid_li_b", "name": "", "dept": "产品"},
+            notifier=self.notifier,
+        )
+        self.assertEqual(code, 400)
 
-        # 2026-11-11：路径 A 已废除；两次 H5 兜底绑定（张A + 王C）→ 两条 bind_c 审计
+        # 两次成功绑定对应两条 bind_c 审计
         audits = self.store.conn.execute("SELECT * FROM admin_audit WHERE action LIKE 'target.bind_%' ORDER BY id ASC").fetchall()
         self.assertEqual(len(audits), 2)
         self.assertTrue(all(a["action"] == "target.bind_c" for a in audits))
 
     def test_rebind_same_phone_returns_already_same(self) -> None:
-        """同一账号重复提交登记表单：返回「已登记」，不再抛 409（2026-11-03 改为 H5 登记表单）。"""
-        reset_bind_rate()
+        """同一账号重复绑定同一手机号时返回已登记。"""
         rid = self.store.create_role("重复绑定角色", actor="admin")["role_id"]
         self.store.add_role_member(rid, "13800007001", "重复测", "研发", actor="admin")
-        # 2026-11-09：这条用例要测「**首次**登记 → 再重复登记」，
-        # 所以**不能**预先建绑定（预建了首次登记就会 409）。
-        # 2026-11-09 新口径下实例只给已激活成员建，与本用例无关（它不依赖实例）。
         self.store.create_department("研发", actor="admin")
 
-        first = self.pub_client.post("/api/h5/bind", json={"phone": "13800007001", "external_id": "uid_repeat", "name": "重复测", "dept": "研发"})
-        self.assertEqual(first.status_code, 200)
-        self.assertTrue(first.json()["bound"])
-        self.assertFalse(first.json().get("already_same", False))
+        data = {"phone": "13800007001", "external_id": "uid_repeat", "name": "重复测", "dept": "研发"}
+        code, body = process_h5_bind(state=self.store, data=data, notifier=self.notifier)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["bound"])
+        self.assertFalse(body.get("already_same", False))
 
-        second = self.pub_client.post("/api/h5/bind", json={"phone": "13800007001", "external_id": "uid_repeat", "name": "重复测", "dept": "研发"})
-        self.assertEqual(second.status_code, 200)
-        self.assertTrue(second.json().get("already_same"), "重复登记应返回已登记而不是 409")
+        code, body = process_h5_bind(state=self.store, data=data, notifier=self.notifier)
+        self.assertEqual(code, 200)
+        self.assertTrue(body.get("already_same"))
 
     def test_h5_registration_not_imported_rejected(self) -> None:
         """2026-11-03 新激活模型：手机号不在本平台名册 → 400 提示未导入，不绑定、不落任何池。"""
-        reset_bind_rate()
         self.store.create_department("市场部", actor="admin")
         for phone, name in (("13800009001", "张三"), ("13800009002", "李四")):
-            resp = self.pub_client.post("/api/h5/bind", json={"phone": phone, "external_id": "uid_np_" + name, "name": name, "dept": "市场部"})
-            self.assertEqual(resp.status_code, 400, name)
-            self.assertEqual(resp.json().get("code"), "NOT_IN_ROSTER", name)
+            code, body = process_h5_bind(
+                state=self.store,
+                data={"phone": phone, "external_id": "uid_np_" + name, "name": name, "dept": "市场部"},
+                notifier=self.notifier,
+            )
+            self.assertEqual(code, 400, name)
+            self.assertEqual(body.get("code"), "NOT_IN_ROSTER", name)
             self.assertIsNone(self.store.get_delivery_target(phone), name)
         with self.store.lock:
             cnt = self.store.conn.execute("SELECT COUNT(*) FROM pending_member").fetchone()[0]
@@ -548,21 +565,21 @@ class TestStage2B(unittest.TestCase):
         tok_img = self.store.issue_h5_token("13600000001", tpl_img["template_id"], "2026-10-25", inst_img["id"])
         tok_file = self.store.issue_h5_token("13600000001", tpl_file["template_id"], "2026-10-25", inst_file["id"])
 
-        r_md = self.pub_client.post("/api/h5/task/upload", data={"token": tok_file}, files={"file": ("readme.md", b"# Hello Markdown", "text/markdown")})
+        r_md = self.pub_client.post("/api/h5/task/upload", headers={"X-H5-Token": tok_file}, files={"file": ("readme.md", b"# Hello Markdown", "text/markdown")})
         self.assertEqual((r_md.status_code, r_md.json()["code"]), (400, "FILE_TYPE_REJECTED"))
 
-        r_fake_magic = self.pub_client.post("/api/h5/task/upload", data={"token": tok_img}, files={"file": ("fake.jpg", b"not a real jpeg header", "image/jpeg")})
+        r_fake_magic = self.pub_client.post("/api/h5/task/upload", headers={"X-H5-Token": tok_img}, files={"file": ("fake.jpg", b"not a real jpeg header", "image/jpeg")})
         self.assertEqual((r_fake_magic.status_code, r_fake_magic.json()["code"]), (400, "FILE_TYPE_REJECTED"))
 
         big_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (1024 * 1024 + 100))
-        r_big = self.pub_client.post("/api/h5/task/upload", data={"token": tok_img}, files={"file": ("too_big.png", big_png, "image/png")})
+        r_big = self.pub_client.post("/api/h5/task/upload", headers={"X-H5-Token": tok_img}, files={"file": ("too_big.png", big_png, "image/png")})
         self.assertEqual((r_big.status_code, r_big.json()["code"]), (400, "FILE_TOO_LARGE"))
 
         residual_files = [p for p in self.cfg.uploads_dir.rglob("*") if p.is_file()]
         self.assertEqual(len(residual_files), 0)
 
         valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-        r_ok_png = self.pub_client.post("/api/h5/task/upload", data={"token": tok_img}, files={"file": ("desk.png", valid_png, "image/png")})
+        r_ok_png = self.pub_client.post("/api/h5/task/upload", headers={"X-H5-Token": tok_img}, files={"file": ("desk.png", valid_png, "image/png")})
         self.assertEqual(r_ok_png.status_code, 200)
         ref_png = r_ok_png.json()["ref"]
 

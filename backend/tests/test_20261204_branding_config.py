@@ -61,16 +61,14 @@ def test_public_branding_on_both_ports(tmp_path, monkeypatch):
             assert all(client.get(path).json()["logo_url"] == "" for client in clients)
 
         public = clients[0]
-        monkeypatch.setenv("IMT_ENABLE_LEGACY_H5_BIND", "0")
-        assert public.get("/h5/bind").status_code == 404
         monkeypatch.setenv("IMT_ENABLE_LEGACY_H5_BIND", "1")
-        for page in ("task", "portal", "portal-create", "notice-receipt", "bind"):
+        assert public.get("/h5/bind").status_code == 404
+        for page in ("task", "portal", "portal-create", "notice-receipt"):
             response = public.get(f"/h5/{page}")
             assert response.status_code == 200
             assert "no-store" in response.headers["cache-control"]
             assert "<title>示例品牌</title>" in response.text
-            if page != "bind":
-                assert "示例机器人" in response.text
+            assert "示例机器人" in response.text
 
         preview = TestClient(make_app(store, admin_app.state.scheduler, None, "unused"),
                              base_url="http://127.0.0.1")
@@ -98,7 +96,7 @@ def test_config_from_env_reads_branding(tmp_path, monkeypatch):
     assert cfg.export_watermark == "示例水印"
 
 
-@pytest.mark.parametrize("name", ["portal", "portal-create", "task", "notice-receipt", "bind", "image"])
+@pytest.mark.parametrize("name", ["portal", "portal-create", "task", "notice-receipt", "image"])
 def test_h5_renders_escaped_branding(name, monkeypatch):
     brand = "品牌 </title><script>alert(1)</script>"
     bot = '助手 "\'&</script><img src=x onerror=alert(1)>'
@@ -106,7 +104,7 @@ def test_h5_renders_escaped_branding(name, monkeypatch):
     monkeypatch.setenv("IMT_BOT_NAME", bot)
     page = load_h5_html(f"{name}.html")
     assert f"<title>{escape(brand)}</title>" in page
-    if name not in {"bind", "image"}:
+    if name != "image":
         assert escape(bot) in page
     assert brand not in page and bot not in page
     assert "{{BRAND_NAME}}" not in page and "{{BOT_NAME}}" not in page

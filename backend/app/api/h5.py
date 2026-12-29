@@ -48,16 +48,6 @@ _BIND_RATE_MAX_KEYS = 2000
 _BIND_RATE: Dict[str, List[float]] = {}
 
 
-def _legacy_bind_disabled() -> Optional[JSONResponse]:
-    if os.getenv("IMT_ENABLE_LEGACY_H5_BIND", "0").strip().lower() in {"1", "true", "yes", "on"}:
-        return None
-    return JSONResponse(
-        status_code=404,
-        content={"ok": False, "code": "LEGACY_BIND_DISABLED", "message": "登记入口已关闭"},
-        headers={"Cache-Control": "no-store"},
-    )
-
-
 def _bind_rate_per_min() -> int:
     raw = os.environ.get("IMT_BIND_RATE_PER_MIN", "").strip()
     if not raw:
@@ -665,13 +655,6 @@ def create_h5_router(
         page = load_h5_html("task.html", getattr(request.app.state, "config", None))
         return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
 
-    @router.get("/h5/bind", response_class=HTMLResponse)
-    async def h5_bind_page(request: Request):
-        if (disabled := _legacy_bind_disabled()) is not None:
-            return disabled
-        page = load_h5_html("bind.html", getattr(request.app.state, "config", None))
-        return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
-
     @router.get("/h5/notice-media")
     async def h5_notice_media(token: str = "", raw: bool = False, download: bool = False):
         from ..notice_media import asset_path, get_asset
@@ -709,29 +692,6 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
 <a href="?token={token}&amp;download=1">下载原视频文件</a></main></html>""",
             headers={**headers, "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'"},
         )
-
-    # 2026-11-03：H5 登记表单的部门下拉选项（后台管理员配置，公开只读）
-    @router.get("/api/h5/departments")
-    async def api_h5_departments():
-        if (disabled := _legacy_bind_disabled()) is not None:
-            return disabled
-        return {"ok": True, "items": state.list_departments()}
-
-    # 2026-11-03：登记页打开时查询是否已绑定（已绑定则页面直接锁定，防重复提交）
-    @router.get("/api/h5/bind/status")
-    async def api_h5_bind_status(uid: str = "", platform: str = ""):
-        if (disabled := _legacy_bind_disabled()) is not None:
-            return disabled
-        ext = (uid or "").strip()
-        plat = (platform or "").strip().lower() or state.platform
-        if not ext:
-            return {"ok": True, "registered": False}
-        bound = state.get_binding_by_external_id(ext, platform=plat)
-        if bound:
-            p = str(bound.get("phone") or "")
-            masked = p[:3] + "****" + p[-4:] if len(p) == 11 else ""
-            return {"ok": True, "registered": True, "bound": True, "phone_masked": masked}
-        return {"ok": True, "registered": False}
 
     # 2026-10-29：通知附图的「公网直链」。平台 CDN 返回 application/octet-stream、
     # 且 32KB 的图要 5s+ 才下发完，手机端量子密信的图片消息一直转圈打不开（PC 端因有缓存才正常）。
@@ -782,21 +742,6 @@ a{{display:inline-flex;align-items:center;min-height:44px;margin-top:12px;color:
         page = load_h5_html("image.html", getattr(request.app.state, "config", None),
                             __IMAGE_SRC__=src_url, __IMAGE_TITLE__=title)
         return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
-
-    @router.post("/api/h5/bind")
-    async def api_h5_bind(request: Request):
-        if (disabled := _legacy_bind_disabled()) is not None:
-            return disabled
-        # 2026-10-29 P2-2：绑定接口无令牌、只有手机号，按 IP 限流，挡批量撞号
-        client_ip = request.client.host if getattr(request, "client", None) else "unknown"
-        if _bind_rate_limited(client_ip):
-            return JSONResponse(status_code=429, content={"code": "RATE_LIMITED", "message": "操作过于频繁，请稍后重试"})
-        try:
-            data = await request.json()
-        except Exception:
-            return JSONResponse(status_code=400, content={"code": "VALIDATION_FAILED", "message": "请求体必须为合法 JSON"})
-        status_code, content = process_h5_bind(state=state, data=data, contacts=contacts)
-        return JSONResponse(status_code=status_code, content=content)
 
     @router.post("/api/h5/info", include_in_schema=False)
     @router.post("/api/h5/task/info")

@@ -17,7 +17,7 @@ from app.portal import PortalService  # noqa: F401  ( fixture 复用链需要 )
 from test_20261117_manual_mark_submitted import ctx  # noqa: F401  (fixture 链)
 from test_20261118_portal import portal  # noqa: F401  (fixture)
 
-PAGES = ["bind.html", "image.html", "notice-receipt.html", "portal-create.html",
+PAGES = ["image.html", "notice-receipt.html", "portal-create.html",
          "portal.html", "task.html"]
 
 
